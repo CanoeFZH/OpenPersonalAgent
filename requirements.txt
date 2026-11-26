@@ -1,0 +1,4 @@
+# Python 3.10+ for attachment & WeChat SILK voice support. Keep credentials outside source packages.
+pypdf==7.1.1
+cryptography==50.0.2
+pysilk-mod==1.6.4

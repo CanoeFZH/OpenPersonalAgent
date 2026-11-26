@@ -1,0 +1,120 @@
+name: personal-agent-harnesses
+
+x-gemini-token: &gemini-token
+  type: bind
+  source: "${PA_HARNESS_DIR:?set PA_HARNESS_DIR}/gemini.token"
+  target: /run/gemini.token
+  read_only: true
+  bind: {create_host_path: false}
+
+x-worker: &worker
+  user: "${PA_UID:?set PA_UID}:${PA_GID:?set PA_GID}"
+  restart: unless-stopped
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,mode=1777
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: local
+    options:
+      max-size: 5m
+      max-file: "2"
+
+services:
+  # Existing clients use this private DNS name for either upstream. Only this
+  # proxy sees the credentials directory, including the optional backend.json.
+  gemini-proxy:
+    <<: *worker
+    build: {context: .., dockerfile: ops/Dockerfile.harness, target: gemini-proxy}
+    image: personal-agent-gemini-proxy:local
+    volumes:
+      - *gemini-token
+      - type: bind
+        source: "${PA_HARNESS_DIR:?set PA_HARNESS_DIR}/gemini"
+        target: /run/gemini
+        read_only: true
+        bind: {create_host_path: false}
+    ports: ["127.0.0.1:8784:8784"]
+    networks:
+      assistant: {aliases: [pa-gemini-proxy]}
+    command: ["--host", "0.0.0.0", "--port", "8784", "--token-file", "/run/gemini.token", "--key-file", "/run/gemini/key"]
+
+  codex:
+    <<: *worker
+    build: {context: .., dockerfile: ops/Dockerfile.harness, target: codex}
+    image: personal-agent-harness-codex:local
+    env_file: ["${PA_HARNESS_DIR:?set PA_HARNESS_DIR}/codex.env", "${PA_HARNESS_DIR:?set PA_HARNESS_DIR}/provider.env"]
+    volumes:
+      - *gemini-token
+      - type: bind
+        source: "${PA_RUNTIME_DIR:?set PA_RUNTIME_DIR}/codex-cloud.token"
+        target: /run/harness.token
+        read_only: true
+        bind: {create_host_path: false}
+    ports: ["127.0.0.1:8781:8781"]
+    networks:
+      assistant: {aliases: [pa-harness-codex]}
+    command: ["--kind", "codex", "--token-file", "/run/harness.token", "--host", "0.0.0.0", "--port", "8781",
+              "--gemini-origin", "http://pa-gemini-proxy:8784", "--gemini-token-file", "/run/gemini.token"]
+
+  deepseekharness:
+    <<: *worker
+    # The bundled Linux runtime loads its native Node addon from a temporary file.
+    tmpfs:
+      - /tmp:rw,exec,nosuid,nodev,mode=1777
+    build: {context: .., dockerfile: ops/Dockerfile.harness, target: deepseekharness}
+    image: personal-agent-harness-deepseek:local
+    env_file: ["${PA_HARNESS_DIR:?set PA_HARNESS_DIR}/deepseekharness.env"]
+    volumes:
+      - type: bind
+        source: "${PA_RUNTIME_DIR:?set PA_RUNTIME_DIR}/deepseekharness-cloud.token"
+        target: /run/harness.token
+        read_only: true
+        bind: {create_host_path: false}
+    ports: ["127.0.0.1:8782:8782"]
+    networks:
+      assistant: {aliases: [pa-harness-deepseekharness]}
+    command: ["--kind", "deepseekharness", "--token-file", "/run/harness.token", "--host", "0.0.0.0", "--port", "8782"]
+
+  cc:
+    <<: *worker
+    build: {context: .., dockerfile: ops/Dockerfile.harness, target: cc}
+    image: personal-agent-harness-cc:local
+    env_file: ["${PA_HARNESS_DIR:?set PA_HARNESS_DIR}/cc.env", "${PA_HARNESS_DIR:?set PA_HARNESS_DIR}/provider.env"]
+    volumes:
+      - *gemini-token
+      - type: bind
+        source: "${PA_RUNTIME_DIR:?set PA_RUNTIME_DIR}/cc-cloud.token"
+        target: /run/harness.token
+        read_only: true
+        bind: {create_host_path: false}
+    ports: ["127.0.0.1:8783:8783"]
+    networks:
+      assistant: {aliases: [pa-harness-cc]}
+    command: ["--kind", "cc", "--token-file", "/run/harness.token", "--host", "0.0.0.0", "--port", "8783",
+              "--gemini-origin", "http://pa-gemini-proxy:8784", "--gemini-token-file", "/run/gemini.token"]
+
+  antigravity:
+    <<: *worker
+    build: {context: .., dockerfile: ops/Dockerfile.harness, target: antigravity}
+    image: personal-agent-harness-antigravity:local
+    env_file: ["${PA_HARNESS_DIR:?set PA_HARNESS_DIR}/antigravity.env"]
+    volumes:
+      - *gemini-token
+      - type: bind
+        source: "${PA_RUNTIME_DIR:?set PA_RUNTIME_DIR}/antigravity-cloud.token"
+        target: /run/harness.token
+        read_only: true
+        bind: {create_host_path: false}
+    ports: ["127.0.0.1:8785:8785"]
+    networks:
+      assistant: {aliases: [pa-harness-antigravity]}
+    command: ["--kind", "antigravity", "--token-file", "/run/harness.token", "--host", "0.0.0.0", "--port", "8785",
+              "--gemini-origin", "http://pa-gemini-proxy:8784", "--gemini-token-file", "/run/gemini.token"]
+
+networks:
+  assistant:
+    external: true
+    name: personal-agent_default

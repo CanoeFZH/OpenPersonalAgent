@@ -1,0 +1,19 @@
+# Allow only the program and its pinned dependencies into the Docker build context.
+**
+!Dockerfile
+!requirements.txt
+!server/
+!server/*.py
+server/test_*.py
+!bridge/
+!bridge/*.py
+!web/
+!web/*.html
+!web/*.js
+!web/*.css
+!ops/
+!ops/cloud_entry.py
+!ops/dsh_adapter.py
+!ops/antigravity_adapter.py
+!ops/agy_cli_adapter.py
+!ops/agy_oauth_settings.json

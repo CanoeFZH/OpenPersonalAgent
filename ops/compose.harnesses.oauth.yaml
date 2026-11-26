@@ -1,0 +1,78 @@
+name: personal-agent-harnesses
+
+# Standalone OAuth deployment for the Antigravity worker only.
+# Reuses service name, loopback port 8785, worker token, and Compose network alias,
+# while omitting proxy credentials and mounting /run/agy-home (and thus .gemini) read-only
+# so neither settings.json nor its ancestor directories can be renamed or replaced.
+services:
+  antigravity:
+    user: "${PA_UID:?set PA_UID}:${PA_GID:?set PA_GID}"
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: local
+      options:
+        max-size: 5m
+        max-file: "2"
+    build: {context: .., dockerfile: ops/Dockerfile.harness, target: antigravity}
+    image: personal-agent-harness-antigravity:local
+    environment:
+      PA_ANTIGRAVITY_AUTH: oauth
+      PA_AGY_MODEL: "${PA_AGY_MODEL:-}"
+      PA_AGY_EFFORT: "${PA_AGY_EFFORT:-}"
+    volumes:
+      - type: bind
+        source: "${PA_RUNTIME_DIR:?set PA_RUNTIME_DIR}/antigravity-cloud.token"
+        target: /run/harness.token
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${PA_AGY_BIN:?set PA_AGY_BIN}"
+        target: /usr/local/bin/agy
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${PA_HARNESS_DIR:?set PA_HARNESS_DIR}/agy-home"
+        target: /run/agy-home
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${PA_HARNESS_DIR:?set PA_HARNESS_DIR}/agy-home/.gemini/antigravity-cli"
+        target: /run/agy-home/.gemini/antigravity-cli
+        read_only: false
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${PA_HARNESS_DIR:?set PA_HARNESS_DIR}/agy-home/.gemini/config"
+        target: /run/agy-home/.gemini/config
+        read_only: false
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${PA_HARNESS_DIR:?set PA_HARNESS_DIR}/agy-home/.config"
+        target: /run/agy-home/.config
+        read_only: false
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${PA_HARNESS_DIR:?set PA_HARNESS_DIR}/agy-home/.pa-lock"
+        target: /run/agy-home/.pa-lock
+        read_only: false
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./agy_oauth_settings.json
+        target: /run/agy-home/.gemini/antigravity-cli/settings.json
+        read_only: true
+        bind: {create_host_path: false}
+    ports: ["127.0.0.1:8785:8785"]
+    networks:
+      assistant: {aliases: [pa-harness-antigravity]}
+    command: ["--kind", "antigravity", "--token-file", "/run/harness.token", "--host", "0.0.0.0", "--port", "8785",
+              "--agy-bin", "/usr/local/bin/agy", "--agy-home", "/run/agy-home"]
+
+networks:
+  assistant:
+    external: true
+    name: personal-agent_default

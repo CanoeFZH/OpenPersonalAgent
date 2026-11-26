@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Runtime state, databases, tokens, and secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+runtime/
+runtime-data/
+wechat-state/
+.runtime/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.token
+*.key
+*.pem
+model.json
+harnesses.json
+gemini-api.json
+.dispatch-locks/
+inbox-files/
+
+# OS & Editors
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo

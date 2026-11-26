@@ -1,0 +1,37 @@
+{
+	admin off
+}
+
+{$PA_PUBLIC_DOMAIN} {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		X-Frame-Options "DENY"
+		-Server
+	}
+
+	request_body {
+		max_size 12MB
+	}
+
+	@blocked_metrics {
+		path /metrics /metrics/* /metrics-ui /metrics-ui/* /api/metrics /api/metrics/* /grafana /grafana/*
+	}
+
+	handle @blocked_metrics {
+		respond "Not Found" 404
+	}
+
+	@api {
+		path /health /api/*
+	}
+
+	handle @api {
+		reverse_proxy backend:8765
+	}
+
+	handle {
+		respond "Not Found" 404
+	}
+}

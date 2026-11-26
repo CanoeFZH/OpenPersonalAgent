@@ -1,0 +1,121 @@
+name: open-personal-agent
+
+x-app: &app
+  build: .
+  image: open-personal-agent:local
+  pull_policy: never
+  user: "${OPA_UID:-10001}:${OPA_GID:-10001}"
+  restart: unless-stopped
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,noexec,mode=1777
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: local
+    options:
+      max-size: 10m
+      max-file: "3"
+
+services:
+  backend:
+    <<: *app
+    ports:
+      - "127.0.0.1:8765:8765"
+      - "127.0.0.1:8766:8766"
+      - "127.0.0.1:8780:8780"
+    volumes:
+      - type: bind
+        source: ${OPA_DATA_DIR:-./runtime-data}/runtime
+        target: /data/runtime
+        bind:
+          create_host_path: true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json, urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8765/health',timeout=3); assert r.status==200 and json.load(r).get('ok') is True"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Production Showcase: WeChat connector running on /api/v1/im/*
+  wechat:
+    <<: *app
+    profiles: [wechat]
+    network_mode: service:backend
+    depends_on:
+      backend:
+        condition: service_healthy
+        restart: true
+    volumes:
+      - type: bind
+        source: ${OPA_DATA_DIR:-./runtime-data}/wechat
+        target: /data/wechat
+        bind:
+          create_host_path: true
+      - type: bind
+        source: ${OPA_DATA_DIR:-./runtime-data}/runtime/admin.token
+        target: /run/open-personal-agent/admin.token
+        read_only: true
+        bind:
+          create_host_path: false
+    command:
+      [
+        "python", "-m", "connectors.wechat",
+        "--state-dir", "/data/wechat",
+        "--api-url", "http://127.0.0.1:8765",
+        "--metrics-url", "http://127.0.0.1:8766",
+        "--api-token-file", "/run/open-personal-agent/admin.token",
+        "run"
+      ]
+
+  # Optional Starter: Telegram Bot API connector running on /api/v1/im/*
+  telegram:
+    <<: *app
+    profiles: [telegram]
+    network_mode: service:backend
+    depends_on:
+      backend:
+        condition: service_healthy
+        restart: true
+    environment:
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TELEGRAM_ALLOWED_CHAT_ID: "${TELEGRAM_ALLOWED_CHAT_ID:-}"
+    volumes:
+      - type: bind
+        source: ${OPA_DATA_DIR:-./runtime-data}/runtime
+        target: /data/runtime
+        read_only: true
+    command:
+      [
+        "python", "-m", "connectors.telegram",
+        "--backend", "http://127.0.0.1:8765",
+        "--state-dir", "/data/runtime"
+      ]
+
+  # Optional Starter: Universal HTTP Webhook connector (Slack/Discord/Feishu/DingTalk/custom)
+  webhook:
+    <<: *app
+    profiles: [webhook]
+    network_mode: service:backend
+    depends_on:
+      backend:
+        condition: service_healthy
+        restart: true
+    environment:
+      WEBHOOK_INBOUND_SECRET: "${WEBHOOK_INBOUND_SECRET:-}"
+      WEBHOOK_OUTBOX_SECRET: "${WEBHOOK_OUTBOX_SECRET:-}"
+      WEBHOOK_REPLY_URL: "${WEBHOOK_REPLY_URL:-}"
+    volumes:
+      - type: bind
+        source: ${OPA_DATA_DIR:-./runtime-data}/runtime
+        target: /data/runtime
+        read_only: true
+    command:
+      [
+        "python", "-m", "connectors.webhook",
+        "--backend", "http://127.0.0.1:8765",
+        "--state-dir", "/data/runtime",
+        "--host", "0.0.0.0",
+        "--port", "8780"
+      ]

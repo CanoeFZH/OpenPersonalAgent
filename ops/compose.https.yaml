@@ -1,0 +1,35 @@
+name: personal-agent-https
+
+services:
+  https-gateway:
+    image: caddy:2.9-alpine
+    restart: unless-stopped
+    init: true
+    security_opt: ["no-new-privileges:true"]
+    env_file: ["${PA_DATA_DIR:?set PA_DATA_DIR}/https.env"]
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - type: bind
+        source: ./Caddyfile
+        target: /etc/caddy/Caddyfile
+        read_only: true
+      - type: bind
+        source: "${PA_DATA_DIR:?set PA_DATA_DIR}/caddy-data"
+        target: /data
+      - type: bind
+        source: "${PA_DATA_DIR:?set PA_DATA_DIR}/caddy-config"
+        target: /config
+    networks:
+      - assistant
+    logging:
+      driver: local
+      options:
+        max-size: 5m
+        max-file: "2"
+
+networks:
+  assistant:
+    external: true
+    name: personal-agent_default

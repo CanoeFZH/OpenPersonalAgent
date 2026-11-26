@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Personal Agent · Grafana 风格观测面板（仅限私有回环）</title>
+<style>
+  body{margin:0;background:#111217;color:#d8d9da;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+  header{display:flex;align-items:center;justify-content:space-between;padding:14px 20px;background:#181b1f;border-bottom:1px solid #2c3235}
+  h1{margin:0;font-size:16px;font-weight:600;color:#fff}
+  .controls{display:flex;gap:8px;align-items:center}
+  input,button{background:#22252b;color:#fff;border:1px solid #3c4248;border-radius:4px;padding:6px 10px;font-size:13px}
+  button{background:#3274d9;border-color:#3274d9;cursor:pointer}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:14px;padding:16px}
+  .card{background:#181b1f;border:1px solid #2c3235;border-radius:6px;padding:14px}
+  .card h2{margin:0 0 10px;font-size:14px;color:#8ab8ff}
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  th,td{padding:5px 6px;border-bottom:1px solid #25292e;text-align:left}
+  .ok{color:#73bf69}.warn{color:#ff9830}.err{color:#f2495c}.muted{color:#8e8e8e}
+</style>
+</head>
+<body>
+<header>
+  <h1>Personal Agent · 实时观测面板（私有回环）</h1>
+  <div class="controls">
+    <input id="tok" type="password" placeholder="输入管理员 / metrics 只读令牌">
+    <button id="refresh">立即刷新</button>
+    <span id="stamp" class="muted">未加载</span>
+  </div>
+</header>
+<div class="grid">
+  <section class="card"><h2>1. 采集源健康与新鲜度</h2><div id="sources" class="muted">等待令牌…</div></section>
+  <section class="card"><h2>2. 微信队列积压与心跳</h2><div id="bridge" class="muted">等待令牌…</div></section>
+  <section class="card"><h2>3. 分阶段延迟 p50 / p95（秒）</h2><div id="latencies" class="muted">等待令牌…</div></section>
+  <section class="card"><h2>4. 供应商原始状态与本跳错误</h2><div id="errors" class="muted">等待令牌…</div></section>
+</div>
+<script>
+function quantile(h, q) {
+  if (!h.count) return '—';
+  const target = h.count * q;
+  for (let i = 0; i < h.buckets.length; i++) {
+    if (h.counts[i] >= target) return h.buckets[i] + 's';
+  }
+  return '>' + h.buckets[h.buckets.length - 1] + 's';
+}
+function el(tag, text, cls) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = String(text);
+  return n;
+}
+function renderTable(container, headers, rows) {
+  container.textContent = '';
+  if (!rows.length) { container.appendChild(el('div', '暂无样本', 'muted')); return; }
+  const t = document.createElement('table');
+  const tr = document.createElement('tr');
+  headers.forEach(h => tr.appendChild(el('th', h)));
+  t.appendChild(tr);
+  rows.forEach(r => {
+    const row = document.createElement('tr');
+    r.forEach(cell => row.appendChild(el('td', cell.text ?? cell, cell.cls || '')));
+    t.appendChild(row);
+  });
+  container.appendChild(t);
+}
+async function load() {
+  const token = document.getElementById('tok').value.trim();
+  if (!token) return;
+  const res = await fetch('/api/metrics', {headers: {'Authorization': 'Bearer ' + token}});
+  if (!res.ok) {
+    document.getElementById('stamp').textContent = '鉴权或加载失败 HTTP ' + res.status;
+    return;
+  }
+  const data = await res.json();
+  document.getElementById('stamp').textContent = '已更新 ' + new Date().toLocaleTimeString();
+  const sources = Object.entries(data.sources || {}).map(([name, m]) => [
+    name,
+    {text: m.stale ? 'STALE' : 'ONLINE', cls: m.stale ? 'err' : 'ok'},
+    m.snapshot ? m.snapshot.series_count : 0
+  ]);
+  renderTable(document.getElementById('sources'), ['组件', '状态', '序列数'], sources);
+  const brRows = [];
+  const br = data.sources && data.sources.bridge && data.sources.bridge.snapshot;
+  if (br) {
+    (br.gauges || []).forEach(g => brRows.push([g.name.replace(/^pa_bridge_/, ''), JSON.stringify(g.labels), g.value]));
+  }
+  renderTable(document.getElementById('bridge'), ['指标', '维度', '当前值'], brRows);
+  const latRows = [];
+  Object.entries(data.sources || {}).forEach(([src, m]) => {
+    (m.snapshot && m.snapshot.histograms || []).forEach(h => {
+      latRows.push([src + ' · ' + h.name.replace(/^pa_/, ''), JSON.stringify(h.labels), quantile(h, 0.5), quantile(h, 0.95), h.count]);
+    });
+  });
+  renderTable(document.getElementById('latencies'), ['指标', '维度', 'p50', 'p95', '样本数'], latRows);
+  const errRows = [];
+  Object.entries(data.sources || {}).forEach(([src, m]) => {
+    (m.snapshot && m.snapshot.counters || []).forEach(c => {
+      if (c.name.includes('upstream') || c.name.includes('error') || c.name.includes('degraded') || c.name.includes('breaker') || c.name.includes('http_requests')) {
+        errRows.push([src + ' · ' + c.name.replace(/^pa_/, ''), JSON.stringify(c.labels), c.value]);
+      }
+    });
+  });
+  renderTable(document.getElementById('errors'), ['计数器', '维度', '累计值'], errRows);
+}
+document.getElementById('refresh').onclick = load;
+setInterval(load, 15000);
+</script>
+</body>
+</html>

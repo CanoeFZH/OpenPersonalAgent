@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>个人助手 · 名称待定</title><link rel="stylesheet" href="/app.css"></head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-mark">✳</span><div>个人助手<small>名称待定 · 私人空间</small></div></div>
+    <nav aria-label="主导航">
+      <button data-view="chat" class="nav active"><span>◌</span> 和助手聊聊</button>
+      <button data-view="items" class="nav"><span>☷</span> 正在跟进 <b id="active-count">0</b></button>
+      <button data-view="inbox" class="nav"><span>▤</span> 资料收件箱</button>
+      <button data-view="memories" class="nav"><span>◇</span> 记住的背景</button>
+      <button data-view="harness" class="nav"><span>⇄</span> 运行服务</button>
+      <button data-view="model" class="nav"><span>↗</span> 连接模型</button>
+    </nav>
+    <div class="sidebar-bottom"><span id="connection-status">尚未连接</span><button id="disconnect" class="text-button" hidden>断开本机连接</button><small>微信里随手说，这里看进展。</small></div>
+  </aside>
+  <main>
+    <header class="topbar"><div><span class="eyebrow">YOUR PERSONAL AGENT</span><h1 id="view-title">和助手聊聊</h1></div><span id="mode-badge" class="badge">读取状态</span></header>
+    <div id="mode-notice" class="notice" hidden></div>
+    <div id="error" role="alert" class="error" hidden></div>
+    <section id="pair-panel" class="pair-panel" hidden>
+      <span class="eyebrow">只连接你自己的空间</span><h2>把助手接到这里。</h2>
+      <p>输入服务启动时显示的一次性配对码。配对后，这台设备可以查看和更新你的事项。</p>
+      <form id="pair-form"><label for="pair-code">配对码</label><div class="input-row"><input id="pair-code" inputmode="numeric" autocomplete="one-time-code" placeholder="输入配对码" required maxlength="64"><button class="primary" type="submit">连接</button></div></form>
+    </section>
+    <div id="workspace" hidden>
+      <section id="chat-view" class="view">
+        <div class="chat-layout"><div class="conversation">
+          <div id="messages" class="messages" aria-live="polite"></div>
+          <form id="chat-form" class="composer"><label class="sr-only" for="chat-input">给助手发消息</label><textarea id="chat-input" rows="2" maxlength="12000" placeholder="聊聊想法，或交代一件事……" required></textarea><div class="composer-footer"><span>聊天会保留；交代的事情才进入事项</span><button class="primary" id="send" type="submit">发送 ↗</button></div></form>
+        </div><aside class="context"><div class="section-label">放在心上的事 <span id="context-count">0</span></div><div id="context-items"></div><div class="context-foot">事实与建议分开记录。<br>每次进展，都能找到来处。</div></aside></div>
+      </section>
+      <section id="items-view" class="view" hidden>
+        <div class="toolbar"><input id="search" aria-label="搜索事项" placeholder="搜索事情、原文或下一步"><select id="filter" aria-label="筛选状态"><option value="active">进行中</option><option value="all">全部</option><option value="waiting">等待对方</option><option value="paused">已暂停</option><option value="done">已完成</option></select></div>
+        <div id="item-list" class="item-grid"></div>
+      </section>
+      <section id="inbox-view" class="view" hidden>
+        <div class="section-intro"><h2>先收好，再决定怎么用。</h2><p>粘贴一段文字，或上传一个文件。收件只保存资料；分析、存为资料、转成任务，都由你点击决定。</p></div>
+        <div class="inbox-layout"><div class="inbox-left">
+          <form id="inbox-upload-form" class="inbox-upload-form">
+            <div class="inbox-tabs" role="group" aria-label="收件方式"><button class="secondary selected" type="button" data-inbox-mode="text">粘贴文字</button><button class="secondary" type="button" data-inbox-mode="file">选择文件</button></div>
+            <label for="inbox-title">标题（选填）</label><input id="inbox-title" maxlength="160" placeholder="方便以后找到这份资料">
+            <div id="inbox-text-fields"><label for="inbox-text">资料原文</label><textarea id="inbox-text" rows="6" maxlength="40000" placeholder="粘贴文字或链接，最多 40,000 字。不会自动抓取链接正文。"></textarea></div>
+            <div id="inbox-file-fields" hidden><label for="inbox-file">文件 · 最大 8 MiB</label><input id="inbox-file" type="file"><p id="inbox-file-name" class="muted">还没有选择文件</p></div>
+            <p class="muted">支持提取 UTF-8 文本、Markdown、CSV、JSON、DOCX 与文本 PDF。其他格式保留原文件；图片与扫描 PDF 暂不做文字识别。</p>
+            <button class="primary" id="inbox-upload" type="submit">保存到收件箱</button><p id="inbox-upload-status" role="status" class="muted"></p>
+          </form>
+          <div class="inbox-list-heading"><h3>收到的资料</h3><button class="text-button" id="inbox-refresh" type="button">刷新</button></div><div id="inbox-list" class="inbox-list"></div>
+        </div><div id="inbox-detail" class="inbox-detail" aria-live="polite"><div class="empty">选择一份资料，查看原文、摘要和下一步。</div></div></div>
+      </section>
+      <section id="memories-view" class="view" hidden>
+        <label class="memory-setting"><input type="checkbox" id="memory-enabled">在对话中记住并使用我的偏好</label>
+        <p id="memory-status" class="muted" role="status"></p>
+        <div id="memory-list" class="memory-list"></div>
+      </section>
+      <section id="harness-view" class="view" hidden>
+        <form id="harness-form" class="model-form">
+          <p id="harness-current" role="status"></p>
+          <label for="harness-target">下一次对话使用的服务</label>
+          <select id="harness-target" required></select>
+          <p class="muted">切换后，助手会把处理请求所需的对话和相关记忆交给所选服务。微信里也可以发送 <code>/harness</code> 查看选择。</p>
+          <button type="submit" class="primary" id="harness-submit" disabled>切换服务</button>
+          <p id="harness-result" role="status"></p>
+        </form>
+      </section>
+      <section id="model-view" class="view" hidden><div class="section-intro"><h2>让助手真正理解你。</h2><p>填写你已有的模型服务。密钥只保存到本机后端，不会放进小程序源码。</p></div><form id="model-form" class="model-form"><label for="model-base">服务地址</label><input id="model-base" type="url" value="https://api.deepseek.com" required placeholder="https://api.deepseek.com"><label for="model-name">模型名称</label><input id="model-name" value="deepseek-flash" required placeholder="填写账号可用的模型名称"><label for="model-key">API 密钥</label><input id="model-key" type="password" autocomplete="new-password" placeholder="首次连接请填写；已配置可留空沿用"><p class="muted">支持兼容 Chat Completions 的服务。点击后会发送一条简短测试请求，不附带你的事项和聊天内容；费用按模型服务商规则计算。</p><button type="submit" class="primary" id="model-submit">保存并测试连接</button><p id="model-result" role="status"></p></form></section>
+    </div>
+  </main>
+</div>
+<dialog id="detail-dialog"><div class="dialog-header"><span class="eyebrow">这件事的来龙去脉</span><button id="close-detail" aria-label="关闭详情" class="icon-button">×</button></div><div id="detail-content"></div></dialog>
+<dialog id="memory-dialog" aria-labelledby="memory-edit-title"><form id="memory-edit-form">
+  <h2 id="memory-edit-title">纠正记忆</h2>
+  <label class="sr-only" for="memory-edit-text">修正后的内容</label>
+  <textarea id="memory-edit-text" maxlength="2000" rows="4" required></textarea>
+  <p id="memory-edit-error" role="alert" class="error" hidden></p>
+  <div class="detail-actions"><button id="memory-save" class="primary" type="submit">保存修改</button><button id="memory-cancel" type="button" class="secondary">取消</button></div>
+</form></dialog>
+<script src="/memory.js"></script>
+<script src="/app.js"></script>
+<script src="/inbox.js"></script>
+</body></html>

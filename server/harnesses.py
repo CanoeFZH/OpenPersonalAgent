@@ -1,0 +1,461 @@
+"""Route model requests to named, operator-configured harness workers."""
+import http.client
+from http.client import HTTPException
+import ipaddress
+import json
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
+import urllib.error
+import urllib.request
+from .telemetry import parse_retry_after, sanitize_label
+
+KINDS = {'codex': 'Codex', 'deepseekharness': 'DeepSeek Harness', 'cc': 'Claude Code (CC)', 'antigravity': 'Antigravity'}
+LOCATIONS = {'local': '本地', 'cloud': '云端'}
+TARGETS = {f'{kind}-{place}': (kind, place) for kind in KINDS for place in LOCATIONS}
+COMPOSE_ENDPOINTS = {f'{kind}-cloud': f'pa-harness-{kind}:{port}'
+                     for kind, port in (('codex', 8781), ('deepseekharness', 8782), ('cc', 8783), ('antigravity', 8785))}
+SECURITY_CONFIG_HEALTH_REASONS = (
+    '尚未安装或指定 Antigravity CLI 可执行程序',
+    'Antigravity CLI 版本与已审计版本不一致',
+    'Antigravity OAuth 目录无效、权限过宽或包含符号链接',
+    'Antigravity OAuth 权限策略缺失或未锁定',
+    'Antigravity 个人账号尚未登录，请先执行官方 OAuth 登录',
+    'Antigravity OAuth 凭据文件权限过宽或包含符号链接',
+)
+OAUTH_SECURITY_CONFIG_HEALTH_REASONS = (
+    *SECURITY_CONFIG_HEALTH_REASONS,
+    '尚未安装或指定此 Harness 的执行程序',
+    '此 Harness 的离线安装检查未通过',
+)
+PUBLIC_HEALTH_REASONS = (
+    '尚未安装或指定此 Harness 的执行程序', '此 Harness 的离线安装检查未通过',
+    'CLI 的工具隔离检查未通过', 'Codex CLI 的工具隔离检查未通过', 'Claude Code CLI 缺少所需的隔离选项',
+    '服务未配置独立的 CODEX_API_KEY', '服务未配置独立的 ANTHROPIC_API_KEY', '服务未配置独立的 DEEPSEEK_API_KEY',
+    '服务未配置独立的 GEMINI_API_KEY',
+    'Gemini 代理尚未配置 GEMINI_API_KEY', '无法验证 Gemini 代理连接',
+    'DeepSeek 代理尚未配置 DEEPSEEK_API_KEY', 'AWS Bedrock 代理尚未配置 AWS_BEARER_TOKEN_BEDROCK',
+    '无法验证模型代理连接', '模型代理的当前上游与服务设置不一致',
+    *SECURITY_CONFIG_HEALTH_REASONS,
+    'Antigravity 个人账号授权已失效，请重新登录',
+)
+
+
+class HarnessError(Exception):
+    def __init__(self, message, *, stage='worker', kind='unknown', upstream_status='none',
+                 http_status=None, retry_after_seconds=None, provider=None, body_sent=True):
+        super().__init__(message)
+        self.stage = sanitize_label('stage', stage)
+        self.kind = sanitize_label('kind', kind)
+        self.upstream_status = sanitize_label('status', upstream_status)
+        self.http_status = http_status
+        self.retry_after_seconds = retry_after_seconds
+        self.provider = sanitize_label('provider', provider) if provider else None
+        self.body_sent = bool(body_sent)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def command(text):
+    match = re.fullmatch(r'/harness(?:[ \t]+([a-z0-9-]+))?', text.strip(), re.I)
+    if match:
+        return (match[1] or 'list').lower()
+    match = re.fullmatch(r'切换(?:到|至)?[ \t]*(本地|云端)[ \t]*'
+                         r'(codex|deepseek[ \t]*harness|cc|claude[ \t]*code(?:[ \t]*\(cc\))?|antigravity|agy)',
+                         text.strip(), re.I)
+    if match:
+        place = 'local' if match[1] == '本地' else 'cloud'
+        name = ''.join(match[2].lower().split())
+        kind = 'cc' if name.startswith('claude') else 'antigravity' if name == 'agy' else name
+        return kind + '-' + place
+    if text.strip() in ('切换到默认', '切换到默认模型'):
+        return 'default'
+    return None
+
+
+def validate_origin(value, target):
+    if not isinstance(value, str) or not value or any(c.isspace() for c in value) or '\\' in value:
+        raise HarnessError('Harness 地址无效。')
+    try:
+        url = urlsplit(value)
+        host = url.hostname
+        if not host or url.username is not None or url.password is not None or url.path not in ('', '/') or url.query or url.fragment:
+            raise ValueError
+        if url.port == 0:
+            raise ValueError
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = host.lower() == 'localhost'
+        compose_peer = url.netloc == COMPOSE_ENDPOINTS.get(target)
+        if url.scheme != 'https' and not (url.scheme == 'http' and (loopback or compose_peer)):
+            raise ValueError
+    except ValueError:
+        raise HarnessError('Harness 地址需要 HTTPS、本机回环地址或对应的 Compose 私网服务。') from None
+    return value.rstrip('/')
+
+
+class Harnesses:
+    def __init__(self, state_dir, get_meta, set_meta, *, transaction=None, on_change=None):
+        self.directory = Path(state_dir).resolve()
+        self.get_meta = get_meta
+        self.set_meta = set_meta
+        self._transaction = transaction
+        self._on_change = on_change
+        self.client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        self._expect_continue_support = {}
+
+    @property
+    def active(self):
+        return self.get_meta('active_harness') or 'default'
+
+    @property
+    def active_version(self):
+        raw = self.get_meta('active_harness_version')
+        try:
+            return int(raw) if raw is not None else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def active_snapshot(self):
+        if self._transaction is not None:
+            with self._transaction():
+                return self.active, self.active_version
+        return self.active, self.active_version
+
+    def registry(self):
+        path = self.directory / 'harnesses.json'
+        if not path.exists() and not path.is_symlink():
+            return {}
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 32768:
+                raise ValueError
+            config = json.loads(path.read_bytes())
+            targets = config['targets']
+            if not isinstance(targets, dict) or set(targets) - TARGETS.keys():
+                raise ValueError
+            return targets
+        except (OSError, ValueError, KeyError, TypeError):
+            raise HarnessError('Harness 注册配置无效，请检查运行目录的 harnesses.json。') from None
+
+    def describe(self):
+        problem = None
+        try:
+            configs = self.registry()
+        except HarnessError as exc:
+            configs, problem = {}, str(exc)
+        options = [{'id': 'default', 'kind': 'default', 'location': None, 'label': '默认模型／规则', 'configured': True}]
+        for target, (kind, place) in TARGETS.items():
+            options.append({'id': target, 'kind': kind, 'location': place,
+                            'label': LOCATIONS[place] + ' ' + KINDS[kind], 'configured': target in configs})
+        result = {'target': self.active, 'options': options}
+        if problem:
+            result['configuration_error'] = problem
+        return result
+
+    def endpoint(self, target):
+        config = self.registry().get(target)
+        if not isinstance(config, dict):
+            raise HarnessError('此 Harness 尚未配置。')
+        origin = validate_origin(config.get('origin'), target)
+        try:
+            name = Path(config['token_file'])
+            if name.is_absolute() or '..' in name.parts or not name.parts or name.name in ('admin.token', 'model.json', 'harnesses.json'):
+                raise ValueError
+            path = self.directory / name
+            if path.resolve() != path or not path.is_file() or path.stat().st_size > 4096:
+                raise ValueError
+            token = path.read_text().strip()
+            if not re.fullmatch(r'[!-~]{16,4096}', token):
+                raise ValueError
+        except (KeyError, ValueError, TypeError, OSError, RuntimeError):
+            raise HarnessError('Harness 专用令牌文件不可用，请检查服务端配置。') from None
+        return origin, token
+
+    def _raise_http_error(self, code, raw_err, headers, *, body_sent=True):
+        retry_hdr = parse_retry_after(headers.get('Retry-After') if headers else None)
+        stage = 'worker'
+        default_kind = {
+            401: 'backend_auth', 403: 'backend_auth', 409: 'proxy_upstream_mismatch',
+            429: 'worker_busy', 503: 'worker_not_ready',
+        }.get(code, 'unknown')
+        kind, up_status, retry_after, provider = default_kind, 'none', retry_hdr, None
+        try:
+            err_doc = json.loads(raw_err) if raw_err else {}
+            if isinstance(err_doc, dict):
+                meta = err_doc.get('error') if isinstance(err_doc.get('error'), dict) else err_doc
+                if isinstance(meta.get('stage'), str):
+                    stage = meta['stage']
+                if isinstance(meta.get('kind'), str):
+                    kind = meta['kind']
+                if meta.get('upstream_status') is not None:
+                    up_status = str(meta['upstream_status'])
+                if meta.get('retry_after_seconds') is not None:
+                    parsed_ra = parse_retry_after(meta['retry_after_seconds'])
+                    if parsed_ra is not None:
+                        retry_after = parsed_ra
+                if meta.get('provider') == 'agy-oauth':
+                    provider = 'agy-oauth'
+        except (ValueError, TypeError):
+            pass
+        if code in (401, 403):
+            raise HarnessError('Harness 身份验证失败，请核对专用令牌。', stage='worker', kind='backend_auth',
+                               upstream_status=str(code), http_status=code, body_sent=body_sent) from None
+        raise HarnessError(f'Harness 请求失败（HTTP {code}）。', stage=stage, kind=kind,
+                           upstream_status=up_status, http_status=code,
+                           retry_after_seconds=retry_after, provider=provider, body_sent=body_sent) from None
+
+    def _request_expect_continue(self, origin, route, body, headers, timeout):
+        """Send `/v1/media` with strict RFC 7231 `Expect: 100-continue`.
+
+        NEVER transmits a single byte of audio/image payload unless the worker explicitly replies
+        `100 Continue`, so mismatched/incapable/slow workers reject pre-body (e.g. 409/400/503)
+        with strictly 0 payload bytes sent on the wire.
+        """
+        url = urlsplit(origin)
+        conn_cls = http.client.HTTPSConnection if url.scheme == 'https' else http.client.HTTPConnection
+        port = url.port or (443 if url.scheme == 'https' else 80)
+        conn = conn_cls(url.hostname, port, timeout=timeout)
+        body_sent = False
+        try:
+            conn.connect()
+            conn.putrequest('POST', route)
+            for k, v in headers.items():
+                conn.putheader(k, v)
+            conn.putheader('Content-Length', str(len(body)))
+            conn.putheader('Connection', 'close')
+            conn.putheader('Expect', '100-continue')
+            conn.endheaders()
+            resp = conn.response_class(conn.sock, method='POST')
+            try:
+                _, status, _ = resp._read_status()
+                hdrs = http.client.parse_headers(resp.fp)
+                if status == 100:
+                    body_sent = True
+                    try:
+                        conn.send(body)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    resp.begin()
+                    status, hdrs, raw = resp.status, resp.headers, resp.read(262145)
+                else:
+                    clen = hdrs.get('Content-Length')
+                    to_read = min(4096, int(clen)) if (clen and clen.isdigit()) else 4096
+                    raw = resp.fp.read(to_read)
+            finally:
+                resp.close()
+        except TimeoutError:
+            raise HarnessError('无法连接 Harness 或响应格式无效，请检查该服务。',
+                               stage='worker', kind='worker_timeout', upstream_status='none',
+                               body_sent=body_sent) from None
+        except (OSError, HTTPException) as exc:
+            is_to = isinstance(getattr(exc, 'reason', None), TimeoutError)
+            raise HarnessError('无法连接 Harness 或响应格式无效，请检查该服务。',
+                               stage='worker', kind='worker_timeout' if is_to else 'network',
+                               upstream_status='none', body_sent=body_sent) from None
+        finally:
+            conn.close()
+        if status != 200:
+            self._raise_http_error(status, raw[:4096], hdrs, body_sent=body_sent)
+        if len(raw) > 262144:
+            raise ValueError
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            raise ValueError
+        return value
+
+    def _request_direct_resilient(self, origin, route, body, headers, timeout):
+        """Send `/v1/media` directly (compatible with baseline 665cffe workers lacking 100-continue)
+        while still reading any pre-body HTTP error (e.g. 503 proxy_config on hot-swapped OAuth)
+        if sending a 1 MiB–8 MiB image hits `BrokenPipeError`/`ConnectionResetError`."""
+        url = urlsplit(origin)
+        conn_cls = http.client.HTTPSConnection if url.scheme == 'https' else http.client.HTTPConnection
+        port = url.port or (443 if url.scheme == 'https' else 80)
+        conn = conn_cls(url.hostname, port, timeout=timeout)
+        body_sent = False
+        try:
+            conn.connect()
+            conn.putrequest('POST', route)
+            for k, v in headers.items():
+                conn.putheader(k, v)
+            conn.putheader('Content-Length', str(len(body)))
+            conn.putheader('Connection', 'close')
+            conn.endheaders()
+            body_sent = True
+            view = memoryview(body)
+            offset = 0
+            send_err = None
+            # Send full body in chunks without polling raw socket readability (TLS 1.3 post-handshake
+            # NewSessionTicket control records make the socket readable before any HTTP response exists).
+            # If the peer rejects & closes early (EPIPE, ECONNRESET, macOS ENOTCONN/EPROTOTYPE, SSLError),
+            # still attempt `conn.getresponse()` to recover any queued HTTP error (e.g. 503 proxy_config).
+            while offset < len(view):
+                try:
+                    conn.send(view[offset:offset + 65536])
+                    offset += 65536
+                except TimeoutError:
+                    raise
+                except OSError as exc:
+                    send_err = exc
+                    break
+            try:
+                resp = conn.getresponse()
+            except Exception:
+                if send_err is not None:
+                    raise send_err
+                raise
+            try:
+                status, hdrs, raw = resp.status, resp.headers, resp.read(262145)
+            finally:
+                resp.close()
+        except TimeoutError:
+            raise HarnessError('无法连接 Harness 或响应格式无效，请检查该服务。',
+                               stage='worker', kind='worker_timeout', upstream_status='none',
+                               body_sent=body_sent) from None
+        except (OSError, HTTPException) as exc:
+            is_to = isinstance(getattr(exc, 'reason', None), TimeoutError)
+            raise HarnessError('无法连接 Harness 或响应格式无效，请检查该服务。',
+                               stage='worker', kind='worker_timeout' if is_to else 'network',
+                               upstream_status='none', body_sent=body_sent) from None
+        finally:
+            conn.close()
+        if status != 200:
+            self._raise_http_error(status, raw[:4096], hdrs, body_sent=body_sent)
+        if len(raw) > 262144:
+            raise ValueError
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            raise ValueError
+        return value
+
+    def request(self, target, route, payload=None, *, timeout=None, extra_headers=None):
+        origin, token = self.endpoint(target)
+        body = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
+        headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}
+        if extra_headers:
+            headers.update(extra_headers)
+        effective_timeout = timeout if timeout is not None else (110 if body is not None else 8)
+        try:
+            is_antigravity = TARGETS.get(target, (None,))[0] == 'antigravity'
+            media_kind = headers.get('X-Personal-Agent-Media-Kind')
+            if body is not None and route == '/v1/media' and media_kind:
+                if media_kind == 'voice_audio' and (is_antigravity or self._expect_continue_support.get(origin, True)):
+                    return self._request_expect_continue(origin, route, body, headers, effective_timeout)
+                if media_kind in ('image', 'voice_transcript'):
+                    if self._expect_continue_support.get(origin, False):
+                        return self._request_expect_continue(origin, route, body, headers, effective_timeout)
+                    if is_antigravity:
+                        return self._request_direct_resilient(origin, route, body, headers, effective_timeout)
+            if body is not None and is_antigravity and route == '/v1/run':
+                return self._request_direct_resilient(origin, route, body, headers, effective_timeout)
+            request = urllib.request.Request(origin + route, data=body, headers=headers)
+            with self.client.open(request, timeout=effective_timeout) as response:
+                if route == '/health':
+                    resp_hdrs = getattr(response, 'headers', None)
+                    self._expect_continue_support[origin] = bool(
+                        resp_hdrs and str(resp_hdrs.get('X-Personal-Agent-Expect-Continue') or '').strip() == '1'
+                    )
+                raw = response.read(262145)
+            if len(raw) > 262144:
+                raise ValueError
+            value = json.loads(raw)
+            if not isinstance(value, dict):
+                raise ValueError
+            return value
+        except HarnessError:
+            raise
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            raw_err = b''
+            try:
+                raw_err = exc.read(4096)
+            except OSError:
+                pass
+            hdrs = exc.headers
+            exc.close()
+            self._raise_http_error(code, raw_err, hdrs)
+        except TimeoutError:
+            raise HarnessError('无法连接 Harness 或响应格式无效，请检查该服务。',
+                               stage='worker', kind='worker_timeout', upstream_status='none') from None
+        except ValueError:
+            raise HarnessError('无法连接 Harness 或响应格式无效，请检查该服务。',
+                               stage='worker', kind='bad_json', upstream_status='none') from None
+        except (OSError, HTTPException) as exc:
+            is_to = isinstance(getattr(exc, 'reason', None), TimeoutError)
+            raise HarnessError('无法连接 Harness 或响应格式无效，请检查该服务。',
+                               stage='worker', kind='worker_timeout' if is_to else 'network',
+                               upstream_status='none') from None
+
+    def fetch_metrics(self, target):
+        if target not in TARGETS:
+            raise HarnessError('未知 Harness 选项。', stage='worker', kind='invalid_input')
+        return self.request(target, '/metrics', timeout=2)
+
+    def check(self, target, *, timeout=None):
+        if target == 'default':
+            return
+        if not isinstance(target, str) or target not in TARGETS:
+            raise HarnessError('未知 Harness 选项，请查看 /harness 列表。')
+        health = self.request(target, '/health', timeout=timeout)
+        if health.get('kind') != TARGETS[target][0]:
+            raise HarnessError('Harness 类型不符，请核对服务地址。', stage='backend', kind='proxy_config')
+        if health.get('ready') is not True:
+            reason = health.get('reason')
+            provider = 'agy-oauth' if health.get('provider') == 'agy-oauth' else None
+            if reason in SECURITY_CONFIG_HEALTH_REASONS or (
+                provider == 'agy-oauth' and reason in OAUTH_SECURITY_CONFIG_HEALTH_REASONS
+            ):
+                raise HarnessError(f'Harness 尚未就绪。{reason}。', stage='worker', kind='proxy_config',
+                                   provider=provider or 'agy-oauth')
+            if reason in PUBLIC_HEALTH_REASONS:
+                raise HarnessError(f'Harness 尚未就绪。{reason}。', kind='worker_not_ready', provider=provider)
+            raise HarnessError('Harness 尚未就绪，请检查该服务的安装、登录或凭据。', kind='worker_not_ready', provider=provider)
+        return health
+
+    def select_checked(self, target):
+        def _apply():
+            version = self.active_version + 1
+            self.set_meta('active_harness', target)
+            self.set_meta('active_harness_version', str(version))
+        if self._transaction is not None:
+            with self._transaction():
+                _apply()
+        else:
+            _apply()
+        if self._on_change is not None:
+            self._on_change()
+
+    def commit_failover(self, expected_target, expected_version, new_target):
+        """Atomically switch active_harness ONLY if no manual or concurrent switch changed target/version."""
+        def _apply():
+            if self.active != expected_target or self.active_version != expected_version:
+                return False
+            self.set_meta('active_harness', new_target)
+            self.set_meta('active_harness_version', str(expected_version + 1))
+            return True
+        if self._transaction is not None:
+            with self._transaction():
+                committed = _apply()
+        else:
+            committed = _apply()
+        if committed and self._on_change is not None:
+            self._on_change()
+        return committed
+
+    def run(self, target, messages, *, timeout=None, priority=None):
+        if target not in TARGETS:
+            raise HarnessError('保存的 Harness 目标无效，请重新选择。', stage='backend', kind='invalid_input')
+        if priority in ('interactive', 'background'):
+            res = self.request(
+                target, '/v1/run', {'messages': messages}, timeout=timeout,
+                extra_headers={'X-Personal-Agent-Priority': priority},
+            )
+        else:
+            res = self.request(target, '/v1/run', {'messages': messages}, timeout=timeout)
+        result = res.get('result')
+        if not isinstance(result, dict):
+            raise HarnessError('Harness 没有返回有效的 JSON 对象。', stage='worker', kind='bad_json')
+        return result

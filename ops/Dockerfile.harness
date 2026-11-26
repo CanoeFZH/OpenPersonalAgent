@@ -1,0 +1,77 @@
+FROM node:24-bookworm-slim AS codex-cli
+RUN npm install --global --prefix /opt/cli --no-audit --no-fund @openai/codex@0.171.0 \
+    && native="$(find /opt/cli -type f -path '*/vendor/*/bin/codex' -print -quit)" \
+    && test -x "$native" && ln -s "$native" /opt/cli/codex-native
+
+FROM node:24-bookworm-slim AS cc-cli
+RUN npm install --global --prefix /opt/cli --no-audit --no-fund @anthropic-ai/claude-code@2.1.330 \
+    && node /opt/cli/lib/node_modules/@anthropic-ai/claude-code/install.cjs
+
+FROM python:3.12-slim-bookworm AS worker
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+COPY server/__init__.py server/telemetry.py server/media_payload.py server/harness_worker.py server/adapter_output.py ./server/
+RUN chmod 0555 /app/server && chmod 0444 /app/server/*.py
+USER 10001:10001
+RUN python -m server.harness_worker --help > /dev/null
+ENTRYPOINT ["python", "-m", "server.harness_worker"]
+
+FROM debian:bookworm-slim AS gemini-api-cli
+ARG TARGETARCH
+ARG GEMINI_API_VERSION=0.5.0
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && case "${TARGETARCH:-amd64}" in \
+         amd64) ARCH="x86_64"; SHA="fce229dd482ec1caff15cd147a293513ffb5a52390394e52136f85b4a497c742" ;; \
+         arm64) ARCH="arm64";  SHA="cea63e70982a06f81069318049bfca6db49042649c5ae635b3433cb3a2420d20" ;; \
+         *) echo "Unsupported arch: ${TARGETARCH}" >&2; exit 1 ;; \
+       esac \
+    && curl -fsSL "https://github.com/google-gemini/gemini-api-cli/releases/download/v${GEMINI_API_VERSION}/gemini-api_Linux_${ARCH}.tar.gz" -o /tmp/gemini-api.tar.gz \
+    && echo "${SHA}  /tmp/gemini-api.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/gemini-api.tar.gz -C /usr/local/bin gemini-api \
+    && chmod 0755 /usr/local/bin/gemini-api \
+    && rm -f /tmp/gemini-api.tar.gz
+
+FROM worker AS gemini-proxy
+USER root
+COPY --from=gemini-api-cli /usr/local/bin/gemini-api /usr/local/bin/gemini-api
+COPY server/bedrock_protocol.py server/deepseek_protocol.py server/gemini_protocol.py server/gemini_api_cli.py server/gemini_proxy.py ./server/
+RUN chmod 0555 /app/server && chmod 0444 /app/server/*.py
+USER 10001:10001
+RUN python -m server.gemini_proxy --help > /dev/null && gemini-api version
+ENTRYPOINT ["python", "-m", "server.gemini_proxy"]
+
+FROM worker AS codex
+USER root
+COPY --from=codex-cli /usr/local/bin/node /usr/local/bin/node
+COPY --from=codex-cli /opt/cli /opt/cli
+RUN ln -s /opt/cli/codex-native /usr/local/bin/codex
+USER 10001:10001
+RUN codex --version
+
+FROM worker AS cc
+USER root
+COPY --from=cc-cli /usr/local/bin/node /usr/local/bin/node
+COPY --from=cc-cli /opt/cli /opt/cli
+RUN ln -s /opt/cli/bin/claude /usr/local/bin/claude
+USER 10001:10001
+RUN claude --version
+
+FROM worker AS deepseekharness
+USER root
+COPY ops/dsh_adapter.py ./ops/dsh_adapter.py
+RUN chmod 0555 /app/ops && chmod 0444 /app/ops/dsh_adapter.py \
+    && python -m venv /opt/personal-agent/dsh \
+    && /opt/personal-agent/dsh/bin/pip install --no-cache-dir --only-binary=:all: deepseek-harness-sdk==0.2.2rc2
+USER 10001:10001
+RUN python ops/dsh_adapter.py --check
+
+FROM worker AS antigravity
+USER root
+COPY ops/antigravity_adapter.py ops/agy_cli_adapter.py ops/agy_oauth_settings.json ./ops/
+RUN chmod 0555 /app/ops && chmod 0444 /app/ops/antigravity_adapter.py /app/ops/agy_cli_adapter.py /app/ops/agy_oauth_settings.json \
+    && python -m venv /opt/personal-agent/agy \
+    && /opt/personal-agent/agy/bin/pip install --no-cache-dir --only-binary=:all: google-antigravity==0.1.24
+USER 10001:10001
+RUN python ops/antigravity_adapter.py --check
+RUN python ops/agy_cli_adapter.py --help > /dev/null
