@@ -1,14 +1,29 @@
-"""Deterministic /moa command parser, conservative auto-router, and formatters."""
+"""Deterministic /moa command parser, multi-engine resolver, auto-router, and IM-neutral formatters."""
 import re
 
 from . import memory as personal
 
 MOA_MODES = ('subagents', 'workflow', 'swarm')
+MOA_ENGINES = ('auto', 'antigravity', 'codex', 'deepseekharness')
+MOA_CONCRETE_ENGINES = ('antigravity', 'codex', 'deepseekharness')
 
 MOA_MODE_LABELS = {
     'subagents': '并行子代理',
     'workflow': '动态工作流',
     'swarm': '蜂群协作',
+}
+
+MOA_ENGINE_LABELS = {
+    'auto': '跟随当前模型',
+    'antigravity': 'Antigravity（AGY）',
+    'codex': 'Codex 原生多代理',
+    'deepseekharness': 'DeepSeek 原生子代理',
+}
+
+MOA_ENGINE_SHORT = {
+    'antigravity': 'AGY',
+    'codex': 'Codex',
+    'deepseekharness': 'DeepSeek',
 }
 
 MOA_JOB_STATUS_LABELS = {
@@ -20,7 +35,7 @@ MOA_JOB_STATUS_LABELS = {
 }
 
 MOA_STAGE_LABELS = {
-    'queued': '排队等待宿主机 AGY',
+    'queued': '排队等待后台 MOA 执行器',
     'preparing': '初始化隔离环境',
     'delegating': '多代理并行执行中',
     'synthesizing': '汇总专家结论中',
@@ -32,6 +47,7 @@ MOA_STAGE_LABELS = {
 }
 
 _PREFIX_RE = re.compile(r'^/moa(?:\s+|[:：]\s*|(?=[^\x00-\x7f])|$)(.*)$', re.IGNORECASE | re.DOTALL)
+_ENGINE_OVERRIDE_RE = re.compile(r'^@([A-Za-z0-9_-]{1,32})(?:\s+(.*)|$)', re.DOTALL)
 _JOB_ID_RE = re.compile(r'^#?(?:m-?)?(\d{1,6})$', re.IGNORECASE)
 _FILE_LINK_RE = re.compile(r'\[([^\]]+)\]\(file://[^)]+\)')
 _URL_RE = re.compile(r'https?://', re.IGNORECASE)
@@ -83,6 +99,35 @@ def parse_moa_mode(raw):
     return ''
 
 
+def parse_moa_engine(raw, *, allow_auto=True):
+    val = (raw or '').strip().lower()
+    if allow_auto and val in ('auto', 'default', '自动', '跟随', '跟随当前模型'):
+        return 'auto'
+    if val in ('antigravity', 'agy', 'ag', 'antigravity-cloud', 'antigravity-local'):
+        return 'antigravity'
+    if val in ('codex', 'cdx', 'codex-cloud', 'codex-local'):
+        return 'codex'
+    if val in ('deepseekharness', 'deepseek', 'dsh', 'ds', 'deepseekharness-cloud', 'deepseekharness-local'):
+        return 'deepseekharness'
+    return ''
+
+
+def resolve_moa_engine(configured_engine, active_harness='default', *, override_engine=''):
+    """Resolve concrete execution engine (`antigravity`, `codex`, or `deepseekharness`)."""
+    ov = parse_moa_engine(override_engine, allow_auto=False)
+    if ov:
+        return ov
+    cfg = parse_moa_engine(configured_engine, allow_auto=True) or 'auto'
+    if cfg in MOA_CONCRETE_ENGINES:
+        return cfg
+    act = (active_harness or '').strip().lower()
+    if act.startswith('codex'):
+        return 'codex'
+    if act.startswith('deepseekharness'):
+        return 'deepseekharness'
+    return 'antigravity'
+
+
 def parse_moa_command(text):
     """Return (action, arg) if text is a /moa command, else None."""
     cleaned = (text or '').strip()
@@ -115,6 +160,9 @@ def parse_moa_command(text):
             if key_raw in ('mode', '模式'):
                 mode = parse_moa_mode(val_raw)
                 return ('config_set', ('moa_mode', mode)) if mode else ('config_invalid', tail)
+            if key_raw in ('engine', 'eng', 'harness', '引擎', '执行器'):
+                eng = parse_moa_engine(val_raw, allow_auto=True)
+                return ('config_set', ('moa_engine', eng)) if eng else ('config_invalid', tail)
             if val_raw in ('on', 'true', '1', 'enable', 'open', '开', '开启', '打开'):
                 enabled = True
             elif val_raw in ('off', 'false', '0', 'disable', 'close', '关', '关闭'):
@@ -126,6 +174,20 @@ def parse_moa_command(text):
             if key_raw in ('moa', 'enabled', 'switch', '开关', '多代理'):
                 return ('config_set', ('moa_enabled', enabled))
         return ('config_invalid', tail)
+    ov_match = _ENGINE_OVERRIDE_RE.match(rest)
+    if ov_match:
+        raw_alias = ov_match.group(1)
+        task_text = (ov_match.group(2) or '').strip()
+        eng = parse_moa_engine(raw_alias, allow_auto=False)
+        if not eng:
+            return ('invalid_engine', raw_alias)
+        if not task_text:
+            return ('empty_task', eng)
+        if len(task_text) > 2000:
+            return ('too_long', '')
+        if personal.SECRET.search(task_text):
+            return ('sensitive', '')
+        return ('create_with_engine', (eng, task_text))
     if len(rest) > 2000:
         return ('too_long', '')
     if personal.SECRET.search(rest):
@@ -173,12 +235,14 @@ def deterministic_fast_reply(request_text):
 
 def format_initial_ack(job, fast_text, *, queue_busy=False):
     mode_label = MOA_MODE_LABELS.get(job.get('mode') or 'subagents', '并行子代理')
+    eng_key = job.get('engine') or 'antigravity'
+    eng_short = MOA_ENGINE_SHORT.get(eng_key, eng_key)
     trigger_hint = '（自动识别为深度任务）' if job.get('trigger_source') == 'auto' else ''
     queue_hint = '\n⏳ 当前后台有任务运行中，已排在下一位，轮到后自动执行。' if queue_busy else ''
     lead = clean_reply_text(fast_text) or deterministic_fast_reply(job.get('request_text', ''))
     return (
         f'{lead}\n\n'
-        f'🧠 已委派后台 AGY 多代理执行（任务 {job["id"]} · {mode_label}{trigger_hint}），完成后会自动汇总统一结论推送给你。'
+        f'🧠 已委派后台 {eng_short} 多代理执行（任务 {job["id"]} · {mode_label}{trigger_hint}），完成后会自动汇总统一结论回推给你。'
         f'{queue_hint}\n'
         f'随时可发 /moa status {job["id"]} 查看进度，或 /moa cancel {job["id"]} 取消。'
     )
@@ -186,28 +250,35 @@ def format_initial_ack(job, fast_text, *, queue_busy=False):
 
 def format_help():
     return (
-        'MOA 多代理异步委派命令（先快回，再委派宿主机 AGY 原生多代理汇总推送）：\n'
-        '· /moa <复杂问题或任务> — 立即快速首复，并在后台启动 AGY 多代理并行执行\n'
+        'MOA 多代理异步委派命令（先快速初复，再委派后台原生多代理并行汇总并回推到原 IM 会话）：\n'
+        '· /moa <复杂问题或任务> — 使用当前配置引擎启动多代理并行执行\n'
+        '· /moa @codex <任务> — 本次指定 Codex 原生多代理执行\n'
+        '· /moa @deepseek <任务> — 本次指定 DeepSeek 原生子代理执行\n'
+        '· /moa @agy <任务> — 本次指定 Antigravity（AGY）原生多代理执行\n'
         '· /moa list — 查看最近多代理任务\n'
-        '· /moa status M-001 — 查看任务进度、协作专家与结果摘要\n'
+        '· /moa status M-001 — 查看任务进度、引擎、协作专家与结果摘要\n'
         '· /moa cancel M-001 — 取消排队或执行中的任务\n'
-        '· /moa config — 查看配置（支持开关、自动路由、模式切换，与微信小程序实时同步）'
+        '· /moa config — 查看/修改配置（开关、自动路由、默认引擎、协作模式）'
     )
 
 
 def format_config(cfg):
     moa_on = cfg.get('moa_enabled', True)
-    auto_on = cfg.get('moa_auto_route', True)
+    auto_on = cfg.get('moa_auto_route', False)
     mode = cfg.get('moa_mode', 'subagents')
+    engine = cfg.get('moa_engine', 'auto')
     mode_label = MOA_MODE_LABELS.get(mode, mode)
+    eng_label = MOA_ENGINE_LABELS.get(engine, engine)
     return (
-        'MOA 多代理委派配置（与微信小程序「管理 → 开发与高级」实时同步）：\n'
+        'MOA 多代理委派配置（与后端管理接口实时同步）：\n'
         f"· MOA 多代理总开关：{'已开启' if moa_on else '已关闭'}\n"
         f"· 复杂任务自动委派：{'已开启' if auto_on else '已关闭'}\n"
-        f"· AGY 多代理模式：{mode_label}（{mode}）\n\n"
+        f'· 默认执行引擎：{eng_label}（{engine}）\n'
+        f'· 多代理协作模式：{mode_label}（{mode}）\n\n'
         '快捷切换命令：\n'
-        '· /moa config 开关 开 / 关\n'
-        '· /moa config 自动路由 开 / 关\n'
+        '· /moa config 开关 开 / 关（或 /moa config enabled on / off）\n'
+        '· /moa config 自动路由 开 / 关（或 /moa config auto on / off）\n'
+        '· /moa config 引擎 自动 / agy / codex / deepseek\n'
         '· /moa config 模式 子代理 / 工作流 / 蜂群'
     )
 
@@ -218,10 +289,11 @@ def format_job_list(jobs):
     lines = ['最近 MOA 多代理任务：']
     for job in jobs:
         label = MOA_JOB_STATUS_LABELS.get(job['status'], job['status'])
+        eng_short = MOA_ENGINE_SHORT.get(job.get('engine') or 'antigravity', job.get('engine') or 'AGY')
         snippet = (job.get('request_text') or '').replace('\n', ' ').strip()
         if len(snippet) > 36:
             snippet = snippet[:36] + '…'
-        line = f"· {job['id']} [{label}] {snippet}"
+        line = f"· {job['id']} [{eng_short}·{label}] {snippet}"
         agents = job.get('delegated_agents') or []
         if agents:
             names = '、'.join(str(a.get('role') or a.get('type_name') or '专家') for a in agents[:4])
@@ -236,8 +308,11 @@ def format_job_list(jobs):
 def format_job_detail(job):
     label = MOA_JOB_STATUS_LABELS.get(job['status'], job['status'])
     mode_label = MOA_MODE_LABELS.get(job.get('mode') or 'subagents', job.get('mode') or 'subagents')
+    eng_key = job.get('engine') or 'antigravity'
+    eng_label = MOA_ENGINE_LABELS.get(eng_key, eng_key)
     lines = [
         f"多代理任务 {job['id']} · 状态：{label}",
+        f'引擎：{eng_label}（{eng_key}）',
         f"模式：{mode_label}（{'自动触发' if job.get('trigger_source') == 'auto' else '手动 /moa'}）",
         f"任务：{job.get('request_text') or ''}",
     ]
@@ -248,37 +323,37 @@ def format_job_detail(job):
     agents = job.get('delegated_agents') or []
     if agents:
         parts = []
-        for a in agents[:6]:
+        for a in agents[:8]:
             role = str(a.get('role') or a.get('type_name') or '专家')
-            st = a.get('status') or ''
-            parts.append(f"{role}({'完成' if st == 'done' else '执行中'})" if st else role)
+            st = '完成' if a.get('status') == 'done' else '执行中'
+            parts.append(f'{role}({st})')
         lines.append('协作专家：' + '、'.join(parts))
-    if job.get('duration_seconds'):
-        lines.append(f"总耗时：{job['duration_seconds']:.1f} 秒")
-    if job.get('fast_reply'):
-        lines.append(f"快速初复：{clean_reply_text(job['fast_reply'])[:200]}")
+    if job.get('duration_seconds') is not None:
+        lines.append(f"耗时：{float(job['duration_seconds']):.1f}s")
     if job.get('final_reply'):
-        preview = clean_reply_text(job['final_reply'])
-        if len(preview) > 1200:
-            preview = preview[:1200] + '…'
-        lines.append(f'汇总结论：\n{preview}')
-    if job.get('error'):
-        lines.append(f"原因：{job['error']}")
+        body = clean_reply_text(job['final_reply'])
+        if len(body) > 1200:
+            body = body[:1200].rstrip() + f'\n…（完整全文可通过管理接口 GET /api/v1/im/moa/jobs/{job["id"]} 查看）'
+        lines.append('\n【统一汇总结果】\n' + body)
+    elif job.get('error'):
+        lines.append('错误：' + str(job['error'])[:400])
     return '\n'.join(lines)
 
 
 def format_final_notification(job, final_reply, *, delegated_agents=None, duration_seconds=None):
     agents = delegated_agents if delegated_agents is not None else (job.get('delegated_agents') or [])
+    eng_key = job.get('engine') or 'antigravity'
+    eng_short = MOA_ENGINE_SHORT.get(eng_key, eng_key)
+    header = f"✨ 多代理汇总完成（{job['id']} · {eng_short}"
     meta_parts = []
-    if duration_seconds is not None and duration_seconds > 0:
-        meta_parts.append(f'{int(round(duration_seconds))}s')
     if agents:
-        roles = [str(a.get('role') or a.get('type_name') or '').strip() for a in agents if isinstance(a, dict)]
-        roles = [r for r in roles if r][:4]
-        if roles:
-            meta_parts.append('协作专家：' + '、'.join(roles))
-    meta = f"（{' · '.join(meta_parts)}）" if meta_parts else ''
+        meta_parts.append(f'{len(agents)} 位专家协同')
+    if duration_seconds is not None:
+        meta_parts.append(f'{float(duration_seconds):.0f}s')
+    if meta_parts:
+        header += ' · ' + ' · '.join(meta_parts)
+    header += '）'
     body = clean_reply_text(final_reply)
     if len(body) > 3200:
-        body = body[:3200].rstrip() + '\n…（完整内容可发 /moa status ' + job['id'] + ' 或在小程序查看）'
-    return f"✅ 多代理任务 {job['id']} 已汇总完成{meta}\n\n{body}"
+        body = body[:3200].rstrip() + f'\n…（完整全文可通过管理接口 GET /api/v1/im/moa/jobs/{job["id"]} 查看）'
+    return f'{header}\n\n{body}'

@@ -22,6 +22,16 @@ from .bedrock_protocol import (
     valid_region as valid_bedrock_region,
 )
 from .gemini_protocol import GeminiResponseError, from_gemini, sanitize_native_gemini, stream_events, to_gemini
+from .moa_protocol import (
+    ThoughtSignatureCache,
+    from_bedrock_moa,
+    from_deepseek_moa,
+    from_gemini_moa,
+    stream_moa_events,
+    to_bedrock_moa,
+    to_deepseek_moa,
+    to_gemini_moa,
+)
 from . import gemini_api_cli
 from .deepseek_protocol import DeepSeekResponseError, from_deepseek, to_deepseek
 from .harness_worker import messages_from, read_token
@@ -53,6 +63,7 @@ DEFAULT_MODEL = 'gemini-4-hydrogen'
 GEMINI_MODEL_RE = re.compile(r'gemini-[a-z0-9.-]{1,90}')
 NATIVE_GEMINI_ROUTE = re.compile(r'^/v1beta/models/gemini-[a-z0-9.-]{1,90}:(stream)?[Gg]enerateContent$')
 ROUTES = {'/v1/responses': 'codex', '/v1/messages': 'cc'}
+MOA_CODEX_ROUTE = '/v1/moa/responses'
 MAX_BODY = 1024 * 1024
 
 
@@ -434,14 +445,110 @@ class Handler(BaseHTTPRequestHandler):
                 upstream_status=exc.upstream_status, retry_after_seconds=exc.retry_after_seconds,
             )
 
+    def handle_moa_responses(self, length):
+        """Strictly allowlisted Codex multi-agent Responses endpoint, isolated from foreground slots."""
+        client = (self.headers.get('X-Personal-Agent-Client') or '').strip().lower()
+        if client != 'codex':
+            return self.fail(403, '该 MOA 协议入口仅允许 Codex 服务调用。',
+                             stage='proxy', kind='backend_auth')
+        try:
+            config = self.server.configuration()
+        except (ValueError, OSError):
+            return self.fail(503, '请检查模型代理私有配置。', stage='proxy', kind='proxy_config')
+        provider, key = config['provider'], config['api_key']
+        model = config.get('models', {}).get('codex') or config['model']
+        expected = self.headers.get('X-Personal-Agent-Upstream')
+        if expected is not None and expected != provider:
+            return self.fail(409, '模型供应商已切换，请重新加载对应的运行服务。',
+                             stage='proxy', kind='proxy_upstream_mismatch')
+        if not key:
+            return self.fail(503, '请先配置模型服务的 API Key。', stage='proxy', kind='proxy_config')
+        try:
+            payload = json.loads(self.rfile.read(length))
+            if provider == 'deepseek':
+                native, declared_map = to_deepseek_moa(
+                    payload, model, sig_cache=self.server.moa_deepseek_reasoning_cache,
+                )
+            elif provider == 'bedrock':
+                native, declared_map = to_bedrock_moa(payload)
+            else:
+                fallback = config.get('fallback_model')
+                # Keep multi-turn tool history pinned to the fallback model if an earlier turn in
+                # this conversation already fell back to it, preserving exact thoughtSignatures.
+                active_model = model
+                active_fallback = fallback
+                if fallback and isinstance(payload.get('input'), list):
+                    hist_ids = [
+                        it.get('call_id').strip() for it in payload['input']
+                        if isinstance(it, dict) and it.get('type') == 'function_call'
+                        and isinstance(it.get('call_id'), str) and it.get('call_id').strip()
+                    ]
+                    pinned = self.server.moa_sig_cache.find_model_for_calls(hist_ids)
+                    if pinned == fallback:
+                        active_model = fallback
+                        active_fallback = None
+                native, declared_map = to_gemini_moa(
+                    payload, model=active_model, sig_cache=self.server.moa_sig_cache,
+                )
+        except (ValueError, TypeError, RecursionError, AttributeError):
+            return self.fail(400, 'MOA 请求包含未授权工具或无效格式。', stage='proxy', kind='invalid_input')
+
+        try:
+            resp_model = payload.get('model') or model
+            if provider == 'deepseek':
+                result = self.server.call_upstream(
+                    'deepseek', model, 'primary',
+                    lambda: self.server.deepseek.generate(key, model, native),
+                )
+                reply = from_deepseek_moa(
+                    result, resp_model, declared_map,
+                    upstream_model=model, sig_cache=self.server.moa_deepseek_reasoning_cache,
+                )
+            elif provider == 'bedrock':
+                result = self.server.call_upstream(
+                    'bedrock', model, 'primary',
+                    lambda: self.server.bedrock.generate(key, model, native, region=config['region']),
+                )
+                reply = from_bedrock_moa(result, resp_model, declared_map)
+            else:
+                result, used_model = self.server.call_gemini_with_model(
+                    key, active_model, native, fallback_model=active_fallback, role='primary',
+                    fallback_on_quota=True,
+                    fallback_payload_builder=(
+                        (lambda fb_model: to_gemini_moa(
+                            payload, model=fb_model, sig_cache=self.server.moa_sig_cache,
+                            allow_skip_signature=True,
+                        )[0])
+                        if active_fallback else None
+                    ),
+                )
+                reply = from_gemini_moa(
+                    result, resp_model, declared_map,
+                    upstream_model=used_model, sig_cache=self.server.moa_sig_cache,
+                )
+        except UpstreamError as exc:
+            return self.fail(exc.status, str(exc), stage=exc.stage, kind=exc.kind,
+                             upstream_status=exc.upstream_status, retry_after_seconds=exc.retry_after_seconds)
+        except (GeminiResponseError, DeepSeekResponseError, BedrockResponseError) as exc:
+            return self.fail(502, str(exc), stage='provider', kind='provider_bad_response', upstream_status='200')
+
+        if payload.get('stream'):
+            events = ''.join(
+                'event: ' + event + '\ndata: ' + json.dumps(data, ensure_ascii=False) + '\n\n'
+                for event, data in stream_moa_events(reply)
+            )
+            return self.send_body(200, 'text/event-stream', events.encode())
+        return self.send_json(200, reply)
+
     def _handle_post(self, route_path):
         if not self.authorized():
             return
         is_media = route_path == '/v1/media'
         is_gemini_api = route_path in ('/v1/gemini-api/chat', '/v1/gemini-api/media', '/v1/gemini-api/tool')
+        is_moa_codex = route_path == MOA_CODEX_ROUTE
         kind = ROUTES.get(route_path)
-        native_match = None if (kind or is_media or is_gemini_api) else NATIVE_GEMINI_ROUTE.fullmatch(route_path)
-        if not kind and not native_match and not is_media and not is_gemini_api:
+        native_match = None if (kind or is_media or is_gemini_api or is_moa_codex) else NATIVE_GEMINI_ROUTE.fullmatch(route_path)
+        if not kind and not native_match and not is_media and not is_gemini_api and not is_moa_codex:
             return self.fail(404, '接口不存在。', stage='proxy', kind='invalid_input')
         if self.headers.get('Transfer-Encoding') or self.headers.get('Content-Encoding', 'identity') != 'identity':
             return self.fail(400, '请求编码不受支持。', stage='proxy', kind='invalid_input')
@@ -452,10 +559,23 @@ class Handler(BaseHTTPRequestHandler):
         max_len = MAX_MEDIA_BODY if (is_media or route_path in ('/v1/gemini-api/media', '/v1/gemini-api/tool')) else MAX_BODY
         if not 0 < length <= max_len:
             return self.fail(413 if length > max_len else 400, '请求长度无效。', stage='proxy', kind='invalid_input')
-        if not self.server.calls.acquire(blocking=False):
+        slot_sem = self.server.moa_calls if is_moa_codex else self.server.calls
+        if is_moa_codex:
+            if not self.server.moa_waiters.acquire(blocking=False):
+                self.server.metrics.inc('pa_proxy_busy_rejected_total')
+                return self.fail(429, '模型代理繁忙，请稍后重试。', stage='proxy', kind='proxy_busy', upstream_status='none')
+            try:
+                acquired = slot_sem.acquire(timeout=12.0)
+            finally:
+                self.server.moa_waiters.release()
+        else:
+            acquired = slot_sem.acquire(blocking=False)
+        if not acquired:
             self.server.metrics.inc('pa_proxy_busy_rejected_total')
             return self.fail(429, '模型代理繁忙，请稍后重试。', stage='proxy', kind='proxy_busy', upstream_status='none')
         try:
+            if is_moa_codex:
+                return self.handle_moa_responses(length)
             if is_gemini_api:
                 return self.handle_gemini_api(route_path, length)
             if is_media:
@@ -531,7 +651,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_body(200, 'text/event-stream', events.encode())
             self.send_json(200, reply)
         finally:
-            self.server.calls.release()
+            slot_sem.release()
 
 
 class GeminiServer(ThreadingHTTPServer):
@@ -548,7 +668,11 @@ class GeminiServer(ThreadingHTTPServer):
         self.breaker = breaker or CircuitBreaker(threshold=3, default_cooldown=30.0, min_cooldown=5.0, max_cooldown=120.0)
         self.breaker.metrics = self.metrics
         self.calls = threading.BoundedSemaphore(2)
-        self.connections = threading.BoundedSemaphore(12)
+        self.moa_calls = threading.BoundedSemaphore(6)
+        self.moa_waiters = threading.BoundedSemaphore(4)
+        self.moa_sig_cache = ThoughtSignatureCache()
+        self.moa_deepseek_reasoning_cache = ThoughtSignatureCache()
+        self.connections = threading.BoundedSemaphore(24)
         super().__init__(address, Handler)
 
     def gemini_api_health(self):
@@ -602,27 +726,35 @@ class GeminiServer(ThreadingHTTPServer):
             self.metrics.inc('pa_upstream_half_open_total', {'provider': provider, 'model': model, 'result': 'ok'})
         return result
 
-    def call_gemini(self, key, model, payload, *, fallback_model=None, role='primary'):
+    def call_gemini_with_model(self, key, model, payload, *, fallback_model=None, role='primary',
+                               fallback_payload_builder=None, fallback_on_quota=False):
         has_fallback = bool(fallback_model and fallback_model != model)
         primary_timeout = 25 if has_fallback else 65
         try:
-            return self.call_upstream(
+            res = self.call_upstream(
                 'gemini', model, role,
                 lambda: self.upstream.generate(key, model, payload, timeout=primary_timeout),
             )
+            return res, model
         except UpstreamError as exc:
-            if not exc.retryable or not has_fallback:
+            quota_fallback = fallback_on_quota and exc.kind in ('provider_quota', 'breaker_open')
+            if (not exc.retryable and not quota_fallback) or not has_fallback:
                 raise
+            fb_payload = fallback_payload_builder(fallback_model) if fallback_payload_builder is not None else payload
             try:
                 result = self.call_upstream(
                     'gemini', fallback_model, 'fallback',
-                    lambda: self.upstream.generate(key, fallback_model, payload, timeout=40),
+                    lambda: self.upstream.generate(key, fallback_model, fb_payload, timeout=40),
                 )
             except UpstreamError:
                 self.metrics.inc('pa_upstream_fallback_total', {'provider': 'gemini', 'model': fallback_model, 'result': 'error'})
                 raise
             self.metrics.inc('pa_upstream_fallback_total', {'provider': 'gemini', 'model': fallback_model, 'result': 'ok'})
-            return result
+            return result, fallback_model
+
+    def call_gemini(self, key, model, payload, *, fallback_model=None, role='primary'):
+        res, _ = self.call_gemini_with_model(key, model, payload, fallback_model=fallback_model, role=role)
+        return res
 
     def process_request(self, sock, address):
         if self.connections.acquire(blocking=False):

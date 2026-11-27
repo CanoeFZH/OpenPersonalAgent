@@ -217,6 +217,11 @@ class TelegramConnector(IMConnector):
         text = str(msg.get('text') or '').strip()
         if not text:
             return False
+        is_reply = isinstance(msg.get('reply_to_message'), dict)
+        is_forward = any(
+            msg.get(k) is not None
+            for k in ('forward_origin', 'forward_from', 'forward_from_chat', 'forward_sender_name', 'forward_date')
+        )
         inbound = InboundMessage(
             connector_id=self.connector_id,
             platform=self.platform,
@@ -224,7 +229,7 @@ class TelegramConnector(IMConnector):
             message_id=message_id,
             text=text,
             modality='text',
-            direct_message=True,
+            direct_message=(not is_reply and not is_forward),
         )
         self.handle_inbound(inbound, deliver=True)
         return True

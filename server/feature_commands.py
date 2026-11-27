@@ -126,7 +126,7 @@ def format_config(cfg):
     dev_on = cfg.get('feature_dev_enabled', True)
     log_on = cfg.get('feature_auto_log_check', True)
     return (
-        '云端开发与日志巡检配置（与微信小程序「管理 → 开发与高级」实时同步）：\n'
+        '云端开发与日志巡检配置（与后端管理接口实时同步）：\n'
         f"· 开发者高级功能（/feature）：{'已开启' if dev_on else '已关闭'}\n"
         f"· 部署后与报错自动查日志：{'已开启' if log_on else '已关闭'}\n\n"
         '快捷切换命令：\n'

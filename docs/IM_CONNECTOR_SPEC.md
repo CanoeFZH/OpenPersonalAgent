@@ -13,7 +13,7 @@ Any IM platform — **WeChat** (shipped as our full production showcase), **Tele
 | Role | Token Source | Permitted `/api/v1/im/*` Routes |
 |---|---|---|
 | **`admin`** | `Authorization: Bearer <runtime/admin.token>` (file mode `0600`) | All connector registration, inbound messaging, multimodal media, file upload, routing, and outbox routes. |
-| **`device`** | Paired browser / client token from `POST /api/pair` | Read-only discovery only: `GET /api/v1/im/schema`, `GET /api/v1/im/connectors`, `GET /api/v1/im/routing`. Returns `403 forbidden` on connector write/inbound/outbox routes. |
+| **`device`** | Paired browser / client token from `POST /api/pair` | Read-only discovery only: `GET /api/v1/im/schema`, `GET /api/v1/im/connectors`, `GET /api/v1/im/routing`, `GET /api/v1/im/moa/settings`, `GET /api/v1/im/moa/jobs`, `GET /api/v1/im/moa/jobs/:id`. Returns `403 forbidden` on connector write/inbound/outbox and MOA mutation routes. |
 
 Remote backends **must** be accessed over HTTPS; plain HTTP is permitted only on loopback (`127.0.0.1`, `localhost`, `::1`).
 
@@ -93,8 +93,11 @@ Removes the registration and clears `primary_connector` if it pointed to the del
 Pass `""` to restore automatic priority (`wechat` if bound → most recently active bound connector with `push_outbox`).
 
 **Outbox Affinity Rule**:
-1. If a reminder, routine, or MOA/feature job originated from connector `X` (e.g., created from Telegram), its proactive delivery routes back to `X` (if `X` is bound and advertises `push_outbox`).
-2. Otherwise (e.g., created from the Web Dashboard or if `X` is unavailable), delivery falls back to `effective_primary`.
+1. **Standard reminders & routines**: If originated from connector `X`, delivery routes back to `X` (if bound and advertising `push_outbox`); otherwise falls back to `effective_primary`.
+2. **MOA job notifications (`moa_job`) — Strict Source-Channel Affinity**:
+   - If the job originated from an IM channel (`im:<connector_id>:<sha256(sender_id)>` or `wechat:<sha256(sender_id)>`), it routes **only** when that exact `connector_id` is still bound to the exact same `sender_id` hash and advertises `push_outbox`.
+   - It **never** falls back to another IM connector if the originating connector was deleted or rebound to a different sender, and legacy `/api/outbox` never steals non-WeChat MOA jobs.
+   - Only non-IM MOA jobs (e.g., created from the Web Dashboard) route to `effective_primary`.
 
 ---
 
@@ -122,13 +125,16 @@ Response (`200 OK`):
   "mode": "model",
   "items": [...],
   "replayed": false,
-  "connector_id": "telegram"
+  "connector_id": "telegram",
+  "moa_job_id": "optional-moa-job-id",
+  "moa_engine": "optional-engine-name"
 }
 ```
 
 - **Idempotency**: Retrying with the same `(connector_id, sender_id, message_id)` returns the cached response with `"replayed": true` without re-executing model calls or duplicating tasks/memories.
 - `modality`: `"text"` (default) or `"voice"`.
-- `direct_message`: `true` for 1-to-1 private messages directly from the owner.
+- `direct_message`: Strict JSON boolean (`true` for 1-to-1 private messages directly from the owner; `false` for replies/forwards/groups). Non-boolean strings are rejected.
+- `moa_job_id` & `moa_engine`: Present when the turn enqueued an asynchronous MOA task (e.g. `/moa @codex ...`).
 
 ---
 
@@ -222,17 +228,17 @@ Uploads and parses PDF (in a resource-bounded child process), DOCX, TXT, MD, CSV
 
 `GET /api/v1/im/outbox/:delivery_id?connector_id=<id>` *(admin)*
 
-Call immediately before transmitting on the target IM platform to ensure the reminder was not cancelled, completed, or already sent while queued.
+Call immediately before transmitting on the target IM platform to ensure the reminder or MOA notification was not cancelled, completed, rerouted, or already sent while queued. When `active` is `false`, `text` and `recipient_id` are masked to `""`.
 
 #### Acknowledge Delivery
 
 `POST /api/v1/im/outbox/:delivery_id/ack` *(admin)*
 
 ```json
-{ "state": "sent" }
+{ "state": "sent", "connector_id": "telegram" }
 ```
 
-Allowed `state` values: `"sent"`, `"failed"`, `"blocked"`, `"uncertain"` (non-`sent` states require a non-empty `error` string). Repeating the same terminal state is idempotent.
+Allowed `state` values: `"sent"`, `"failed"`, `"blocked"`, `"uncertain"` (non-`sent` states require a non-empty `error` string). Repeating the same terminal state is idempotent. Passing `connector_id` enforces ownership verification so a connector cannot acknowledge a delivery belonging to another IM.
 
 #### Active Webhook Push (Optional)
 
@@ -245,6 +251,18 @@ X-OPA-Signature: sha256=<hmac_sha256_hex(webhook_secret, raw_json_body)>
 ```
 
 Use `connectors.sdk.verify_webhook_signature(secret, raw_body, header)` to verify in constant time.
+
+---
+
+### 3.9 Multi-Engine MOA Management (`/api/v1/im/moa/*`)
+
+Connectors and paired dashboards can inspect and control MOA tasks through the IM Gateway (see [MOA_ARCHITECTURE.md](MOA_ARCHITECTURE.md)):
+
+- `GET /api/v1/im/moa/settings` *(admin or device)* — Read `moa_enabled`, `moa_auto_route`, `moa_mode`, `moa_engine`.
+- `POST /api/v1/im/moa/settings` *(admin)* — Atomically update `enabled`, `auto_route`, `mode`, and/or `engine` (`auto` | `antigravity` | `codex` | `deepseekharness`).
+- `GET /api/v1/im/moa/jobs` *(admin or device)* — List recent MOA jobs (public projection; internal `claim_token` is never exposed).
+- `GET /api/v1/im/moa/jobs/:job_id` *(admin or device)* — Fetch full job status, delegated agents, and full `final_reply` synthesis.
+- `POST /api/v1/im/moa/jobs/:job_id/cancel` *(admin)* — Request live cancellation of a queued or running MOA job.
 
 ---
 

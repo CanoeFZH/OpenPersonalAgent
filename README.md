@@ -35,6 +35,7 @@ Connect **WeChat**, **Telegram**, **Slack**, **Discord**, **Feishu/Lark**, **Din
 ## Highlights
 
 - **Universal IM Gateway (`/api/v1/im/*`)**: Add any IM platform without touching backend internals. Full spec in [docs/IM_CONNECTOR_SPEC.md](docs/IM_CONNECTOR_SPEC.md).
+- **4-Layer Multi-Engine MOA Architecture (`antigravity` · `codex` · `deepseekharness` · custom plugins)**: Trigger parallel multi-expert delegation (`/moa @codex`, `/moa @deepseek`, `/moa @agy`) from any IM with an immediate `<= 4s` fast reply, strict source-channel outbox routing, standalone runner daemon (`python3 -m ops.moa_runner`), and Gemini/DeepSeek/Bedrock protocol proxy isolation. Full guide in [docs/MOA_ARCHITECTURE.md](docs/MOA_ARCHITECTURE.md).
 - **Zero-Dependency Python Connector SDK (`connectors/sdk/`)**: Built purely on Python's standard library (`OpenPersonalAgentClient`, `IMConnector`, typed dataclasses, HMAC-SHA256 webhook verification).
 - **WeChat Full Production Showcase (`connectors/wechat/`)**: Proves the universal API on one of the hardest real-world IM protocols — QR pairing, encrypted CDN downloads, `#!OPUS_RAW_V1` & `#!SILK_V3` DTX voice decoding, 2-stage image extraction, file quick summaries, and crash-safe outbox revalidation.
 - **Ready-to-Run Starters**:
@@ -200,6 +201,26 @@ cp .env.example .env
 
 ---
 
+## Multi-Engine MOA Runner (`python3 -m ops.moa_runner`)
+
+Run the standalone, IM-agnostic MOA runner alongside any connector to process `/moa`, `/moa @codex`, `/moa @deepseek`, and `/moa @agy` jobs with strict source-channel delivery back to the originating IM:
+
+```bash
+python3 -m ops.moa_runner \
+  --backend http://127.0.0.1:8765 \
+  --state-dir ./runtime
+```
+
+Or via Docker Compose:
+
+```bash
+docker compose --profile moa up -d --build
+```
+
+See [docs/MOA_ARCHITECTURE.md](docs/MOA_ARCHITECTURE.md) for the 4-layer architecture, Gemini/DeepSeek/Bedrock protocol translation, isolation invariants, and how to plug in custom engines via `register_moa_engine()`.
+
+---
+
 ## Running Tests
 
 ```bash
@@ -223,11 +244,12 @@ OpenPersonalAgent/
 │   └── cli/                # Interactive terminal IM connector
 ├── bridge/                 # WeChat iLink transport & audio/file codecs (#!OPUS_RAW_V1, #!SILK_V3)
 ├── web/                    # Local-first Web Management Dashboard (Tasks, Memory, Inbox, Settings)
-├── ops/                    # Container entrypoint, multi-model harnesses & MOA runner adapters
+├── ops/                    # Container entrypoint, multi-model harnesses & standalone MOA runner daemon
 ├── docs/
-│   └── IM_CONNECTOR_SPEC.md
-├── tests/                  # Universal IM Gateway & multi-connector integration test suite
-├── compose.yaml            # Docker Compose with --profile wechat|telegram|webhook
+│   ├── IM_CONNECTOR_SPEC.md
+│   └── MOA_ARCHITECTURE.md
+├── tests/                  # Universal IM Gateway, multi-connector & multi-engine MOA test suite
+├── compose.yaml            # Docker Compose with --profile wechat|telegram|webhook|moa
 └── Dockerfile
 ```
 

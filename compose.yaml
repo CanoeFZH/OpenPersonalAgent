@@ -119,3 +119,32 @@ services:
         "--host", "0.0.0.0",
         "--port", "8780"
       ]
+
+  # Optional Standalone Multi-Engine MOA Runner Daemon (IM-agnostic)
+  moa-runner:
+    <<: *app
+    profiles: [moa]
+    network_mode: service:backend
+    depends_on:
+      backend:
+        condition: service_healthy
+        restart: true
+    environment:
+      OPA_MOA_CODEX_ORIGIN: "${OPA_MOA_CODEX_ORIGIN:-http://pa-harness-codex:8781}"
+      OPA_MOA_DEEPSEEK_ORIGIN: "${OPA_MOA_DEEPSEEK_ORIGIN:-http://pa-harness-deepseekharness:8782}"
+      OPA_MOA_POLL_INTERVAL: "${OPA_MOA_POLL_INTERVAL:-2.0}"
+    volumes:
+      - type: bind
+        source: ${OPA_DATA_DIR:-./runtime-data}/runtime
+        target: /data/runtime
+        read_only: true
+    command:
+      [
+        "python", "-m", "ops.moa_runner",
+        "--backend", "http://127.0.0.1:8765",
+        "--state-dir", "/data/runtime"
+      ]
+
+networks:
+  default:
+    name: "${OPA_DOCKER_NETWORK:-${COMPOSE_PROJECT_NAME:-open-personal-agent}_default}"

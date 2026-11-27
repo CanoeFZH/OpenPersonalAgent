@@ -143,7 +143,11 @@ class _WebhookHandler(BaseHTTPRequestHandler):
             text = str(doc.get('text') or '').strip()
             message_id = str(doc.get('message_id') or f'wh-{int(time.time() * 1000)}').strip()
             modality = str(doc.get('modality') or 'text').strip()
-            direct_message = bool(doc.get('direct_message', True))
+            raw_direct = doc.get('direct_message', True)
+            raw_quoted = doc.get('quoted_assistant', False)
+            if type(raw_direct) is not bool or type(raw_quoted) is not bool:
+                self._send_json(400, {'error': 'direct_message and quoted_assistant must be booleans'})
+                return
             if not sender_id or not text:
                 self._send_json(400, {'error': 'sender_id and text are required'})
                 return
@@ -155,18 +159,23 @@ class _WebhookHandler(BaseHTTPRequestHandler):
                     message_id=message_id,
                     text=text,
                     modality=modality,
-                    direct_message=direct_message,
+                    direct_message=raw_direct,
+                    quoted_assistant=raw_quoted,
                 ))
             except IMGatewayError as exc:
                 self._send_json(exc.status or 502, {'error': str(exc), 'code': exc.code})
                 return
-            response_doc = {
+            response_doc: dict[str, Any] = {
                 'connector_id': reply.connector_id,
                 'reply': reply.reply,
                 'mode': reply.mode,
                 'replayed': reply.replayed,
                 'items': reply.items,
             }
+            if reply.moa_job_id:
+                response_doc['moa_job_id'] = reply.moa_job_id
+            if reply.moa_engine:
+                response_doc['moa_engine'] = reply.moa_engine
             if self.server.reply_url:
                 try:
                     self.server.forward_reply({'recipient_id': sender_id, **response_doc})

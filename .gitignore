@@ -10,6 +10,7 @@ dist/
 build/
 
 # Runtime state, databases, tokens, and secrets (NEVER commit)
+.dev/
 .env
 .env.*
 !.env.example

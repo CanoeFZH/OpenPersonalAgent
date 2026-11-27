@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import argparse
 import os
+import threading
 
-from connectors.sdk import OpenPersonalAgentClient
+from connectors.sdk import IMGatewayError, OpenPersonalAgentClient
 from .server import build_webhook_server
 
 
@@ -21,6 +22,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--outbox-secret', default=os.environ.get('WEBHOOK_OUTBOX_SECRET', ''))
     parser.add_argument('--advertise-outbox-url', default=os.environ.get('WEBHOOK_OUTBOX_URL', ''))
     parser.add_argument('--reply-url', default=os.environ.get('WEBHOOK_REPLY_URL', ''))
+    parser.add_argument(
+        '--outbox-poll-interval',
+        type=float,
+        default=float(os.environ.get('WEBHOOK_OUTBOX_POLL_INTERVAL', '5.0')),
+        help='Seconds between automatic outbox push checks when --advertise-outbox-url is set (0 to disable)',
+    )
     args = parser.parse_args(argv)
 
     client = OpenPersonalAgentClient(args.backend, state_dir=args.state_dir)
@@ -36,6 +43,17 @@ def main(argv: list[str] | None = None) -> int:
         reply_url=args.reply_url,
     )
     srv.register_self(advertise_outbox_url=args.advertise_outbox_url)
+    stop_ev = threading.Event()
+    pusher = None
+    if args.advertise_outbox_url and args.outbox_poll_interval > 0:
+        def _push_loop() -> None:
+            while not stop_ev.wait(max(0.5, args.outbox_poll_interval)):
+                try:
+                    client.push_webhook_outbox(args.connector_id)
+                except (IMGatewayError, OSError):
+                    pass
+        pusher = threading.Thread(target=_push_loop, name='opa-webhook-outbox', daemon=True)
+        pusher.start()
     print(
         f'[{args.connector_id}] webhook connector listening on http://{args.host}:{args.port}/webhook -> {args.backend}',
         flush=True,
@@ -45,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        stop_ev.set()
         srv.server_close()
     return 0
 

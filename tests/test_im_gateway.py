@@ -25,6 +25,7 @@ from connectors.telegram import TelegramBotAPI, TelegramConnector
 from connectors.webhook import build_webhook_server
 from connectors.wechat import IMGatewayWechatBackend
 from server.http_server import Application, Server
+from server.im_gateway import channel_for
 from server.telemetry import normalize_route
 
 
@@ -130,6 +131,63 @@ class _CustomConnector(IMConnector):
 
     def send_text(self, recipient_id: str, text: str, *, reply_to: str | None = None) -> None:
         self.delivered.append((recipient_id, text, reply_to))
+
+
+class TestConnectorOutbox(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.app = Application(tmp.name, demo=True)
+        self.addCleanup(self.app.close)
+
+    def test_only_the_owner_can_retry_a_terminal_acknowledgment(self):
+        from unittest.mock import patch
+
+        app = self.app
+        gateway = app.im_gateway
+        for cid in ('telegram', 'cli'):
+            gateway.register_connector({'connector_id': cid})
+            app.store.bind_im_connector_sender(cid, 'owner')
+        job, _ = app.store.create_moa_job('message', channel_for('telegram', 'owner'), 'Test task')
+        app.store.enqueue_system_notification('moa_job', job['id'], 'Test result')
+        delivery_id = gateway.outbox(connector_id='telegram')['items'][0]['id']
+        with self.assertRaises(PermissionError):
+            app.mark_wechat_delivery(delivery_id, 'sent')
+        adapter = IMGatewayWechatBackend('http://127.0.0.1:8765', app.admin_token)
+        with patch.object(adapter, 'call', side_effect=lambda method, path, body: gateway.ack_outbox(delivery_id, body)):
+            with self.assertRaises(PermissionError):
+                adapter.result(delivery_id, 'sent', None, None)
+        self.assertTrue(gateway.outbox_item(delivery_id, connector_id='telegram')['active'])
+        receipt = {'state': 'sent', 'connector_id': 'telegram'}
+        self.assertTrue(gateway.ack_outbox(delivery_id, receipt)['ok'])
+        self.assertTrue(gateway.ack_outbox(delivery_id, receipt)['ok'])
+        with self.assertRaises(PermissionError):
+            gateway.ack_outbox(delivery_id, {**receipt, 'connector_id': 'cli'})
+        for cid in ('telegram', 'cli'):
+            detail = gateway.outbox_item(delivery_id, connector_id=cid)
+            self.assertFalse(detail['active'])
+            self.assertEqual((detail['text'], detail['recipient_id']), ('', ''))
+
+    def test_poll_skips_other_connectors_backlog_before_limiting_notifications(self):
+        app = self.app
+        app.meta_set('wechat_sender', 'wx-owner')
+        app.im_gateway.register_connector({'connector_id': 'telegram'})
+        app.store.bind_im_connector_sender('telegram', 'tg-owner')
+        tg_job, _ = app.store.create_moa_job('tg', channel_for('telegram', 'tg-owner'), 'Test task')
+        wx_job, _ = app.store.create_moa_job('wx', channel_for('wechat', 'wx-owner'), 'Test task')
+        with app.store.transaction():
+            for _ in range(1001):
+                app.store.enqueue_system_notification('moa_job', tg_job['id'], 'Telegram result')
+            wx_notice = app.store.enqueue_system_notification('moa_job', wx_job['id'], 'WeChat result')
+        for poll in (lambda: app.im_gateway.outbox(connector_id='wechat'), app.outbox):
+            with self.subTest(poll=poll):
+                self.assertEqual([row['id'] for row in poll()['items']], [wx_notice['id']])
+        tg_items = app.im_gateway.outbox(connector_id='telegram')['items']
+        self.assertEqual(len(tg_items), 1000)
+        self.assertEqual(len({row['id'] for row in tg_items}), 1000)
+        app.mark_wechat_delivery(wx_notice['id'], 'sent')
+        app.mark_wechat_delivery(wx_notice['id'], 'sent')
+        self.assertFalse(app.outbox_item(wx_notice['id'])['active'])
 
 
 class TestIMGatewayAndConnectors(unittest.TestCase):

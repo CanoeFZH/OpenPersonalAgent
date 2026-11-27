@@ -95,12 +95,16 @@ class IMConnector(ABC):
                 self.send_text(item.recipient_id, item.text)
             except Exception as exc:
                 try:
-                    self.client.ack_outbox(item.id, 'failed', error=f'{self.platform} send failed: {str(exc)[:200]}')
+                    self.client.ack_outbox(
+                        item.id, 'failed',
+                        error=f'{self.platform} send failed: {str(exc)[:200]}',
+                        connector_id=self.connector_id,
+                    )
                 except IMGatewayError:
                     pass
                 continue
             try:
-                self.client.ack_outbox(item.id, 'sent')
+                self.client.ack_outbox(item.id, 'sent', connector_id=self.connector_id)
                 delivered += 1
             except IMGatewayError:
                 pass

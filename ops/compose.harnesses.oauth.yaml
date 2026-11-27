@@ -75,4 +75,4 @@ services:
 networks:
   assistant:
     external: true
-    name: personal-agent_default
+    name: "${OPA_DOCKER_NETWORK:-open-personal-agent_default}"

@@ -237,6 +237,8 @@ class Store:
           request_text TEXT NOT NULL,
           trigger_source TEXT NOT NULL DEFAULT 'command',
           mode TEXT NOT NULL DEFAULT 'subagents',
+          engine TEXT NOT NULL DEFAULT 'antigravity',
+          claim_token TEXT NOT NULL DEFAULT '',
           status TEXT NOT NULL,
           stage TEXT NOT NULL DEFAULT 'queued',
           fast_reply TEXT NOT NULL DEFAULT '',
@@ -260,6 +262,8 @@ class Store:
           error TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS system_notifications_queue ON system_notifications(scheduled_for)
+          WHERE status='queued';
         CREATE TABLE IF NOT EXISTS im_connectors(
           connector_id TEXT PRIMARY KEY,
           platform TEXT NOT NULL,
@@ -288,6 +292,11 @@ class Store:
                 fj_cols = {row['name'] for row in self.db.execute('PRAGMA table_info(feature_jobs)')}
                 if 'diagnostic_log' not in fj_cols:
                     self.db.execute("ALTER TABLE feature_jobs ADD COLUMN diagnostic_log TEXT NOT NULL DEFAULT ''")
+                moa_cols = {row['name'] for row in self.db.execute('PRAGMA table_info(moa_jobs)')}
+                if 'engine' not in moa_cols:
+                    self.db.execute("ALTER TABLE moa_jobs ADD COLUMN engine TEXT NOT NULL DEFAULT 'antigravity'")
+                if 'claim_token' not in moa_cols:
+                    self.db.execute("ALTER TABLE moa_jobs ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''")
         except Exception:
             self.db.close()
             raise
@@ -1496,19 +1505,41 @@ class Store:
 
     def list_system_notifications(self, status=None, limit=50):
         with self.lock:
+            cap = max(1, min(int(limit), 1000))
             if status is not None:
                 if status not in {'queued', 'sent', 'failed', 'blocked', 'uncertain'}:
                     raise ValueError('发送状态不支持')
                 rows = self.db.execute(
                     'SELECT * FROM system_notifications WHERE status=? ORDER BY scheduled_for,rowid LIMIT ?',
-                    (status, max(1, min(int(limit), 200))),
+                    (status, cap),
                 )
             else:
                 rows = self.db.execute(
                     'SELECT * FROM system_notifications ORDER BY created_at DESC,rowid DESC LIMIT ?',
-                    (max(1, min(int(limit), 200)),),
+                    (cap,),
                 )
             return [dict(r) for r in rows]
+
+    def iter_queued_system_notifications(self):
+        """Scan queued notices in stable pages so callers can apply their limit after routing."""
+        with self.lock:
+            last_rowid = self.db.execute('SELECT COALESCE(MAX(rowid),0) FROM system_notifications').fetchone()[0]
+        after_time, after_rowid = '', 0
+        while True:
+            with self.lock:
+                page = self.db.execute(
+                    """SELECT *, rowid AS queue_rowid FROM system_notifications
+                       WHERE status='queued' AND rowid<=? AND (scheduled_for,rowid)>(?,?)
+                       ORDER BY scheduled_for,rowid LIMIT 128""",
+                    (last_rowid, after_time, after_rowid),
+                ).fetchall()
+            if not page:
+                return
+            after_time, after_rowid = page[-1]['scheduled_for'], page[-1]['queue_rowid']
+            for row in page:
+                notice = dict(row)
+                del notice['queue_rowid']
+                yield notice
 
     def feature_dev_enabled(self):
         with self.lock:
@@ -1844,7 +1875,9 @@ class Store:
     def moa_auto_route(self):
         with self.lock:
             row = self.db.execute("SELECT value FROM meta WHERE key='moa_auto_route'").fetchone()
-            return row is None or row['value'] != '0'
+            # Default off on fresh OpenPersonalAgent installs so ordinary complex chat is never
+            # swallowed into an unconsumed queue when the optional MOA daemon profile is not running.
+            return row is not None and row['value'] == '1'
 
     def set_moa_auto_route(self, enabled):
         if not isinstance(enabled, bool):
@@ -1870,12 +1903,56 @@ class Store:
             self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('moa_mode', val))
             return val
 
+    def moa_engine(self):
+        with self.lock:
+            row = self.db.execute("SELECT value FROM meta WHERE key='moa_engine'").fetchone()
+            val = (row['value'] if row else 'auto').strip().lower()
+            return val if val in ('auto', 'antigravity', 'codex', 'deepseekharness') else 'auto'
+
+    def set_moa_engine(self, engine):
+        val = (engine or '').strip().lower() if isinstance(engine, str) else ''
+        if val not in ('auto', 'antigravity', 'codex', 'deepseekharness'):
+            raise ValueError('MOA 执行引擎仅支持 auto、antigravity、codex 或 deepseekharness')
+        with self.transaction():
+            self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('moa_engine', val))
+            return val
+
+    def update_moa_config(self, *, enabled=UNSET, auto_route=UNSET, mode=UNSET, engine=UNSET):
+        """Validate ALL provided MOA settings before committing atomically."""
+        if enabled is not UNSET and not isinstance(enabled, bool):
+            raise ValueError('请指定是否开启 MOA 多代理委派')
+        if auto_route is not UNSET and not isinstance(auto_route, bool):
+            raise ValueError('请指定是否开启复杂任务自动委派')
+        clean_mode = UNSET
+        if mode is not UNSET:
+            val = (mode or '').strip().lower() if isinstance(mode, str) else ''
+            if val not in ('subagents', 'workflow', 'swarm'):
+                raise ValueError('MOA 多代理模式仅支持 subagents、workflow 或 swarm')
+            clean_mode = val
+        clean_engine = UNSET
+        if engine is not UNSET:
+            val = (engine or '').strip().lower() if isinstance(engine, str) else ''
+            if val not in ('auto', 'antigravity', 'codex', 'deepseekharness'):
+                raise ValueError('MOA 执行引擎仅支持 auto、antigravity、codex 或 deepseekharness')
+            clean_engine = val
+        with self.transaction():
+            if enabled is not UNSET:
+                self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('moa_enabled', '1' if enabled else '0'))
+            if auto_route is not UNSET:
+                self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('moa_auto_route', '1' if auto_route else '0'))
+            if clean_mode is not UNSET:
+                self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('moa_mode', clean_mode))
+            if clean_engine is not UNSET:
+                self.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', ('moa_engine', clean_engine))
+            return self.moa_config()
+
     def moa_config(self):
         with self.lock:
             return {
                 'moa_enabled': self.moa_enabled(),
                 'moa_auto_route': self.moa_auto_route(),
                 'moa_mode': self.moa_mode(),
+                'moa_engine': self.moa_engine(),
             }
 
     def has_active_runner_work(self):
@@ -1890,7 +1967,7 @@ class Store:
             ).fetchone()
             return m_busy is not None
 
-    def _moa_job_row(self, row):
+    def _moa_job_row(self, row, *, include_claim_token=False):
         if row is None:
             return None
         doc = dict(row)
@@ -1900,14 +1977,22 @@ class Store:
         except ValueError:
             doc['delegated_agents'] = []
         doc['cancel_requested'] = bool(doc.get('cancel_requested'))
+        doc['engine'] = (doc.get('engine') or 'antigravity').strip().lower()
+        tok = doc.pop('claim_token', '') or ''
+        if include_claim_token:
+            doc['claim_token'] = tok
         return doc
 
-    def create_moa_job(self, message_id, channel, request_text, *, trigger_source='command', mode='subagents', fast_reply=''):
+    def create_moa_job(self, message_id, channel, request_text, *, trigger_source='command', mode='subagents',
+                       engine='antigravity', fast_reply=''):
         msg_id = string(message_id, 'message_id', 120)
         channel = string(channel, 'channel', 160)
         request_text = string(request_text, '任务描述', 2000)
         trig = trigger_source if trigger_source in ('command', 'auto') else 'command'
         moa_mode = mode if mode in ('subagents', 'workflow', 'swarm') else 'subagents'
+        moa_eng = (engine or 'antigravity').strip().lower()
+        if moa_eng not in ('antigravity', 'codex', 'deepseekharness'):
+            moa_eng = 'antigravity'
         fast = clean_optional_string(fast_reply, 'fast_reply', 1000)
         with self.transaction():
             existing = self.db.execute('SELECT * FROM moa_jobs WHERE message_id=?', (msg_id,)).fetchone()
@@ -1923,10 +2008,11 @@ class Store:
             when = now_iso()
             self.db.execute(
                 '''INSERT INTO moa_jobs(
-                     id, seq, message_id, channel, request_text, trigger_source, mode,
+                     id, seq, message_id, channel, request_text, trigger_source, mode, engine, claim_token,
                      status, stage, fast_reply, created_at, updated_at
-                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
-                (job_id, next_seq, msg_id, channel, request_text, trig, moa_mode, 'queued', 'queued', fast, when, when),
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (job_id, next_seq, msg_id, channel, request_text, trig, moa_mode, moa_eng, '',
+                 'queued', 'queued', fast, when, when),
             )
             row = self.db.execute('SELECT * FROM moa_jobs WHERE id=?', (job_id,)).fetchone()
             return self._moa_job_row(row), False
@@ -1958,32 +2044,50 @@ class Store:
             if row is None:
                 return None
             when = now_iso()
+            claim_token = uid()
             self.db.execute(
-                "UPDATE moa_jobs SET status='running', stage='preparing', started_at=?, updated_at=? WHERE id=?",
-                (when, when, row['id']),
+                "UPDATE moa_jobs SET status='running', stage='preparing', claim_token=?, started_at=?, updated_at=? WHERE id=?",
+                (claim_token, when, when, row['id']),
             )
-            return self._moa_job_row(self.db.execute('SELECT * FROM moa_jobs WHERE id=?', (row['id'],)).fetchone())
+            claimed = self.db.execute('SELECT * FROM moa_jobs WHERE id=?', (row['id'],)).fetchone()
+            return self._moa_job_row(claimed, include_claim_token=True)
 
     def update_moa_job(self, job_id, *, status=UNSET, stage=UNSET, fast_reply=UNSET,
                        delegated_agents=UNSET, final_reply=UNSET, duration_seconds=UNSET,
-                       error=UNSET, notify_text=None, notify_key=None, record_history=False):
+                       error=UNSET, notify_text=None, notify_key=None, record_history=False,
+                       claim_token=None):
         allowed_statuses = {'queued', 'running', 'done', 'failed', 'cancelled'}
+        terminal_statuses = {'done', 'failed', 'cancelled'}
         key = string(job_id, 'job_id', 40).upper()
         with self.transaction():
             row = self.db.execute('SELECT * FROM moa_jobs WHERE id=?', (key,)).fetchone()
             if row is None:
                 raise KeyError(f'多代理任务 {key} 不存在')
+            cur_status = row['status']
+            cur_token = row['claim_token'] or ''
+            # Enforce single terminal state: once done/failed/cancelled, never overwrite or emit duplicate notifications.
+            if cur_status in terminal_statuses:
+                return self._moa_job_row(row)
+            # Fencing guard: while running with an active claim_token, reject stale/mismatched runner updates.
+            if cur_status == 'running' and cur_token and claim_token != cur_token:
+                return self._moa_job_row(row)
+            # The runner must acknowledge an accepted cancellation before releasing its claim.
+            if row['cancel_requested'] and status in ('done', 'failed'):
+                return self._moa_job_row(row)
             updates = []
             params = []
             when = now_iso()
+            becoming_terminal = False
             if status is not UNSET:
                 if status not in allowed_statuses:
                     raise ValueError('无效的 MOA 任务状态')
                 updates.append('status=?')
                 params.append(status)
-                if status in ('done', 'failed', 'cancelled'):
+                if status in terminal_statuses:
+                    becoming_terminal = True
                     updates.append('finished_at=?')
                     params.append(when)
+                    updates.append("claim_token=''")
             for col, val, maxlen in (
                 ('stage', stage, 80),
                 ('fast_reply', fast_reply, 1000),
@@ -2021,7 +2125,8 @@ class Store:
             self.db.execute(f"UPDATE moa_jobs SET {', '.join(updates)} WHERE id=?", params)
             updated_row = self.db.execute('SELECT * FROM moa_jobs WHERE id=?', (key,)).fetchone()
             if notify_text:
-                self.enqueue_system_notification('moa_job', key, notify_text, dedupe_key=notify_key)
+                effective_key = f'moa_terminal:{key}' if becoming_terminal else notify_key
+                self.enqueue_system_notification('moa_job', key, notify_text, dedupe_key=effective_key)
             if (record_history and updated_row['status'] == 'done'
                     and updated_row['final_reply'] and updated_row['channel']):
                 ext_id = f'moa-result:{key}'
@@ -2065,34 +2170,35 @@ class Store:
                 )
                 return self._moa_job_row(self.db.execute('SELECT * FROM moa_jobs WHERE id=?', (key,)).fetchone()), 'cancelling'
             self.db.execute(
-                "UPDATE moa_jobs SET status='cancelled', stage='cancelled', cancel_requested=1, finished_at=?, updated_at=? WHERE id=?",
+                "UPDATE moa_jobs SET status='cancelled', stage='cancelled', cancel_requested=1, claim_token='', finished_at=?, updated_at=? WHERE id=?",
                 (when, when, key),
             )
             return self._moa_job_row(self.db.execute('SELECT * FROM moa_jobs WHERE id=?', (key,)).fetchone()), 'cancelled'
 
-    def recover_stale_moa_jobs(self, reason='宿主机多代理服务重启，中断任务已安全停止'):
+    def recover_stale_moa_jobs(self, reason='后台多代理执行服务重启，中断任务已安全停止'):
         recovered = []
         with self.transaction():
             rows = self.db.execute(
                 "SELECT * FROM moa_jobs WHERE status='running' ORDER BY seq ASC"
             ).fetchall()
-            when = now_iso()
             for row in rows:
-                prev_stage = (row['stage'] or '').strip()
-                detail = reason
-                if prev_stage and prev_stage not in ('interrupted', 'failed'):
-                    detail = f'{detail}（中断前阶段：{prev_stage}）'
-                self.db.execute(
-                    "UPDATE moa_jobs SET status='failed', stage='interrupted', error=?, finished_at=?, updated_at=? WHERE id=?",
-                    (detail[:2000], when, when, row['id']),
+                job_id = row['id']
+                if row['cancel_requested']:
+                    status, stage = 'cancelled', 'cancelled'
+                    detail = '用户已取消任务'
+                    notice = f'已停止并取消多代理任务 {job_id}。'
+                else:
+                    status, stage = 'failed', 'interrupted'
+                    prev_stage = (row['stage'] or '').strip()
+                    detail = reason
+                    if prev_stage and prev_stage not in ('interrupted', 'failed'):
+                        detail = f'{detail}（中断前阶段：{prev_stage}）'
+                    notice = f'⚠️ 多代理任务 {job_id} 因后台服务重启中断，已标记为失败。如需继续请重新发送 /moa 任务。'
+                self.update_moa_job(
+                    job_id, claim_token=row['claim_token'], status=status, stage=stage,
+                    error=detail[:2000], notify_text=notice,
                 )
-                self.enqueue_system_notification(
-                    'moa_job',
-                    row['id'],
-                    f"⚠️ 多代理任务 {row['id']} 因后台服务重启中断，已标记为失败。如需继续请重新发送 /moa 任务。",
-                    dedupe_key=f"moa_recover:{row['id']}:{row['updated_at']}",
-                )
-                recovered.append(row['id'])
+                recovered.append(job_id)
         return recovered
 
     def _delivery_event(self, delivery_id, status, error):

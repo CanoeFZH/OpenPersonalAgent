@@ -388,6 +388,7 @@ class Agent:
                 self._turn.relay_gemini_api = False
                 # Fall through to normal primary / DS failover below.
         # If an earlier tool round already failed over to peer within this turn, keep using that peer.
+        min_primary_timeout = 1.0 if deadline is not None and not allow_failover else 5.0
         if prior_failover and prior_failover[0] == target and prior_failover[1] == version:
             target = prior_failover[2]
             allow_failover = False
@@ -405,7 +406,7 @@ class Agent:
                 # Reserve 25s for Tier-2 (`gemini-api`) / Tier-3 (`deepseekharness`) so a hung primary never starves fallback.
                 primary_timeout = max(10.0, min(75.0, remaining_budget - 25.0))
             else:
-                primary_timeout = max(5.0, min(110.0, remaining_budget))
+                primary_timeout = max(min_primary_timeout, min(110.0, remaining_budget))
             try:
                 if priority is not None:
                     return harnesses_ref.run(target, messages, timeout=primary_timeout, priority=priority)
@@ -1856,7 +1857,7 @@ class Agent:
             elif not self.store.feature_dev_enabled() and action not in (
                 'list', 'status', 'cancel', 'help', 'logs', 'config_view', 'config_set', 'config_invalid',
             ):
-                reply = '云端开发模式（/feature）当前已在管理端关闭；如需发起迭代或确认上线，可发送「/feature config 开发 开」或在微信小程序「管理 → 开发者高级功能」重新开启。'
+                reply = '云端开发模式（/feature）当前已在管理端关闭；如需发起迭代或确认上线，可发送「/feature config 开发 开」重新开启。'
             elif action == 'help':
                 reply = feature_commands.format_help()
             elif action == 'config_view':
@@ -1871,10 +1872,10 @@ class Agent:
                 key_name, enabled = arg
                 if key_name == 'auto_log_check':
                     self.store.set_feature_auto_log_check(enabled)
-                    reply = f"已{'开启' if enabled else '关闭'}「部署后与报错自动查日志」（与微信小程序实时同步）。"
+                    reply = f"已{'开启' if enabled else '关闭'}「部署后与报错自动查日志」。"
                 else:
                     self.store.set_feature_dev_enabled(enabled)
-                    reply = f"已{'开启' if enabled else '关闭'}「开发者高级功能（/feature）」（与微信小程序实时同步）。"
+                    reply = f"已{'开启' if enabled else '关闭'}「开发者高级功能（/feature）」。"
             elif action == 'logs':
                 if arg:
                     try:
@@ -1945,27 +1946,57 @@ class Agent:
             self.metrics.observe('pa_agent_stage_duration_seconds', time.monotonic() - t_commit, {'stage': 'commit'})
         return _public_chat_result(result)
 
-    def _generate_moa_fast_reply(self, request_text, *, timeout=4.5):
-        """Produce a bounded 2-5s initial response; always falls back instantly on timeout/error."""
+    def _generate_moa_fast_reply(self, request_text, *, timeout=3.6):
+        """Produce a strictly bounded <=4s initial response; always falls back instantly on timeout/error."""
         if self.mode == 'demo' or not self.model_configured():
             return moa_commands.deterministic_fast_reply(request_text)
         msgs = moa_commands.build_fast_reply_messages(request_text)
+        budget = max(1.0, min(float(timeout), 3.8))
         try:
             with self.lock:
                 harnesses_ref = self.harnesses
             if harnesses_ref and harnesses_ref.active != 'default':
-                plan = self._request_model(msgs, deadline=time.monotonic() + float(timeout), allow_failover=False)
+                plan = self._request_model(msgs, deadline=time.monotonic() + budget, allow_failover=False)
             else:
-                plan = self._default_model_request(msgs, timeout=float(timeout))
+                plan = self._default_model_request(msgs, timeout=budget)
             if isinstance(plan, dict) and isinstance(plan.get('reply'), str) and plan['reply'].strip():
                 return moa_commands.clean_reply_text(plan['reply'])[:260]
         except Exception:
             self._turn.pending_failover = None
         return moa_commands.deterministic_fast_reply(request_text)
 
-    def _dispatch_moa_job(self, raw, request_text, *, channel, trigger_source='command', modality='text'):
+    def _dispatch_moa_job(self, raw, request_text, *, channel, trigger_source='command', modality='text', engine_override=''):
         mode_snapshot = self.mode
         t_commit = time.monotonic()
+        with self.store.lock:
+            existing = self.store.message_result(raw['id'])
+            if existing is not None:
+                if self.metrics is not None:
+                    self.metrics.inc('pa_agent_replays_total')
+                return _public_chat_result(existing, replayed=True)
+            active_cnt = self.store.db.execute(
+                "SELECT COUNT(*) FROM moa_jobs WHERE status IN ('queued', 'running')"
+            ).fetchone()[0]
+        if active_cnt >= 5:
+            with self.store.transaction():
+                existing = self.store.message_result(raw['id'])
+                if existing is not None:
+                    if self.metrics is not None:
+                        self.metrics.inc('pa_agent_replays_total')
+                    return _public_chat_result(existing, replayed=True)
+                result = {
+                    'reply': '当前排队或执行中的 MOA 多代理任务已达上限（5 个），请等待完成或取消后再提交。',
+                    'mode': mode_snapshot, 'items': [], 'replayed': False,
+                    'control_turn': 'moa', 'modality': modality,
+                }
+                self.store.mark_memory_turn(raw['id'], conversational=0)
+                self.store.finish(raw['id'], result)
+                return _public_chat_result(result)
+
+        # Generate bounded fast reply BEFORE inserting the claimable `queued` row so a fast
+        # background daemon can NEVER claim or deliver the final synthesis before the fast ACK returns.
+        fast_text = self._generate_moa_fast_reply(request_text, timeout=3.6)
+
         with self.store.transaction():
             existing = self.store.message_result(raw['id'])
             if existing is not None:
@@ -1973,11 +2004,21 @@ class Agent:
                     self.metrics.inc('pa_agent_replays_total')
                 return _public_chat_result(existing, replayed=True)
             cfg = self.store.moa_config()
+            with self.lock:
+                active_harness = self.harnesses.active if self.harnesses else 'default'
+            resolved_engine = moa_commands.resolve_moa_engine(
+                cfg.get('moa_engine', 'auto'),
+                active_harness,
+                override_engine=engine_override,
+            )
             queue_busy = self.store.has_active_runner_work()
             try:
                 job, _ = self.store.create_moa_job(
                     raw['id'], channel, request_text,
-                    trigger_source=trigger_source, mode=cfg['moa_mode'],
+                    trigger_source=trigger_source,
+                    mode=cfg['moa_mode'],
+                    engine=resolved_engine,
+                    fast_reply=fast_text,
                 )
             except ValueError as exc:
                 result = {
@@ -1988,20 +2029,11 @@ class Agent:
                 self.store.finish(raw['id'], result)
                 return _public_chat_result(result)
 
-        fast_text = job.get('fast_reply') or self._generate_moa_fast_reply(request_text)
-        reply = moa_commands.format_initial_ack(job, fast_text, queue_busy=queue_busy)
-
-        with self.store.transaction():
-            existing = self.store.message_result(raw['id'])
-            if existing is not None:
-                if self.metrics is not None:
-                    self.metrics.inc('pa_agent_replays_total')
-                return _public_chat_result(existing, replayed=True)
-            self.store.update_moa_job(job['id'], fast_reply=fast_text)
+            reply = moa_commands.format_initial_ack(job, job.get('fast_reply') or fast_text, queue_busy=queue_busy)
             result = {
                 'reply': reply, 'mode': mode_snapshot, 'items': [],
                 'replayed': False, 'control_turn': 'moa', 'modality': modality,
-                'moa_job_id': job['id'],
+                'moa_job_id': job['id'], 'moa_engine': job['engine'],
             }
             self.store.mark_memory_turn(raw['id'], conversational=0)
             self.store.finish(raw['id'], result)
@@ -2014,6 +2046,12 @@ class Agent:
         mode_snapshot = self.mode
         if action == 'create' and allowed and modality == 'text' and self.store.moa_enabled():
             return self._dispatch_moa_job(raw, arg, channel=channel, trigger_source='command', modality=modality)
+        if action == 'create_with_engine' and allowed and modality == 'text' and self.store.moa_enabled():
+            eng_override, task_text = arg
+            return self._dispatch_moa_job(
+                raw, task_text, channel=channel, trigger_source='command',
+                modality=modality, engine_override=eng_override,
+            )
         t_commit = time.monotonic()
         with self.store.transaction():
             existing = self.store.message_result(raw['id'])
@@ -2022,11 +2060,11 @@ class Agent:
                     self.metrics.inc('pa_agent_replays_total')
                 return _public_chat_result(existing, replayed=True)
             if not allowed or modality != 'text':
-                reply = '为确保安全，/moa 指令仅支持在已配对会话中单独发送文字触发（不支持转发或引用消息）。'
+                reply = '为确保安全，/moa 指令仅支持在已配对会话中单独发送文字触发（不支持语音、转发、引用或待确认文件消息）。'
             elif not self.store.moa_enabled() and action not in (
                 'list', 'status', 'cancel', 'help', 'config_view', 'config_set', 'config_invalid',
             ):
-                reply = 'MOA 多代理委派当前已在管理端关闭；如需开启，可发「/moa config 开关 开」或在微信小程序「管理 → 开发与高级」打开。'
+                reply = 'MOA 多代理委派当前已在管理端关闭；如需开启，可发「/moa config 开关 开」或调用管理接口重新开启。'
             elif action == 'help':
                 reply = moa_commands.format_help()
             elif action == 'config_view':
@@ -2036,20 +2074,30 @@ class Agent:
                     f'未识别的 MOA 配置项（{arg}）。可用示例：\n'
                     '· /moa config 开关 开 / 关\n'
                     '· /moa config 自动路由 开 / 关\n'
+                    '· /moa config 引擎 自动 / agy / codex / deepseek\n'
                     '· /moa config 模式 子代理 / 工作流 / 蜂群'
                 )
             elif action == 'config_set':
                 key_name, val = arg
                 if key_name == 'moa_enabled':
                     self.store.set_moa_enabled(val)
-                    reply = f"已{'开启' if val else '关闭'}「MOA 多代理委派（/moa）」（与微信小程序实时同步）。"
+                    reply = f"已{'开启' if val else '关闭'}「MOA 多代理委派（/moa）」。"
                 elif key_name == 'moa_auto_route':
                     self.store.set_moa_auto_route(val)
-                    reply = f"已{'开启' if val else '关闭'}「复杂任务自动委派 MOA」（与微信小程序实时同步）。"
+                    reply = f"已{'开启' if val else '关闭'}「复杂任务自动委派 MOA」。"
+                elif key_name == 'moa_engine':
+                    self.store.set_moa_engine(val)
+                    label = moa_commands.MOA_ENGINE_LABELS.get(val, val)
+                    reply = f'已切换默认 MOA 执行引擎为「{label}（{val}）」。'
                 else:
                     self.store.set_moa_mode(val)
                     label = moa_commands.MOA_MODE_LABELS.get(val, val)
-                    reply = f'已切换 AGY 多代理模式为「{label}（{val}）」（与微信小程序实时同步）。'
+                    reply = f'已切换多代理协作模式为「{label}（{val}）」。'
+            elif action == 'invalid_engine':
+                reply = f'未识别的 MOA 引擎别名（@{arg}）。支持：@agy、@codex、@deepseek。'
+            elif action == 'empty_task':
+                eng_short = moa_commands.MOA_ENGINE_SHORT.get(arg, arg)
+                reply = f'请在指定引擎后补充具体任务描述，例如：/moa @{arg} 从性能和成本角度对比两套方案（当前指定：{eng_short}）。'
             elif action == 'sensitive':
                 reply = '该多代理任务未创建：请勿在任务描述中包含密码、密钥、令牌、邮箱或个人号码。'
             elif action == 'too_long':
@@ -2069,7 +2117,8 @@ class Agent:
                     if state == 'already_cancelled':
                         reply = f'多代理任务 {job["id"]} 已经是取消状态。'
                     elif state == 'cancelling':
-                        reply = f'已向 {job["id"]} 发送停止信号，后台 AGY 多代理进程将在几秒内安全中止。'
+                        eng_short = moa_commands.MOA_ENGINE_SHORT.get(job.get('engine') or 'antigravity', '多代理')
+                        reply = f'已向 {job["id"]} 发送停止信号，后台 {eng_short} 多代理进程将在几秒内安全中止。'
                     else:
                         reply = f'已取消多代理任务 {job["id"]}。'
                 except (KeyError, ValueError) as exc:
@@ -2306,7 +2355,9 @@ class Agent:
                         slash_moa = moa_commands.parse_moa_command(text)
                         if slash_moa:
                             return self._slash_moa_command(
-                                raw, slash_moa, channel=channel, allowed=standalone_allowed, modality=modality,
+                                raw, slash_moa, channel=channel,
+                                allowed=(standalone_allowed and not pending_file_import),
+                                modality=modality,
                             )
 
                     self.store.mark_memory_turn(raw['id'], conversational=0)

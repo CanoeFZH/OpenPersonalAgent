@@ -16,7 +16,7 @@ COPY server/ ./server/
 COPY bridge/ ./bridge/
 COPY connectors/ ./connectors/
 COPY web/ ./web/
-COPY ops/cloud_entry.py ./ops/cloud_entry.py
+COPY ops/__init__.py ops/cloud_entry.py ops/moa_runner.py ops/agy_cli_adapter.py ./ops/
 RUN chmod -R a=rX /app
 
 USER 10001:10001

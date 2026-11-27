@@ -287,13 +287,55 @@ class OpenPersonalAgentClient:
             path += '?' + urllib.parse.urlencode({'connector_id': connector_id})
         return self.request('GET', path, timeout=15.0)
 
-    def ack_outbox(self, delivery_id: str, state: str, *, error: str | None = None) -> dict[str, Any]:
+    def ack_outbox(
+        self,
+        delivery_id: str,
+        state: str,
+        *,
+        error: str | None = None,
+        connector_id: str | None = None,
+    ) -> dict[str, Any]:
         quoted = urllib.parse.quote(delivery_id, safe='')
         payload: dict[str, Any] = {'state': state}
         if error is not None:
             payload['error'] = error
+        if connector_id:
+            payload['connector_id'] = connector_id
         return self.request('POST', f'/api/v1/im/outbox/{quoted}/ack', payload, timeout=15.0)
 
     def push_webhook_outbox(self, connector_id: str) -> dict[str, Any]:
         quoted = urllib.parse.quote(connector_id, safe='')
         return self.request('POST', f'/api/v1/im/connectors/{quoted}/push', {}, timeout=30.0)
+
+    def get_moa_settings(self) -> dict[str, Any]:
+        return self.request('GET', '/api/v1/im/moa/settings', timeout=15.0)
+
+    def update_moa_settings(
+        self,
+        *,
+        enabled: bool | None = None,
+        auto_route: bool | None = None,
+        mode: str | None = None,
+        engine: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if enabled is not None:
+            payload['enabled'] = enabled
+        if auto_route is not None:
+            payload['auto_route'] = auto_route
+        if mode is not None:
+            payload['mode'] = mode
+        if engine is not None:
+            payload['engine'] = engine
+        return self.request('POST', '/api/v1/im/moa/settings', payload, timeout=15.0)
+
+    def list_moa_jobs(self) -> dict[str, Any]:
+        return self.request('GET', '/api/v1/im/moa/jobs', timeout=15.0)
+
+    def get_moa_job(self, job_id: str) -> dict[str, Any]:
+        quoted = urllib.parse.quote(job_id, safe='')
+        return self.request('GET', f'/api/v1/im/moa/jobs/{quoted}', timeout=15.0)
+
+    def cancel_moa_job(self, job_id: str) -> dict[str, Any]:
+        quoted = urllib.parse.quote(job_id, safe='')
+        return self.request('POST', f'/api/v1/im/moa/jobs/{quoted}/cancel', {}, timeout=15.0)

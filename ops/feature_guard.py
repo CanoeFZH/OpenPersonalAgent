@@ -97,11 +97,12 @@ HARNESS_REBUILD_MAP = {
     'server/gemini_protocol.py': ('gemini-proxy',),
     'server/deepseek_protocol.py': ('gemini-proxy',),
     'server/bedrock_protocol.py': ('gemini-proxy',),
+    'server/moa_protocol.py': ('deepseekharness', 'antigravity', 'gemini-proxy', 'codex', 'cc'),
     'server/adapter_output.py': ('deepseekharness', 'antigravity', 'gemini-proxy'),
     'server/media_payload.py': ('deepseekharness', 'antigravity', 'gemini-proxy'),
     'server/harness_worker.py': ('deepseekharness', 'antigravity', 'gemini-proxy', 'codex', 'cc'),
     'server/telemetry.py': ('deepseekharness', 'antigravity', 'gemini-proxy', 'codex', 'cc'),
-    'ops/Dockerfile.harness': ('deepseekharness', 'antigravity', 'gemini-proxy'),
+    'ops/Dockerfile.harness': ('deepseekharness', 'antigravity', 'gemini-proxy', 'codex', 'cc'),
 }
 
 

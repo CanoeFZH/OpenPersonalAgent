@@ -61,6 +61,8 @@ class AgentReply:
     replayed: bool = False
     items: list[dict[str, Any]] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
+    moa_job_id: str = ''
+    moa_engine: str = ''
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], *, default_connector: str = '') -> 'AgentReply':
@@ -71,6 +73,8 @@ class AgentReply:
             replayed=bool(data.get('replayed')),
             items=list(data.get('items') or []),
             raw=dict(data),
+            moa_job_id=str(data.get('moa_job_id') or ''),
+            moa_engine=str(data.get('moa_engine') or ''),
         )
 
 

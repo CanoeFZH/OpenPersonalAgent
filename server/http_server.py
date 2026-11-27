@@ -758,14 +758,30 @@ class Application:
         )
         return {'routine': routine}
 
+    def _legacy_moa_allows_wechat(self, source_id, wechat_sender):
+        """Legacy /api/outbox must never steal or block non-WeChat IM MOA notifications."""
+        if not wechat_sender:
+            return False
+        try:
+            src_channel = self.store.get_moa_job(source_id).get('channel') or ''
+        except KeyError:
+            return False
+        if not src_channel:
+            return self.im_gateway.resolve_primary_connector() in ('', 'wechat')
+        if src_channel.startswith('wechat:'):
+            return src_channel == 'wechat:' + hashlib.sha256(wechat_sender.encode('utf-8')).hexdigest()
+        return False
+
     def outbox(self):
         self.store.queue_due()
         sender = self.meta_get('wechat_sender')
         queued = self.store.list_outbox('queued')
         routine_queued = self.store.list_routine_deliveries('queued')
-        sys_queued = self.store.list_system_notifications('queued')
         if not sender:
+            sys_queued = self.store.list_system_notifications('queued', limit=1000)
             for delivery in queued + routine_queued + sys_queued:
+                if delivery.get('source_type') == 'moa_job':
+                    continue
                 self.store.mark_delivery(delivery['id'], 'blocked', '尚未绑定微信接收者')
             self.metrics.set_gauge('pa_reminders_due_lag_seconds', 0)
             return {'items': []}
@@ -785,13 +801,16 @@ class Application:
                 detail['routine_id'] = delivery['routine_id']
                 result.append(detail)
                 reminder_times.append(detail['scheduled_for'])
-        for delivery in sys_queued:
+        batch_limit = len(result) + 1000
+        for delivery in self.store.iter_queued_system_notifications():
             detail = self.outbox_item(delivery['id'])
             if detail['active']:
                 detail.pop('active')
                 detail['source_type'] = delivery['source_type']
                 detail['source_id'] = delivery['source_id']
                 result.append(detail)
+                if len(result) >= batch_limit:
+                    break
         oldest = min(reminder_times, default=None)
         lag = max(0, time.time() - datetime.fromisoformat(oldest).timestamp()) if oldest else 0
         self.metrics.set_gauge('pa_reminders_due_lag_seconds', lag)
@@ -804,22 +823,35 @@ class Application:
                 item = self.store.get_item(row['item_id'])
                 sender = self.meta_get('wechat_sender')
                 active = bool(sender and row['status'] == 'queued' and item['status'] in {'open', 'waiting'} and item['next_followup'] == row['scheduled_for'])
-                return {'id': row['id'], 'active': active, 'text': row['text'], 'recipient_id': sender,
+                return {'id': row['id'], 'active': active, 'text': row['text'] if active else '', 'recipient_id': sender if active else '',
                         'authorized': active, 'scheduled_for': row['scheduled_for']}
             rrow = self.store.db.execute('SELECT * FROM routine_deliveries WHERE id=?', (delivery_id,)).fetchone()
             if rrow is not None:
                 routine = self.store.get_routine(rrow['routine_id'])
                 sender = self.meta_get('wechat_sender')
                 active = bool(sender and rrow['status'] == 'queued' and routine['enabled'])
-                return {'id': rrow['id'], 'active': active, 'text': rrow['text'], 'recipient_id': sender,
+                return {'id': rrow['id'], 'active': active, 'text': rrow['text'] if active else '', 'recipient_id': sender if active else '',
                         'authorized': active, 'scheduled_for': rrow['scheduled_for']}
             srow = self.store.db.execute('SELECT * FROM system_notifications WHERE id=?', (delivery_id,)).fetchone()
             if srow is None:
                 raise KeyError('发送记录不存在')
             sender = self.meta_get('wechat_sender')
-            active = bool(sender and srow['status'] == 'queued')
-            return {'id': srow['id'], 'active': active, 'text': srow['text'], 'recipient_id': sender,
+            allowed = True
+            if srow['source_type'] == 'moa_job':
+                allowed = self._legacy_moa_allows_wechat(srow['source_id'], sender)
+            active = bool(sender and allowed and srow['status'] == 'queued')
+            return {'id': srow['id'], 'active': active, 'text': srow['text'] if active else '', 'recipient_id': sender if active else '',
                     'authorized': active, 'scheduled_for': srow['scheduled_for']}
+
+    def mark_wechat_delivery(self, delivery_id, state, error=None):
+        with self.store.transaction():
+            moa = self.store.db.execute(
+                "SELECT source_id FROM system_notifications WHERE id=? AND source_type='moa_job'",
+                (delivery_id,),
+            ).fetchone()
+            if moa and not self._legacy_moa_allows_wechat(moa['source_id'], self.meta_get('wechat_sender')):
+                raise PermissionError('该多代理通知不属于当前微信接收者')
+            self.store.mark_delivery(delivery_id, state, error)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -893,7 +925,13 @@ class Handler(BaseHTTPRequestHandler):
         role = app.authenticate(self.headers.get('Authorization', ''))
         im_readonly = (
             self.command == 'GET'
-            and path in ('/api/v1/im/schema', '/api/v1/im/connectors', '/api/v1/im/routing')
+            and (
+                path in (
+                    '/api/v1/im/schema', '/api/v1/im/connectors', '/api/v1/im/routing',
+                    '/api/v1/im/moa/settings', '/api/v1/im/moa/jobs',
+                )
+                or (path.startswith('/api/v1/im/moa/jobs/') and path.count('/') == 6)
+            )
         )
         admin_route = (
             path in ('/api/messages', '/api/wechat/media', '/api/wechat/image-turn', '/api/outbox')
@@ -1082,29 +1120,36 @@ class Handler(BaseHTTPRequestHandler):
                 notify_key=payload.get('notify_key'),
             )
             result = {'job': job}
-        elif self.command == 'GET' and path == '/api/settings/moa':
+        elif self.command == 'GET' and path in ('/api/settings/moa', '/api/v1/im/moa/settings'):
             result = app.store.moa_config()
-        elif self.command == 'POST' and path == '/api/settings/moa':
+        elif self.command == 'POST' and path in ('/api/settings/moa', '/api/v1/im/moa/settings'):
             payload = self.body()
-            allowed_moa_cfg = {'enabled', 'auto_route', 'mode'}
+            allowed_moa_cfg = {'enabled', 'auto_route', 'mode', 'engine'}
             if not payload or set(payload) - allowed_moa_cfg:
-                raise ValueError('请指定要修改的 MOA 配置（enabled、auto_route 或 mode）')
-            if 'enabled' in payload:
-                app.store.set_moa_enabled(payload['enabled'])
-            if 'auto_route' in payload:
-                app.store.set_moa_auto_route(payload['auto_route'])
-            if 'mode' in payload:
-                app.store.set_moa_mode(payload['mode'])
-            result = app.store.moa_config()
-        elif self.command == 'GET' and path == '/api/moa-jobs':
+                raise ValueError('请指定要修改的 MOA 配置（enabled、auto_route、mode 或 engine）')
+            result = app.store.update_moa_config(
+                enabled=payload['enabled'] if 'enabled' in payload else UNSET,
+                auto_route=payload['auto_route'] if 'auto_route' in payload else UNSET,
+                mode=payload['mode'] if 'mode' in payload else UNSET,
+                engine=payload['engine'] if 'engine' in payload else UNSET,
+            )
+        elif self.command == 'GET' and path in ('/api/moa-jobs', '/api/v1/im/moa/jobs'):
             result = {
                 **app.store.moa_config(),
                 'jobs': app.store.list_moa_jobs(),
             }
-        elif self.command == 'GET' and len(parts) == 3 and parts[:2] == ['api', 'moa-jobs']:
-            result = {'job': app.store.get_moa_job(parts[2])}
-        elif self.command == 'POST' and len(parts) == 4 and parts[:2] == ['api', 'moa-jobs'] and parts[3] == 'cancel':
-            job, state = app.store.request_cancel_moa_job(parts[2])
+        elif self.command == 'GET' and (
+            (len(parts) == 3 and parts[:2] == ['api', 'moa-jobs'])
+            or (len(parts) == 6 and parts[:5] == ['api', 'v1', 'im', 'moa', 'jobs'])
+        ):
+            jid = parts[2] if len(parts) == 3 else parts[5]
+            result = {'job': app.store.get_moa_job(jid)}
+        elif self.command == 'POST' and (
+            (len(parts) == 4 and parts[:2] == ['api', 'moa-jobs'] and parts[3] == 'cancel')
+            or (len(parts) == 7 and parts[:5] == ['api', 'v1', 'im', 'moa', 'jobs'] and parts[6] == 'cancel')
+        ):
+            jid = parts[2] if len(parts) == 4 else parts[5]
+            job, state = app.store.request_cancel_moa_job(jid)
             result = {'job': job, 'state': state}
         elif self.command == 'POST' and path == '/api/moa-runner/claim':
             result = {'job': app.store.claim_next_moa_job()}
@@ -1120,7 +1165,7 @@ class Handler(BaseHTTPRequestHandler):
             allowed_keys = {
                 'status', 'stage', 'fast_reply', 'delegated_agents',
                 'final_reply', 'duration_seconds', 'error',
-                'notify_text', 'notify_key', 'record_history',
+                'notify_text', 'notify_key', 'record_history', 'claim_token',
             }
             if set(payload) - allowed_keys:
                 raise ValueError('MOA 任务更新字段不支持')
@@ -1136,6 +1181,7 @@ class Handler(BaseHTTPRequestHandler):
                 notify_text=payload.get('notify_text'),
                 notify_key=payload.get('notify_key'),
                 record_history=bool(payload.get('record_history', False)),
+                claim_token=payload.get('claim_token'),
             )
             result = {'job': job}
         elif self.command == 'GET' and path == '/api/outbox':
@@ -1146,7 +1192,8 @@ class Handler(BaseHTTPRequestHandler):
             payload = self.body()
             if set(payload) - {'state', 'error'}:
                 raise ValueError('发送结果字段不支持')
-            app.store.mark_delivery(parts[2], payload.get('state'), payload.get('error')); result = {'ok': True}
+            app.mark_wechat_delivery(parts[2], payload.get('state'), payload.get('error'))
+            result = {'ok': True}
         elif self.command == 'GET' and path == '/api/v1/im/schema':
             result = app.im_gateway.schema()
         elif self.command == 'POST' and path == '/api/v1/im/connectors/register':

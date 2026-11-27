@@ -28,6 +28,7 @@ from .media_payload import (
     voice_transcript_messages,
 )
 from .telemetry import MetricsRegistry, parse_retry_after, sanitize_label
+from .moa_protocol import validate_codex_moa_tools
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,7 +41,10 @@ CREDENTIALS = {
 ADAPTER_KINDS = {'deepseekharness': 'ops/dsh_adapter.py', 'antigravity': 'ops/antigravity_adapter.py'}
 MAX_BODY = 512 * 1024
 MAX_OUTPUT = 512 * 1024
+MAX_MOA_OUTPUT = 2 * 1024 * 1024
 RUN_TIMEOUT = 100
+MOA_RUN_TIMEOUT = 300
+CODEX_MOA_NAMESPACES = {'subagents': 'multi_agent_v1', 'swarm': 'collaboration'}
 SYSTEM_PATH = os.pathsep.join(('/usr/local/bin', '/opt/homebrew/bin', '/usr/bin', '/bin'))
 PROMPT = 'Read this conversation in role order. Return the JSON object requested by its instructions. Do not call tools.\n'
 CODEX_OFF = (
@@ -147,7 +151,7 @@ def _reap_process_group(pid):
 
 def run_process(args, cwd, env, payload=b'', timeout=RUN_TIMEOUT, *, controlled_adapter=False,
                 error_meta_path=None, cancel_event=None, on_start=None,
-                kill_pgrp_on_exit=False, provider=None, pass_fds=()):
+                kill_pgrp_on_exit=False, provider=None, pass_fds=(), max_output=MAX_OUTPUT):
     # Read the child's output incrementally: communicate() has no output cap.
     if cancel_event is not None and cancel_event.is_set():
         raise WorkerError('后台任务已让位给前台请求', stage='worker', kind='worker_busy',
@@ -194,7 +198,7 @@ def run_process(args, cwd, env, payload=b'', timeout=RUN_TIMEOUT, *, controlled_
                     if not chunk:
                         break
                     output.extend(chunk)
-                    if len(output) > MAX_OUTPUT:
+                    if len(output) > max_output:
                         raise WorkerError('Harness 输出超过限制', stage='worker', kind='bad_json',
                                           upstream_status='none', provider=provider)
             rc = proc.wait(timeout=max(0, deadline - time.monotonic()))
@@ -301,6 +305,191 @@ def codex_args(binary, model, base, *, proxy_provider=None):
         args.extend(('-c', 'model_providers.personal_agent.http_headers={"X-Personal-Agent-Upstream"='
                      + json.dumps(proxy_provider) + '}'))
     return [*args, '-']
+
+
+def codex_moa_args(binary, model, base, *, proxy_provider=None, mode='subagents'):
+    """Build strictly sandboxed Codex CLI args enabling ONLY native multi-agent tools."""
+    binary = str(Path(binary).resolve())
+    args = [binary, '--no-daemon', '-a', 'never', 'exec', '--strict-config', '--ignore-user-config',
+            '--ignore-rules', '--skip-git-repo-check', '--ephemeral', '--color', 'never', '--json', '-m', model]
+    for feature in CODEX_OFF:
+        if feature != 'multi_agent':
+            args.extend(('--disable', feature))
+    if mode == 'swarm':
+        args.extend(('--disable', 'multi_agent', '--enable', 'multi_agent_v2'))
+    else:
+        args.extend(('--enable', 'multi_agent', '--disable', 'multi_agent_v2'))
+    filesystem = 'permissions.chat.filesystem={ ":workspace_roots"="read", ' + json.dumps(binary) + '="read" }'
+    for setting in ('web_search="disabled"', 'default_permissions="chat"', 'project_doc_max_bytes=0', filesystem,
+                    'permissions.chat.network.enabled=false', 'model_provider="personal_agent"',
+                    'model_providers.personal_agent.name="Personal Agent"',
+                    'model_providers.personal_agent.env_key="CODEX_API_KEY"',
+                    'model_providers.personal_agent.wire_api="responses"',
+                    'model_providers.personal_agent.request_max_retries=2',
+                    'model_providers.personal_agent.stream_max_retries=1',
+                    'model_providers.personal_agent.base_url=' + json.dumps(base)):
+        args.extend(('-c', setting))
+    headers = {'X-Personal-Agent-Client': 'codex'}
+    if proxy_provider:
+        headers['X-Personal-Agent-Upstream'] = proxy_provider
+    hdr_toml = ', '.join(f'{json.dumps(k)}={json.dumps(v)}' for k, v in headers.items())
+    args.extend(('-c', 'model_providers.personal_agent.http_headers={' + hdr_toml + '}'))
+    return [*args, '-']
+
+
+def build_codex_moa_prompt(request_text, mode='subagents'):
+    req = (request_text or '').strip()
+    if mode == 'swarm':
+        return (
+            '你是用户的 MOA（多代理协作）主协调专家。请严格按以下流程完成用户任务：\n'
+            '1. 使用 `spawn_agent` 并行启动 2～3 位互补视角的只读分析子代理'
+            '（为每位子代理设置清晰的 `task_name` 与独立分析维度，例如方案对比、成本与风险、关键约束；严禁传入 `fork_turns`）。\n'
+            '2. 使用 `wait_agent` 等待全部子代理回报完成。\n'
+            '3. 汇总所有子代理的观点、消除矛盾并提炼可执行建议，'
+            '在最后一条回复中仅输出清晰、结构化、适合聊天阅读的中文统一结论（不超过 1600 字，不要包含 file:// 路径、内部工具名或过程等待废话）。\n\n'
+            f'【用户任务】\n{req}'
+        )
+    return (
+        '你是用户的 MOA（多代理协作）主协调专家。请严格按以下流程完成用户任务：\n'
+        '1. 使用 `spawn_agent` 并行启动 2～3 位互补视角的只读分析子代理'
+        '（各自负责一个独立维度，例如技术/方案对比、成本与风险评估、关键边界核查；不要设置 `fork_context=true`）。\n'
+        '2. 使用 `wait_agent` 等待全部子代理返回结果，完成后调用 `close_agent` 清理已结束子代理。\n'
+        '3. 对所有子代理结果进行交叉核验与去重纠偏，并在你的最后一条回复中给出完整、清晰、适合聊天阅读的中文统一结论'
+        '（直接给核心结论、分点依据与可执行建议，不超过 1600 字，不要包含 file:// 路径、内部工具名或“正在等待子代理”等过程废话）。\n\n'
+        f'【用户任务】\n{req}'
+    )
+
+
+def parse_codex_moa_jsonl(raw_bytes, elapsed_seconds):
+    """Parse `codex exec --json` JSONL output into structured MOA result with native subagent evidence."""
+    text = raw_bytes.decode('utf-8', errors='replace')
+    agents_order = []
+    agents_by_id = {}
+    agent_messages = []
+    native_spawn_calls = 0
+    turn_completed = False
+    fatal_error = ''
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith('{'):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        etype = ev.get('type')
+        if etype == 'turn.completed':
+            turn_completed = True
+        elif etype in ('item.started', 'item.updated', 'item.completed'):
+            item = ev.get('item')
+            if not isinstance(item, dict):
+                continue
+            itype = item.get('type')
+            if itype == 'collab_tool_call':
+                tool = str(item.get('tool') or '')
+                receivers = item.get('receiver_thread_ids') or []
+                states = item.get('agents_states') if isinstance(item.get('agents_states'), dict) else {}
+                prompt_text = str(item.get('prompt') or '').strip()
+                if tool == 'spawn_agent' and etype == 'item.completed' and item.get('status') == 'completed':
+                    native_spawn_calls += max(1, len(receivers))
+                for rid in receivers:
+                    if not isinstance(rid, str) or not rid:
+                        continue
+                    if rid not in agents_by_id:
+                        agents_order.append(rid)
+                        label = prompt_text.splitlines()[0][:40].strip() if prompt_text else f'Codex专家{len(agents_order)}'
+                        agents_by_id[rid] = {'role': label or f'Codex专家{len(agents_order)}', 'type_name': 'codex-subagent', 'status': 'running'}
+                    st_obj = states.get(rid)
+                    if isinstance(st_obj, dict):
+                        st_val = str(st_obj.get('status') or '').lower()
+                        if st_val in ('completed', 'done', 'closed', 'idle'):
+                            agents_by_id[rid]['status'] = 'done'
+                        elif st_val in ('errored', 'failed'):
+                            agents_by_id[rid]['status'] = 'failed'
+                if tool in ('wait', 'wait_agent', 'close_agent') and etype == 'item.completed' and item.get('status') == 'completed':
+                    for rid in receivers:
+                        if rid not in agents_by_id or agents_by_id[rid]['status'] != 'running':
+                            continue
+                        st_obj = states.get(rid)
+                        explicit_st = str(st_obj.get('status') or '').lower() if isinstance(st_obj, dict) else ''
+                        if tool == 'close_agent' or not explicit_st:
+                            agents_by_id[rid]['status'] = 'done'
+            elif itype == 'agent_message' and etype == 'item.completed':
+                msg_text = str(item.get('text') or '').strip()
+                if msg_text:
+                    agent_messages.append(msg_text)
+        elif etype == 'error':
+            msg = str(ev.get('message') or '').strip()
+            if msg and 'fallback metadata' not in msg.lower():
+                fatal_error = msg[:240]
+
+    if not agent_messages:
+        raise WorkerError('Codex 多代理未返回有效文本结论', stage='worker', kind='bad_json', upstream_status='none')
+    if not turn_completed and fatal_error:
+        raise WorkerError('Codex 多代理执行未完成', stage='worker', kind='cli_exit', upstream_status='none')
+
+    final_reply = agent_messages[-1]
+    if len(final_reply) < 12 and len(agent_messages) > 1:
+        for cand in reversed(agent_messages[:-1]):
+            if len(cand) >= 12:
+                final_reply = cand
+                break
+
+    delegated = []
+    for rid in agents_order[:12]:
+        entry = dict(agents_by_id[rid])
+        if turn_completed and entry['status'] == 'running':
+            entry['status'] = 'done'
+        delegated.append(entry)
+    return {
+        'final_reply': final_reply[:11500],
+        'delegated_agents': delegated,
+        'duration_seconds': round(float(elapsed_seconds), 2),
+        'native_subagent_calls': native_spawn_calls,
+    }
+
+
+class MoaToolProbe(BaseHTTPRequestHandler):
+    """Receive an offline Codex MOA request and verify path + strictly allowlisted collab tools."""
+    timeout = 3
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        try:
+            size = int(self.headers.get('Content-Length', '0'))
+            path = self.path.split('?')[0]
+            if path == '/v1/moa/responses' and 0 < size <= MAX_BODY:
+                payload = json.loads(self.rfile.read(size))
+                _, declared_map, _ = validate_codex_moa_tools(payload.get('tools', []))
+                self.server.safe = any(ns == self.server.expected_namespace for ns, _ in declared_map.values())
+        except (ValueError, KeyError, AttributeError, TypeError):
+            self.server.safe = False
+        self.send_error(400)
+
+
+def check_codex_moa_toolset(binary, model, cwd, env, *, mode='subagents'):
+    with HTTPServer(('127.0.0.1', 0), MoaToolProbe) as probe:
+        probe.expected_namespace = CODEX_MOA_NAMESPACES[mode]
+        probe.safe = False
+        thread = threading.Thread(target=probe.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True)
+        thread.start()
+        try:
+            base = 'http://127.0.0.1:%d/v1/moa' % probe.server_port
+            args = codex_moa_args(binary, model, base, mode=mode)
+            probe_env = dict(env, CODEX_API_KEY='offline-probe')
+            try:
+                run_process(args, cwd, probe_env, b'Probe MOA toolset.', timeout=15)
+            except WorkerError:
+                pass
+            return probe.safe
+        finally:
+            probe.shutdown()
+            thread.join()
 
 
 class ToolProbe(BaseHTTPRequestHandler):
@@ -436,6 +625,29 @@ class Harness:
                 resolved = binary or shutil.which('claude' if kind == 'cc' else 'codex')
                 self.executable = Path(resolved) if resolved else None
         self.install_error = self.prepare()
+        self.moa_mode_errors = {}
+        self.moa_install_error = self._prepare_moa()
+
+    def _prepare_moa(self):
+        if self.kind == 'deepseekharness':
+            return self.install_error
+        if self.kind != 'codex':
+            return '此 Harness 不支持 Worker 原生 MOA'
+        if self.install_error:
+            return self.install_error
+        for mode in CODEX_MOA_NAMESPACES:
+            error = None
+            try:
+                with tempfile.TemporaryDirectory(prefix='pa-moa-check-') as directory:
+                    cwd, env = private_env(Path(directory))
+                    if not check_codex_moa_toolset(str(self.executable), self.model, cwd, env, mode=mode):
+                        error = f'Codex MOA {mode} 工具隔离检查未通过'
+            except (OSError, WorkerError, UnicodeError):
+                error = f'Codex MOA {mode} 离线检查未通过'
+            self.moa_mode_errors[mode] = error
+        if all(self.moa_mode_errors.values()):
+            return self.moa_mode_errors['subagents']
+        return None
 
     def _stat_agy_bin(self):
         try:
@@ -583,6 +795,27 @@ class Harness:
                   'native': '本机执行程序和凭据已配置，凭据有效性以实际请求为准'}[self.provider]
         return {'kind': self.kind, 'provider': self.provider, 'ready': error is None, 'reason': error or reason}
 
+    def moa_health(self):
+        base = self.health()
+        if self.kind not in ('codex', 'deepseekharness'):
+            return {**base, 'moa_ready': False, 'moa_reason': '此 Harness 不支持 Worker 原生 MOA', 'moa_modes': {}}
+        moa_err = None if base.get('ready') else base.get('reason')
+        if not moa_err and self.moa_install_error:
+            moa_err = self.moa_install_error
+        ready_flag = moa_err is None
+        if self.kind == 'codex':
+            sub_ok = ready_flag and self.moa_mode_errors.get('subagents') is None
+            swarm_ok = ready_flag and self.moa_mode_errors.get('swarm') is None
+            modes = {'subagents': sub_ok, 'workflow': sub_ok, 'swarm': swarm_ok}
+        else:
+            modes = {'subagents': ready_flag, 'workflow': ready_flag, 'swarm': ready_flag}
+        return {
+            **base,
+            'moa_ready': ready_flag,
+            'moa_reason': moa_err or 'MOA 原生多代理已就绪',
+            'moa_modes': modes,
+        }
+
     @property
     def ready(self):
         return self.health()['ready']
@@ -613,6 +846,96 @@ class Harness:
 
     def run(self, messages, *, skip_health=False, is_background=False):
         return self._execute({'messages': messages}, skip_health=skip_health, is_background=is_background)
+
+    def run_moa(self, payload, *, cancel_event=None, on_start=None, skip_health=False):
+        """Execute one isolated native multi-agent MOA job (Codex or DeepSeekHarness)."""
+        if self.kind not in ('codex', 'deepseekharness'):
+            raise ValueError('当前 Harness 不支持 Worker 原生 MOA')
+        if not isinstance(payload, dict):
+            raise ValueError('MOA 请求格式无效')
+        allowed_keys = {'job_id', 'claim_token', 'request_text', 'mode', 'timeout_seconds'}
+        if set(payload) - allowed_keys:
+            raise ValueError('MOA 请求包含不支持的字段')
+        req_text = payload.get('request_text')
+        if not isinstance(req_text, str) or not req_text.strip() or len(req_text) > 4000:
+            raise ValueError('MOA 任务描述无效')
+        mode = str(payload.get('mode') or 'subagents').strip().lower()
+        if mode not in ('subagents', 'workflow', 'swarm'):
+            raise ValueError('MOA 模式无效')
+        raw_to = payload.get('timeout_seconds', MOA_RUN_TIMEOUT)
+        try:
+            timeout_s = max(20.0, min(float(raw_to), float(MOA_RUN_TIMEOUT)))
+        except (TypeError, ValueError):
+            raise ValueError('MOA timeout_seconds 无效') from None
+
+        if not skip_health:
+            health = self.moa_health()
+            if not health.get('ready') or not health.get('moa_ready'):
+                raise WorkerError(
+                    health.get('moa_reason') or health.get('reason') or 'MOA 服务尚未就绪',
+                    stage='worker', kind='worker_not_ready', upstream_status='none',
+                )
+
+        if self.kind == 'codex':
+            # Codex workflow uses the same v1 toolset as subagents.
+            probe_mode = 'subagents' if mode == 'workflow' else mode
+            error = self.moa_mode_errors.get(probe_mode, f'Codex MOA {probe_mode} 尚未完成工具隔离检查')
+            if error:
+                raise WorkerError(error, stage='worker', kind='worker_not_ready', upstream_status='none')
+
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix='pa-moa-') as directory:
+            cwd, env = private_env(Path(directory))
+            env[CREDENTIALS[self.kind]] = self.secret
+            if self.kind == 'deepseekharness':
+                args = [sys.executable, str(self.executable), '--moa']
+                body = json.dumps({
+                    'request_text': req_text.strip(),
+                    'mode': mode,
+                    'timeout_seconds': max(20.0, timeout_s - 10.0),
+                }, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+                raw = run_process(
+                    args, cwd, env, body,
+                    timeout=timeout_s,
+                    controlled_adapter=True,
+                    cancel_event=cancel_event,
+                    on_start=on_start,
+                    kill_pgrp_on_exit=True,
+                    max_output=MAX_MOA_OUTPUT,
+                )
+                try:
+                    doc = json.loads(raw.decode('utf-8').strip())
+                    if (not isinstance(doc, dict)
+                            or not isinstance(doc.get('final_reply'), str)
+                            or not doc['final_reply'].strip()):
+                        raise ValueError()
+                    return {
+                        'final_reply': doc['final_reply'].strip()[:11500],
+                        'delegated_agents': doc.get('delegated_agents') if isinstance(doc.get('delegated_agents'), list) else [],
+                        'duration_seconds': round(float(doc.get('duration_seconds') or (time.monotonic() - t0)), 2),
+                        'native_subagent_calls': int(doc.get('native_subagent_calls') or 0),
+                    }
+                except (ValueError, TypeError):
+                    raise WorkerError('DeepSeek Harness MOA 返回格式无效', stage='worker', kind='bad_json',
+                                      upstream_status='none') from None
+            else:
+                base = (self.proxy_origin + '/v1/moa') if self.proxy_origin else 'https://api.openai.com/v1'
+                args = codex_moa_args(
+                    str(self.executable), self.model, base,
+                    proxy_provider=self.provider if self.proxy_origin else None,
+                    mode=mode,
+                )
+                prompt_bytes = build_codex_moa_prompt(req_text.strip(), mode=mode).encode('utf-8')
+                raw = run_process(
+                    args, cwd, env, prompt_bytes,
+                    timeout=timeout_s,
+                    controlled_adapter=False,
+                    cancel_event=cancel_event,
+                    on_start=on_start,
+                    kill_pgrp_on_exit=True,
+                    max_output=MAX_MOA_OUTPUT,
+                )
+                return parse_codex_moa_jsonl(raw, time.monotonic() - t0)
 
     def run_media(self, payload, *, skip_health=False):
         mode = media_mode(payload)
@@ -904,11 +1227,102 @@ class Handler(BaseHTTPRequestHandler):
                 health = self._harness_health()
                 self.server.metrics.set_gauge('pa_worker_ready', 1 if health.get('ready') else 0)
                 self.reply(200, health, extra_headers={'X-Personal-Agent-Expect-Continue': '1'})
+            elif route_path == '/v1/moa/health':
+                harness = self.server.harness
+                health = harness.moa_health() if hasattr(harness, 'moa_health') else self._harness_health()
+                self.reply(200, health)
             else:
                 self.reply(404, {'error': '接口不存在'})
 
+    def _handle_moa_cancel(self):
+        try:
+            sizes = self.headers.get_all('Content-Length', [])
+            size = int(sizes[0]) if len(sizes) == 1 else 0
+            if size < 0 or size > 4096 or self.headers.get('Transfer-Encoding'):
+                raise ValueError()
+            raw = self.rfile.read(size) if size else b'{}'
+            payload = json.loads(raw) if raw.strip() else {}
+            if not isinstance(payload, dict):
+                raise ValueError()
+            target_id = payload.get('job_id')
+            target_token = payload.get('claim_token')
+        except (ValueError, TypeError):
+            self.reply(400, {'error': '取消请求格式无效'})
+            return
+        cancelled = self.server.cancel_active_moa(target_id, claim_token=target_token)
+        self.reply(200, {'ok': True, 'cancelled': cancelled})
+
+    def _handle_moa(self):
+        if not hasattr(self.server.harness, 'run_moa') or getattr(self.server.harness, 'kind', '') not in ('codex', 'deepseekharness'):
+            self.reply(404, {'error': '当前 Harness 不支持原生 MOA'})
+            return
+        if not self.server.moa_slot.acquire(blocking=False):
+            self.server.metrics.inc('pa_worker_busy_rejected_total')
+            self.server.metrics.inc('pa_worker_runs_total', {'kind': 'worker_busy', 'result': 'rejected', 'status': '429'})
+            self.reply(429, {'error': 'MOA 后台通道正忙，请稍后重试', 'stage': 'worker', 'kind': 'worker_busy', 'upstream_status': 'none'})
+            return
+        t0 = time.monotonic()
+        cancel_ev = threading.Event()
+        done_ev = threading.Event()
+        try:
+            harness = self.server.harness
+            health = harness.moa_health() if hasattr(harness, 'moa_health') else self._harness_health()
+            if not health.get('ready') or not health.get('moa_ready'):
+                self.reply(503, {
+                    'error': health.get('moa_reason') or health.get('reason') or 'MOA 服务尚未就绪',
+                    'stage': 'worker', 'kind': 'worker_not_ready', 'upstream_status': 'none',
+                })
+                return
+            sizes = self.headers.get_all('Content-Length', [])
+            if len(sizes) != 1 or self.headers.get('Transfer-Encoding'):
+                raise ValueError()
+            size = int(sizes[0])
+            if not 1 <= size <= MAX_BODY:
+                self.reply(413 if size > MAX_BODY else 400, {'error': '请求大小无效'})
+                return
+            raw = self.rfile.read(size)
+            if len(raw) != size:
+                raise ValueError()
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                raise ValueError()
+            job_id = payload.get('job_id')
+            claim_token = payload.get('claim_token')
+            self.server.register_active_moa(job_id, cancel_ev, done_ev, claim_token=claim_token)
+
+            def _on_start(pid):
+                self.server.set_active_moa_pid(cancel_ev, pid)
+
+            result = self.server.harness.run_moa(
+                payload, cancel_event=cancel_ev, on_start=_on_start, skip_health=True,
+            )
+            self.server.metrics.inc('pa_worker_runs_total', {'kind': 'ok', 'result': 'ok', 'status': '200'})
+            self.server.metrics.observe('pa_worker_run_duration_seconds', time.monotonic() - t0, {'stage': 'worker'})
+            self.reply(200, {'result': result})
+        except (ValueError, TypeError, RecursionError):
+            self.reply(400, {'error': 'MOA 请求格式无效', 'stage': 'worker', 'kind': 'invalid_input', 'upstream_status': 'none'})
+        except WorkerError as exc:
+            status_code = 499 if cancel_ev.is_set() else 502
+            self.server.metrics.inc('pa_worker_runs_total', {'kind': exc.kind, 'result': 'error', 'status': str(status_code)})
+            self.reply(status_code, {
+                'error': '任务已取消' if cancel_ev.is_set() else str(exc),
+                'stage': exc.stage, 'kind': 'cancelled' if cancel_ev.is_set() else exc.kind,
+                'upstream_status': exc.upstream_status,
+            })
+        except OSError:
+            self.reply(502, {'error': 'MOA 执行暂时不可用', 'stage': 'worker', 'kind': 'network', 'upstream_status': 'none'})
+        finally:
+            self.server.clear_active_moa(cancel_ev, done_ev)
+            self.server.moa_slot.release()
+
     def do_POST(self):
         if not self.authorized():
+            return
+        if self.path == '/v1/moa/cancel':
+            self._handle_moa_cancel()
+            return
+        if self.path == '/v1/moa':
+            self._handle_moa()
             return
         media = self.path == '/v1/media' and hasattr(self.server.harness, 'run_media')
         if self.path != '/v1/run' and not media:
@@ -1070,8 +1484,63 @@ class Server(ThreadingHTTPServer):
         self.metrics.set_gauge('pa_worker_ready', 1 if getattr(harness, 'install_error', None) is None else 0)
         self.slot = threading.Lock()
         self.bg_slot = threading.BoundedSemaphore(1)
-        self.connections = threading.BoundedSemaphore(12)
+        self.moa_slot = threading.Lock()
+        self._moa_state_lock = threading.Lock()
+        self._moa_active = None
+        self.connections = threading.BoundedSemaphore(16)
         super().__init__(address, Handler)
+
+    def register_active_moa(self, job_id, cancel_ev, done_ev, *, claim_token):
+        if (not isinstance(job_id, str) or not job_id.strip()
+                or not isinstance(claim_token, str) or not claim_token.strip()):
+            raise ValueError('MOA 请求缺少任务编号或认领令牌')
+        with self._moa_state_lock:
+            self._moa_active = {
+                'job_id': job_id,
+                'claim_token': claim_token,
+                'cancel': cancel_ev,
+                'pgid': None,
+                'done': done_ev,
+            }
+
+    def set_active_moa_pid(self, cancel_ev, pid):
+        should_kill = False
+        with self._moa_state_lock:
+            if self._moa_active and self._moa_active['cancel'] is cancel_ev:
+                self._moa_active['pgid'] = pid
+                should_kill = cancel_ev.is_set()
+        if should_kill:
+            _reap_process_group(pid)
+
+    def cancel_active_moa(self, job_id=None, *, claim_token=None):
+        with self._moa_state_lock:
+            active = self._moa_active
+            if not active:
+                return False
+            if active['job_id'] != job_id or active['claim_token'] != claim_token:
+                return False
+            cancel_ev = active['cancel']
+            pgid = active['pgid']
+            done_ev = active['done']
+        cancel_ev.set()
+        if isinstance(pgid, int) and pgid > 0:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        if done_ev is not None and not done_ev.wait(timeout=2.0):
+            with self._moa_state_lock:
+                cur_pgid = self._moa_active['pgid'] if (self._moa_active and self._moa_active['cancel'] is cancel_ev) else pgid
+            if isinstance(cur_pgid, int) and cur_pgid > 0:
+                _reap_process_group(cur_pgid)
+            done_ev.wait(timeout=2.0)
+        return True
+
+    def clear_active_moa(self, cancel_ev, done_ev):
+        with self._moa_state_lock:
+            if self._moa_active and self._moa_active['cancel'] is cancel_ev:
+                self._moa_active = None
+        done_ev.set()
 
     def process_request(self, request, client_address):
         if not self.connections.acquire(blocking=False):

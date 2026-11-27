@@ -221,5 +221,5 @@ class IMGatewayWechatBackend(BackendAPI):
         return self.call(
             'POST',
             f'/api/v1/im/outbox/{quoted}/ack',
-            {'state': status, 'error': reason or None},
+            {'state': status, 'error': reason or None, 'connector_id': self.connector_id},
         )

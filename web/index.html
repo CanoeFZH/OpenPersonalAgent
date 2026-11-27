@@ -64,7 +64,7 @@
           <p id="harness-result" role="status"></p>
         </form>
       </section>
-      <section id="model-view" class="view" hidden><div class="section-intro"><h2>让助手真正理解你。</h2><p>填写你已有的模型服务。密钥只保存到本机后端，不会放进小程序源码。</p></div><form id="model-form" class="model-form"><label for="model-base">服务地址</label><input id="model-base" type="url" value="https://api.deepseek.com" required placeholder="https://api.deepseek.com"><label for="model-name">模型名称</label><input id="model-name" value="deepseek-flash" required placeholder="填写账号可用的模型名称"><label for="model-key">API 密钥</label><input id="model-key" type="password" autocomplete="new-password" placeholder="首次连接请填写；已配置可留空沿用"><p class="muted">支持兼容 Chat Completions 的服务。点击后会发送一条简短测试请求，不附带你的事项和聊天内容；费用按模型服务商规则计算。</p><button type="submit" class="primary" id="model-submit">保存并测试连接</button><p id="model-result" role="status"></p></form></section>
+      <section id="model-view" class="view" hidden><div class="section-intro"><h2>让助手真正理解你。</h2><p>填写你已有的模型服务。密钥只保存到本机后端，不会暴露给前端或外部客户端。</p></div><form id="model-form" class="model-form"><label for="model-base">服务地址</label><input id="model-base" type="url" value="https://api.deepseek.com" required placeholder="https://api.deepseek.com"><label for="model-name">模型名称</label><input id="model-name" value="deepseek-flash" required placeholder="填写账号可用的模型名称"><label for="model-key">API 密钥</label><input id="model-key" type="password" autocomplete="new-password" placeholder="首次连接请填写；已配置可留空沿用"><p class="muted">支持兼容 Chat Completions 的服务。点击后会发送一条简短测试请求，不附带你的事项和聊天内容；费用按模型服务商规则计算。</p><button type="submit" class="primary" id="model-submit">保存并测试连接</button><p id="model-result" role="status"></p></form></section>
     </div>
   </main>
 </div>

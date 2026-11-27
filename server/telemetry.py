@@ -43,7 +43,8 @@ LABEL_ALLOWLISTS = {
         '/api/v1/im/routing', '/api/v1/im/messages', '/api/v1/im/media',
         '/api/v1/im/image-turn', '/api/v1/im/files',
         '/api/v1/im/outbox', '/api/v1/im/outbox/:id', '/api/v1/im/outbox/:id/ack',
-        '/v1/run', '/v1/media', '/v1/responses',
+        '/api/v1/im/moa/settings', '/api/v1/im/moa/jobs', '/api/v1/im/moa/jobs/:id', '/api/v1/im/moa/jobs/:id/cancel',
+        '/v1/run', '/v1/media', '/v1/moa', '/v1/moa/cancel', '/v1/moa/health', '/v1/moa/responses', '/v1/responses',
         '/v1/messages', '/v1beta/generate', '/v1/gemini-api/health', '/v1/gemini-api/chat',
         '/v1/gemini-api/media', '/v1/gemini-api/tool', '/static', '/other',
     },
@@ -77,7 +78,7 @@ LABEL_ALLOWLISTS = {
     'model': {
         'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-argon', 'gemini-4-carbon',
         'gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3-flash-preview',
-        'deepseek-chat', 'deepseek-reasoner', 'bedrock', 'default', 'other',
+        'deepseek-flash', 'deepseek-chat', 'deepseek-reasoner', 'bedrock', 'default', 'other',
     },
 }
 
@@ -163,6 +164,10 @@ def normalize_route(path):
         return '/api/v1/im/outbox/:id'
     if len(parts) == 6 and parts[:4] == ['api', 'v1', 'im', 'outbox'] and parts[5] == 'ack':
         return '/api/v1/im/outbox/:id/ack'
+    if len(parts) == 6 and parts[:5] == ['api', 'v1', 'im', 'moa', 'jobs']:
+        return '/api/v1/im/moa/jobs/:id'
+    if len(parts) == 7 and parts[:5] == ['api', 'v1', 'im', 'moa', 'jobs'] and parts[6] == 'cancel':
+        return '/api/v1/im/moa/jobs/:id/cancel'
     if clean.startswith('/v1beta/models/'):
         return '/v1beta/generate'
     return '/other'

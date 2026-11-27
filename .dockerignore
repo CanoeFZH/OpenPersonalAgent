@@ -7,12 +7,17 @@
 server/test_*.py
 !bridge/
 !bridge/*.py
+!connectors/
+!connectors/*.py
+!connectors/**/*.py
 !web/
 !web/*.html
 !web/*.js
 !web/*.css
 !ops/
+!ops/__init__.py
 !ops/cloud_entry.py
+!ops/moa_runner.py
 !ops/dsh_adapter.py
 !ops/antigravity_adapter.py
 !ops/agy_cli_adapter.py
