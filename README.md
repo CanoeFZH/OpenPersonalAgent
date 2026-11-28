@@ -35,7 +35,10 @@ Connect **WeChat**, **Telegram**, **Slack**, **Discord**, **Feishu/Lark**, **Din
 ## Highlights
 
 - **Universal IM Gateway (`/api/v1/im/*`)**: Add any IM platform without touching backend internals. Full spec in [docs/IM_CONNECTOR_SPEC.md](docs/IM_CONNECTOR_SPEC.md).
-- **4-Layer Multi-Engine MOA Architecture (`antigravity` · `codex` · `deepseekharness` · custom plugins)**: Trigger parallel multi-expert delegation (`/moa @codex`, `/moa @deepseek`, `/moa @agy`) from any IM with an immediate `<= 4s` fast reply, strict source-channel outbox routing, standalone runner daemon (`python3 -m ops.moa_runner`), and Gemini/DeepSeek/Bedrock protocol proxy isolation. Full guide in [docs/MOA_ARCHITECTURE.md](docs/MOA_ARCHITECTURE.md).
+- **6-Domain WAL Store, Versioned Migrations & Delivery FSM (`server/store_*.py`)**: Decomposed into 6 domain repositories (`items`, `memory`, `proactive`, `watch`, `jobs`, `im`), backed by a bounded SQLite WAL read-only connection pool (zero foreground chat lock contention), atomic `PRAGMA user_version=4` migrations (39 tables), and a centralized 11-state delivery state machine.
+- **IM-Agnostic Proactive Assistant & Generalized Watch Radar (`/proactive` · `/watch`)**: Restraint-first L0/L1/L2 proactive engine and generalized topic/feed Watch Radar (9 curated presets, 22 official sources, model editorial gating, global `<= 2/day` cap, strict IM affinity, and persisted delivery attempt ACKs). Full guide in [docs/PROACTIVE_AND_WATCH.md](docs/PROACTIVE_AND_WATCH.md).
+- **4-Layer Multi-Engine MOA Architecture (`antigravity` · `codex` · `deepseekharness` · custom plugins)**: Trigger parallel multi-expert delegation (`/moa @codex`, `/moa @deepseek`, `/moa @agy`) from any IM with an immediate `<= 4s` fast reply, strict source-channel outbox routing, least-privilege standalone runner daemon (`python3 -m ops.moa_runner`), and Gemini/DeepSeek/Bedrock protocol proxy isolation. Full guide in [docs/MOA_ARCHITECTURE.md](docs/MOA_ARCHITECTURE.md).
+- **Hardened Least-Privilege Runner Boundary & Encrypted Off-Site Backup (`ops/cloud_backup.py`)**: 5-role RBAC (`anonymous`, `device`, `admin`, `runner`, `metrics`), Compose credential isolation (`runner.token` only), `X-Runner-Lease` fencing, crash-safe deploy coordinator protocol, and zero-downtime `PABAK01` AES-256-GCM encrypted backups with offline restore drills and SigV4 S3 sync. Full guide in [docs/OPERATIONS_AND_SECURITY.md](docs/OPERATIONS_AND_SECURITY.md).
 - **Zero-Dependency Python Connector SDK (`connectors/sdk/`)**: Built purely on Python's standard library (`OpenPersonalAgentClient`, `IMConnector`, typed dataclasses, HMAC-SHA256 webhook verification).
 - **WeChat Full Production Showcase (`connectors/wechat/`)**: Proves the universal API on one of the hardest real-world IM protocols — QR pairing, encrypted CDN downloads, `#!OPUS_RAW_V1` & `#!SILK_V3` DTX voice decoding, 2-stage image extraction, file quick summaries, and crash-safe outbox revalidation.
 - **Ready-to-Run Starters**:
@@ -247,8 +250,10 @@ OpenPersonalAgent/
 ├── ops/                    # Container entrypoint, multi-model harnesses & standalone MOA runner daemon
 ├── docs/
 │   ├── IM_CONNECTOR_SPEC.md
-│   └── MOA_ARCHITECTURE.md
-├── tests/                  # Universal IM Gateway, multi-connector & multi-engine MOA test suite
+│   ├── MOA_ARCHITECTURE.md
+│   ├── PROACTIVE_AND_WATCH.md
+│   └── OPERATIONS_AND_SECURITY.md
+├── tests/                  # Store, Proactive/Watch, IM Gateway, MOA, Security & Encrypted Backup tests
 ├── compose.yaml            # Docker Compose with --profile wechat|telegram|webhook|moa
 └── Dockerfile
 ```

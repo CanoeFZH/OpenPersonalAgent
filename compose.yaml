@@ -21,6 +21,10 @@ x-app: &app
 services:
   backend:
     <<: *app
+    environment:
+      OPA_PROACTIVE_SCHEDULER: "${OPA_PROACTIVE_SCHEDULER:-${PA_PROACTIVE_SCHEDULER:-1}}"
+      OPA_PROACTIVE_INITIAL_DELAY: "${OPA_PROACTIVE_INITIAL_DELAY:-${PA_PROACTIVE_INITIAL_DELAY:-60}}"
+      OPA_PROACTIVE_TICK_SECONDS: "${OPA_PROACTIVE_TICK_SECONDS:-${PA_PROACTIVE_TICK_SECONDS:-900}}"
     ports:
       - "127.0.0.1:8765:8765"
       - "127.0.0.1:8766:8766"
@@ -81,16 +85,20 @@ services:
     environment:
       TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
       TELEGRAM_ALLOWED_CHAT_ID: "${TELEGRAM_ALLOWED_CHAT_ID:-}"
+      OPA_OUTBOX_RECEIPT_DIR: "/data/receipts/telegram"
     volumes:
+      - telegram-receipts:/data/receipts
       - type: bind
-        source: ${OPA_DATA_DIR:-./runtime-data}/runtime
-        target: /data/runtime
+        source: ${OPA_DATA_DIR:-./runtime-data}/runtime/admin.token
+        target: /run/open-personal-agent/admin.token
         read_only: true
+        bind:
+          create_host_path: false
     command:
       [
         "python", "-m", "connectors.telegram",
         "--backend", "http://127.0.0.1:8765",
-        "--state-dir", "/data/runtime"
+        "--token-file", "/run/open-personal-agent/admin.token"
       ]
 
   # Optional Starter: Universal HTTP Webhook connector (Slack/Discord/Feishu/DingTalk/custom)
@@ -108,19 +116,23 @@ services:
       WEBHOOK_REPLY_URL: "${WEBHOOK_REPLY_URL:-}"
     volumes:
       - type: bind
-        source: ${OPA_DATA_DIR:-./runtime-data}/runtime
-        target: /data/runtime
+        source: ${OPA_DATA_DIR:-./runtime-data}/runtime/admin.token
+        target: /run/open-personal-agent/admin.token
         read_only: true
+        bind:
+          create_host_path: false
     command:
       [
         "python", "-m", "connectors.webhook",
         "--backend", "http://127.0.0.1:8765",
-        "--state-dir", "/data/runtime",
+        "--token-file", "/run/open-personal-agent/admin.token",
         "--host", "0.0.0.0",
         "--port", "8780"
       ]
 
-  # Optional Standalone Multi-Engine MOA Runner Daemon (IM-agnostic)
+  # Optional Standalone Multi-Engine MOA Runner Daemon (IM-agnostic, least-privilege)
+  # Mounts ONLY runner.token (read-only), a dedicated lock directory, and optional worker tokens.
+  # Never mounts /data/runtime (admin.token, state.sqlite3, model.json remain inaccessible).
   moa-runner:
     <<: *app
     profiles: [moa]
@@ -133,17 +145,37 @@ services:
       OPA_MOA_CODEX_ORIGIN: "${OPA_MOA_CODEX_ORIGIN:-http://pa-harness-codex:8781}"
       OPA_MOA_DEEPSEEK_ORIGIN: "${OPA_MOA_DEEPSEEK_ORIGIN:-http://pa-harness-deepseekharness:8782}"
       OPA_MOA_POLL_INTERVAL: "${OPA_MOA_POLL_INTERVAL:-2.0}"
+      OPA_RUNNER_TOKEN_FILE: "/run/open-personal-agent/runner.token"
+      OPA_MOA_TOKENS_DIR: "/run/open-personal-agent/moa-tokens"
     volumes:
       - type: bind
-        source: ${OPA_DATA_DIR:-./runtime-data}/runtime
-        target: /data/runtime
+        source: ${OPA_DATA_DIR:-./runtime-data}/runtime/runner.token
+        target: /run/open-personal-agent/runner.token
         read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${OPA_DATA_DIR:-./runtime-data}/moa-runner-lock
+        target: /run/open-personal-agent/moa-lock
+        read_only: true
+        bind:
+          create_host_path: true
+      - type: bind
+        source: ${OPA_MOA_TOKENS_DIR:-./runtime-data/moa-tokens}
+        target: /run/open-personal-agent/moa-tokens
+        read_only: true
+        bind:
+          create_host_path: true
     command:
       [
         "python", "-m", "ops.moa_runner",
         "--backend", "http://127.0.0.1:8765",
-        "--state-dir", "/data/runtime"
+        "--token-file", "/run/open-personal-agent/runner.token",
+        "--state-dir", "/run/open-personal-agent/moa-lock"
       ]
+
+volumes:
+  telegram-receipts:
 
 networks:
   default:

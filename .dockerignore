@@ -17,7 +17,13 @@ server/test_*.py
 !ops/
 !ops/__init__.py
 !ops/cloud_entry.py
+!ops/cloud_backup.py
 !ops/moa_runner.py
+!ops/runner_credentials.py
+!ops/feature_diag.py
+!ops/feature_github.py
+!ops/feature_guard.py
+!ops/pa_diag_wrapper.py
 !ops/dsh_adapter.py
 !ops/antigravity_adapter.py
 !ops/agy_cli_adapter.py

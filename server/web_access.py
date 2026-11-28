@@ -122,7 +122,7 @@ def public_ip(value):
     return str(address)
 
 
-def normalize_url(value):
+def normalize_url(value, *, keep_fragment=False):
     if not isinstance(value, str) or not value or len(value) > 4000 or re.search(r'[\x00-\x20\x7f]', value):
         raise WebError('请提供有效的公开 HTTP 或 HTTPS 链接。')
     try:
@@ -148,7 +148,8 @@ def normalize_url(value):
             authority += ':' + str(port)
         path = quote(parsed.path or '/', safe="/%:@!$&'()*+,;=-._~")
         query = quote(parsed.query, safe="%=&?/:@!$'()*+,;~-._")
-        return urlunsplit((parsed.scheme, authority, path, query, ''))
+        fragment = quote(parsed.fragment, safe="%=&?/:@!$'()*+,;~-._") if keep_fragment else ''
+        return urlunsplit((parsed.scheme, authority, path, query, fragment))
     except (ValueError, UnicodeError):
         raise WebError('网页链接格式无效。') from None
 
@@ -264,7 +265,217 @@ def open_socket(address, port, scheme, timeout):
     return socket.create_connection((address, port), timeout=timeout)
 
 
-def transport(url, address, timeout, max_bytes):
+_SECRET_QUERY_KEYS = frozenset({
+    'token', 'access_token', 'auth', 'auth_token', 'key', 'api_key', 'apikey',
+    'sig', 'signature', 'x-amz-signature', 'x-amz-security-token', 'x-amz-credential',
+    'secret', 'password', 'passwd', 'pwd', 'session', 'session_id', 'cookie', 'jwt',
+})
+_XML_MAX_DEPTH = 32
+_XML_MAX_ELEMENTS = 25000
+_JSON_MAX_DEPTH = 24
+
+
+def _sanitize_validator(value):
+    if not isinstance(value, str):
+        return ''
+    s = value.strip()
+    if not s or len(s) > 256 or re.search(r'[\x00-\x1f\x7f]', s):
+        return ''
+    try:
+        s.encode('ascii')
+    except UnicodeEncodeError:
+        return ''
+    return s
+
+
+def validate_public_url(value, *, reject_secret_query=True, keep_fragment=False):
+    """Offline public URL validation used by explicit /watch add https://... (strictly before any network I/O)."""
+    normalized = normalize_url(value, keep_fragment=keep_fragment)
+    if reject_secret_query:
+        parsed = urlsplit(value)
+        params = parse_qs(parsed.query, keep_blank_values=True)
+        if '=' in parsed.fragment:
+            params.update(parse_qs(parsed.fragment, keep_blank_values=True))
+        for k in params:
+            low = k.strip().lower()
+            if low in _SECRET_QUERY_KEYS or low.endswith(('_token', '_key', '_secret', '_sig')):
+                raise WebError('公开订阅链接不能包含鉴权令牌或私密签名参数。')
+    return normalized
+
+
+def _parse_iso_or_rfc_date(raw):
+    text = str(raw or '').strip()
+    if not text:
+        return ''
+    ts, d_str = _parse_pubdate(text)
+    if d_str:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec='seconds')
+    try:
+        dt = datetime.fromisoformat(text.replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat(timespec='seconds')
+    except ValueError:
+        pass
+    m = re.search(r'\b(20\d{2})[-/.](0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01])\b', text)
+    if m:
+        return f'{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}T00:00:00+00:00'
+    return ''
+
+
+class _WatchFeedTreeBuilder(ET.TreeBuilder):
+    def __init__(self):
+        super().__init__()
+        self.depth = self.elements = 0
+
+    def start(self, tag, attrs):
+        self.depth += 1
+        self.elements += 1
+        if self.depth > _XML_MAX_DEPTH:
+            raise WebError('订阅源 XML 嵌套层级过深，已拒绝解析。')
+        if self.elements > _XML_MAX_ELEMENTS:
+            raise WebError('订阅源 XML 节点数量超出安全上限，已拒绝解析。')
+        return super().start(tag, attrs)
+
+    def end(self, tag):
+        self.depth -= 1
+        return super().end(tag)
+
+    def doctype(self, name, pubid, system):
+        raise WebError('订阅源包含不安全的 XML 实体或 DTD 声明，已拒绝解析。')
+
+
+def _parse_xml_safe(body):
+    """Parse bounded RSS/Atom input without accepting DTDs in any encoding."""
+    if not isinstance(body, (bytes, bytearray)) or not body:
+        raise WebError('订阅源返回空内容。')
+    data = bytes(body)
+    # Expat supports declared single-byte encodings. For wide encodings scan
+    # and parse the same Unicode text, preserving the original declaration.
+    if data.startswith((b'\xff\xfe\x00\x00', b'\x00\x00\xfe\xff')):
+        encoding = 'utf-32'
+    elif data.startswith((b'\xff\xfe', b'\xfe\xff')):
+        encoding = 'utf-16'
+    elif data.startswith((b'<\x00\x00\x00', b'\x00\x00\x00<')):
+        encoding = 'utf-32-le' if data[0] else 'utf-32-be'
+    elif data.startswith((b'<\x00', b'\x00<')):
+        encoding = 'utf-16-le' if data[0] else 'utf-16-be'
+    else:
+        encoding = None
+    try:
+        source = data.decode(encoding) if encoding else data
+        forbidden = r'<!\s*(?:DOCTYPE|ENTITY)' if encoding else br'<!\s*(?:DOCTYPE|ENTITY)'
+        if re.search(forbidden, source, re.I):
+            raise WebError('订阅源包含不安全的 XML 实体或 DTD 声明，已拒绝解析。')
+        return ET.fromstring(source, parser=ET.XMLParser(target=_WatchFeedTreeBuilder()))
+    except (ET.ParseError, ValueError, LookupError):
+        raise WebError('订阅源 XML 格式或编码无效，无法解析。') from None
+
+
+def _check_json_depth(obj, depth=0):
+    if depth > _JSON_MAX_DEPTH:
+        raise WebError('JSON 响应嵌套层级超出安全上限。')
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _check_json_depth(v, depth + 1)
+    elif isinstance(obj, list):
+        for v in obj:
+            _check_json_depth(v, depth + 1)
+
+
+class _HtmlUpdatesParser(HTMLParser):
+    """Extract stable changelog/update headings & links while ignoring nav/header/footer/script boilerplate."""
+    SKIP_TAGS = {'script', 'style', 'noscript', 'svg', 'nav', 'footer', 'header', 'aside'}
+
+    def __init__(self, base_url):
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self._skip_depth = 0
+        self._in_heading = False
+        self._in_li_or_p = False
+        self._heading_buf = []
+        self._heading_href = ''
+        self._block_buf = []
+        self._block_href = ''
+        self._cur_href = ''
+        self.entries = []
+        self.title_buf = []
+        self._in_title = False
+        self.body_text_parts = []
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        attrs_d = dict(attrs)
+        if tag in self.SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if tag == 'title':
+            self._in_title = True
+        elif tag in ('h1', 'h2', 'h3', 'h4'):
+            self._in_heading = True
+            self._heading_buf = []
+            self._heading_href = attrs_d.get('id', '')
+            if self._heading_href:
+                self._heading_href = urljoin(self.base_url, '#' + self._heading_href)
+        elif tag in ('p', 'li', 'article'):
+            self._in_li_or_p = True
+            self._block_buf = []
+            self._block_href = ''
+        elif tag == 'a':
+            href = (attrs_d.get('href') or '').strip()
+            if href and not href.startswith(('javascript:', 'mailto:')):
+                full = urljoin(self.base_url, href)
+                self._cur_href = full
+                if self._in_heading:
+                    self._heading_href = full
+                elif self._in_li_or_p and not self._block_href:
+                    self._block_href = full
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in self.SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if self._skip_depth > 0:
+            return
+        if tag == 'title':
+            self._in_title = False
+        elif tag in ('h1', 'h2', 'h3', 'h4') and self._in_heading:
+            self._in_heading = False
+            title = ' '.join(''.join(self._heading_buf).split())[:220]
+            if len(title) >= 4:
+                self.entries.append({'title': title, 'url': self._heading_href or self.base_url, 'summary': ''})
+            self._heading_buf = []
+            self._heading_href = ''
+        elif tag in ('p', 'li', 'article') and self._in_li_or_p:
+            self._in_li_or_p = False
+            txt = ' '.join(''.join(self._block_buf).split())[:420]
+            if txt:
+                if self.entries and not self.entries[-1]['summary'] and len(txt) >= 12:
+                    self.entries[-1]['summary'] = txt
+                elif re.search(r'\b20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b', txt) and len(txt) >= 16:
+                    self.entries.append({'title': txt[:140], 'url': self._block_href or self.base_url, 'summary': txt})
+            self._block_buf = []
+            self._block_href = ''
+        elif tag == 'a':
+            self._cur_href = ''
+
+    def handle_data(self, data):
+        if self._skip_depth > 0 or not data:
+            return
+        if self._in_title:
+            self.title_buf.append(data)
+            return
+        self.body_text_parts.append(data)
+        if self._in_heading:
+            self._heading_buf.append(data)
+        elif self._in_li_or_p:
+            self._block_buf.append(data)
+
+
+def transport(url, address, timeout, max_bytes, *, extra_headers=None):
     parsed = urlsplit(url)
     host = parsed.hostname
     port = parsed.port or (443 if parsed.scheme == 'https' else 80)
@@ -295,10 +506,16 @@ def transport(url, address, timeout, max_bytes):
         req_headers = {
             'User-Agent': USER_AGENT,
             'Accept-Encoding': 'gzip, identity' if _is_wechat_article_url(url) else 'identity',
-            'Accept': 'text/html,application/xhtml+xml,text/plain,application/rss+xml,application/xml;q=0.8',
+            'Accept': 'text/html,application/xhtml+xml,text/plain,application/rss+xml,application/atom+xml,application/xml,application/json;q=0.9',
         }
         if _is_wechat_article_url(url):
             req_headers['Accept-Language'] = 'zh-CN,zh;q=0.9'
+        if isinstance(extra_headers, dict):
+            for hk, hv in extra_headers.items():
+                if hk in ('If-None-Match', 'If-Modified-Since'):
+                    clean_v = _sanitize_validator(hv)
+                    if clean_v:
+                        req_headers[hk] = clean_v
         connection.request('GET', path, headers=req_headers)
         response = connection.getresponse()
         headers = {key.lower(): value for key, value in response.getheaders()}
@@ -590,10 +807,22 @@ class WebAccess:
         self.resolver = resolver or resolve_public
         self.requester = requester or transport
 
-    def _download(self, url, deadline):
-        current = normalize_url(url)
+    def _invoke_requester(self, url, address, timeout, max_bytes, extra_headers=None):
+        if extra_headers:
+            try:
+                return self.requester(url, address, timeout, max_bytes, extra_headers=extra_headers)
+            except TypeError:
+                # Keep full backward compatibility with 4-argument requester test stubs.
+                return self.requester(url, address, timeout, max_bytes)
+        return self.requester(url, address, timeout, max_bytes)
+
+    def _download(self, url, deadline, *, extra_headers=None, allow_304=False, reject_secret_query=False):
+        current = validate_public_url(url, reject_secret_query=reject_secret_query)
+        original = urlsplit(current)
         for hop in range(MAX_REDIRECTS + 1):
             parsed = urlsplit(current)
+            same_origin = (parsed.scheme, parsed.netloc) == (original.scheme, original.netloc)
+            hop_headers = extra_headers if same_origin else None
             addresses = self.resolver(parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80), remaining(deadline))
             if isinstance(addresses, str): addresses = [addresses]
             addresses = [public_ip(address) for address in addresses]
@@ -603,7 +832,7 @@ class WebAccess:
             max_bytes = _max_bytes_for_url(current)
             for address in addresses[:4]:
                 try:
-                    response = self.requester(current, address, remaining(deadline), max_bytes)
+                    response = self._invoke_requester(current, address, remaining(deadline), max_bytes, extra_headers=hop_headers)
                     break
                 except ConnectionFailure:
                     if address == addresses[:4][-1]: raise
@@ -616,12 +845,225 @@ class WebAccess:
             if response['status'] in {301, 302, 303, 307, 308}:
                 if hop >= MAX_REDIRECTS or not headers.get('location'):
                     raise WebError('网页跳转次数过多或目标无效，未继续读取。')
-                current = normalize_url(urljoin(current, headers['location']))
+                current = validate_public_url(urljoin(current, headers['location']),
+                                              reject_secret_query=reject_secret_query)
                 continue
+            if allow_304 and not same_origin:
+                # Persisted validators will be sent to the original source on its next poll.
+                headers.pop('etag', None)
+                headers.pop('last-modified', None)
+            if allow_304 and response['status'] == 304:
+                return current, headers, b'', 304
             if response['status'] != 200:
                 raise WebError('网页返回 HTTP %s，可能需要登录、已删除或暂时不可访问。' % response['status'])
-            return current, headers, response['body']
+            return (current, headers, response['body'], 200) if allow_304 else (current, headers, response['body'])
         raise WebError('网页跳转未完成。')
+
+    def _cond_headers(self, etag='', last_modified=''):
+        hdrs = {}
+        ce = _sanitize_validator(etag)
+        cm = _sanitize_validator(last_modified)
+        if ce:
+            hdrs['If-None-Match'] = ce
+        if cm:
+            hdrs['If-Modified-Since'] = cm
+        return hdrs or None
+
+    def fetch_feed(self, url, *, etag='', last_modified='', limit=20, timeout=None):
+        """Fetch and safely parse public RSS 2.0 or Atom 1.0 feeds with conditional 304 support."""
+        res = {
+            'status': 'error', 'url': '', 'final_url': '', 'format': '',
+            'etag': '', 'last_modified': '', 'items': [], 'retrieved_at': timestamp(),
+        }
+        eff_timeout = self.timeout if timeout is None else max(0.5, min(float(timeout), 30.0))
+        try:
+            clean_url = validate_public_url(url, reject_secret_query=True)
+            res['url'] = clean_url
+            final_url, headers, body, code = self._download(
+                clean_url, time.monotonic() + eff_timeout,
+                extra_headers=self._cond_headers(etag, last_modified),
+                allow_304=True, reject_secret_query=True,
+            )
+            res['final_url'] = final_url
+            res['etag'] = _sanitize_validator(headers.get('etag', ''))
+            res['last_modified'] = _sanitize_validator(headers.get('last-modified', ''))
+            if code == 304:
+                res['status'] = 'not_modified'
+                return res
+            root = _parse_xml_safe(body)
+            tag_local = root.tag.rsplit('}', 1)[-1].lower()
+            parsed_items = []
+            max_items = max(1, min(int(limit), 30))
+            if tag_local == 'rss' and root.find('channel') is not None:
+                res['format'] = 'rss'
+                for node in root.findall('./channel/item')[:max_items * 2]:
+                    raw_link = (node.findtext('link') or '').strip()
+                    if not raw_link:
+                        continue
+                    try:
+                        item_url = validate_public_url(urljoin(final_url, raw_link), keep_fragment=True)
+                    except (WebError, ValueError):
+                        continue
+                    title = ' '.join((node.findtext('title') or '').split())[:300]
+                    if not title:
+                        continue
+                    guid = ' '.join((node.findtext('guid') or '').split()) or item_url
+                    raw_desc = node.findtext('description') or ''
+                    dp = PageText(); dp.feed(raw_desc); dp.close()
+                    summary = dp.result()[1][:600]
+                    pub = _parse_iso_or_rfc_date(node.findtext('pubDate') or '')
+                    author = ' '.join((node.findtext('author') or node.findtext('{http://purl.org/dc/elements/1.1/}creator') or '').split())[:120]
+                    parsed_items.append({
+                        'external_id': guid, 'title': title, 'url': item_url,
+                        'summary': summary, 'published_at': pub, 'author': author,
+                    })
+                    if len(parsed_items) >= max_items:
+                        break
+            elif tag_local == 'feed':
+                res['format'] = 'atom'
+                ns = root.tag[:-4] if root.tag.endswith('feed') else ''
+                for entry in root.findall(f'{ns}entry')[:max_items * 2]:
+                    link_href = ''
+                    for lnk in entry.findall(f'{ns}link'):
+                        rel = (lnk.attrib.get('rel') or 'alternate').lower()
+                        href = (lnk.attrib.get('href') or '').strip()
+                        if href and rel == 'alternate':
+                            link_href = href
+                            break
+                        if href and not link_href:
+                            link_href = href
+                    if not link_href:
+                        continue
+                    try:
+                        item_url = validate_public_url(urljoin(final_url, link_href), keep_fragment=True)
+                    except (WebError, ValueError):
+                        continue
+                    title = ' '.join((entry.findtext(f'{ns}title') or '').split())[:300]
+                    if not title:
+                        continue
+                    eid = ' '.join((entry.findtext(f'{ns}id') or '').split()) or item_url
+                    raw_sum = entry.findtext(f'{ns}summary') or entry.findtext(f'{ns}content') or ''
+                    dp = PageText(); dp.feed(raw_sum); dp.close()
+                    summary = dp.result()[1][:600]
+                    pub = _parse_iso_or_rfc_date(entry.findtext(f'{ns}updated') or entry.findtext(f'{ns}published') or '')
+                    author = ' '.join((entry.findtext(f'{ns}author/{ns}name') or '').split())[:120]
+                    parsed_items.append({
+                        'external_id': eid, 'title': title, 'url': item_url,
+                        'summary': summary, 'published_at': pub, 'author': author,
+                    })
+                    if len(parsed_items) >= max_items:
+                        break
+            else:
+                raise WebError('订阅源不是有效的 RSS 2.0 或 Atom 1.0 格式。')
+            res.update(status='ok', items=parsed_items)
+        except WebError as exc:
+            res['error'] = str(exc)
+        except Exception:
+            res['error'] = '订阅源读取未完成，请稍后重试。'
+        return res
+
+    def fetch_json(self, url, *, etag='', last_modified='', timeout=None):
+        """Fetch and safely parse a public JSON API endpoint with conditional 304 support."""
+        res = {
+            'status': 'error', 'url': '', 'final_url': '',
+            'etag': '', 'last_modified': '', 'data': None, 'retrieved_at': timestamp(),
+        }
+        eff_timeout = self.timeout if timeout is None else max(0.5, min(float(timeout), 30.0))
+        try:
+            clean_url = validate_public_url(url, reject_secret_query=True)
+            res['url'] = clean_url
+            final_url, headers, body, code = self._download(
+                clean_url, time.monotonic() + eff_timeout,
+                extra_headers=self._cond_headers(etag, last_modified),
+                allow_304=True, reject_secret_query=True,
+            )
+            res['final_url'] = final_url
+            res['etag'] = _sanitize_validator(headers.get('etag', ''))
+            res['last_modified'] = _sanitize_validator(headers.get('last-modified', ''))
+            if code == 304:
+                res['status'] = 'not_modified'
+                return res
+            data = json.loads(decode_body(body, headers.get('content-type', 'application/json')))
+            _check_json_depth(data)
+            res.update(status='ok', data=data)
+        except WebError as exc:
+            res['error'] = str(exc)
+        except (ValueError, TypeError, RecursionError):
+            res['error'] = '公开 JSON 接口返回格式无效。'
+        except Exception:
+            res['error'] = '公开 JSON 接口读取未完成。'
+        return res
+
+    def fetch_html_updates(self, url, *, etag='', last_modified='', limit=20, timeout=None):
+        """Extract structured changelog/release entries from a public HTML updates page (ignoring nav/footer)."""
+        res = {
+            'status': 'error', 'url': '', 'final_url': '', 'title': '',
+            'etag': '', 'last_modified': '', 'items': [], 'retrieved_at': timestamp(),
+        }
+        eff_timeout = self.timeout if timeout is None else max(0.5, min(float(timeout), 30.0))
+        try:
+            clean_url = validate_public_url(url, reject_secret_query=True)
+            res['url'] = clean_url
+            final_url, headers, body, code = self._download(
+                clean_url, time.monotonic() + eff_timeout,
+                extra_headers=self._cond_headers(etag, last_modified),
+                allow_304=True, reject_secret_query=True,
+            )
+            res['final_url'] = final_url
+            res['etag'] = _sanitize_validator(headers.get('etag', ''))
+            res['last_modified'] = _sanitize_validator(headers.get('last-modified', ''))
+            if code == 304:
+                res['status'] = 'not_modified'
+                return res
+            ct = headers.get('content-type', 'text/html')
+            mime = ct.split(';', 1)[0].strip().lower()
+            if mime not in {'text/html', 'application/xhtml+xml', 'text/plain', ''}:
+                raise WebError('目标链接不是可解析的公开更新网页。')
+            text = decode_body(body, ct)
+            parser = _HtmlUpdatesParser(final_url)
+            parser.feed(text)
+            parser.close()
+            page_title = ' '.join(''.join(parser.title_buf).split())[:200]
+            body_text = ' '.join(''.join(parser.body_text_parts).split())
+            markers = r'captcha|verify you are human|just a moment|access denied|security check|验证(?:码|身份)|需(?:要)?登录|请先登录|login required|sign in to continue'
+            if re.search(markers, page_title + '\n' + body_text[:1500], re.I) and len(body_text) < 2500:
+                raise WebError('更新页面要求登录或人机验证，无法读取。')
+            items = []
+            seen_ids = set()
+            max_items = max(1, min(int(limit), 30))
+            for raw_ent in parser.entries:
+                title = raw_ent['title']
+                if len(title) < 4:
+                    continue
+                try:
+                    item_url = validate_public_url(raw_ent['url'], keep_fragment=True)
+                except WebError:
+                    item_url = final_url
+                pub = _parse_iso_or_rfc_date(title) or _parse_iso_or_rfc_date(raw_ent['summary'])
+                # Skip boilerplate headings that have neither date nor version/release cues when summary is empty.
+                if not pub and not raw_ent['summary'] and not re.search(r'(?:v\d|release|update|api|model|pricing|发布|更新|版本|上线|降价|新增)', title, re.I):
+                    continue
+                norm_key = re.sub(r'\s+', ' ', title).strip().casefold()[:120]
+                ext_id = f'html:{norm_key}'
+                if ext_id in seen_ids:
+                    continue
+                seen_ids.add(ext_id)
+                items.append({
+                    'external_id': ext_id,
+                    'title': title,
+                    'url': item_url,
+                    'summary': raw_ent['summary'][:500],
+                    'published_at': pub,
+                    'author': (urlsplit(final_url).hostname or '').lower(),
+                })
+                if len(items) >= max_items:
+                    break
+            res.update(status='ok', title=page_title or (urlsplit(final_url).hostname or ''), items=items)
+        except WebError as exc:
+            res['error'] = str(exc)
+        except Exception:
+            res['error'] = '更新网页读取未完成。'
+        return res
 
     def fetch(self, url):
         result = {'status': 'error', 'url': '', 'title': '', 'text': '', 'content_type': '',
@@ -764,13 +1206,14 @@ class WebAccess:
             item['url'] = query_params.get('uddg', [url])[0]
         return self._clean_results(parser.items)
 
-    def search(self, query):
+    def search(self, query, *, timeout=None):
         result = {'status': 'error', 'query': '', 'results': [], 'provider': '', 'retrieved_at': timestamp()}
         if not isinstance(query, str) or not query.strip() or len(query) > 500:
             result['error'] = '请输入不超过500字符的明确搜索内容。'
             return result
         query = ' '.join(query.split()); result['query'] = query
-        deadline = time.monotonic() + self.timeout
+        eff_timeout = self.timeout if timeout is None else max(0.5, min(float(timeout), 30.0))
+        deadline = time.monotonic() + eff_timeout
         providers = [('Bing RSS', self._bing), ('DuckDuckGo HTML', self._duck)]
         if is_fresh_query(query):
             providers = [('News RSS', self._news_search)] + providers

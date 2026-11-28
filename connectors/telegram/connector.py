@@ -139,6 +139,12 @@ class TelegramConnector(IMConnector):
         if not mid:
             return False
         message_id = f'tg-{mid}'
+        is_reply = isinstance(msg.get('reply_to_message'), dict)
+        is_forward = any(
+            msg.get(k) is not None
+            for k in ('forward_origin', 'forward_from', 'forward_from_chat', 'forward_sender_name', 'forward_date')
+        )
+        direct_msg = not is_reply and not is_forward
 
         # 1. Voice notes -> /api/v1/im/media (transcribe) -> /api/v1/im/messages (modality=voice)
         voice = msg.get('voice')
@@ -159,7 +165,7 @@ class TelegramConnector(IMConnector):
                     message_id=message_id,
                     text=transcript,
                     modality='voice',
-                    direct_message=True,
+                    direct_message=direct_msg,
                 )
                 reply = self.client.send_message(inbound)
                 if reply.reply.strip():
@@ -186,7 +192,7 @@ class TelegramConnector(IMConnector):
                         message_id=message_id,
                         image_attachments=[{'request_id': req_id, 'seq': 0}],
                         caption=caption,
-                        caption_trusted=bool(caption),
+                        caption_trusted=bool(caption and direct_msg),
                     )
                     if reply.reply.strip():
                         self.send_text(chat_id, self.format_reply(reply), reply_to=message_id)
@@ -217,11 +223,6 @@ class TelegramConnector(IMConnector):
         text = str(msg.get('text') or '').strip()
         if not text:
             return False
-        is_reply = isinstance(msg.get('reply_to_message'), dict)
-        is_forward = any(
-            msg.get(k) is not None
-            for k in ('forward_origin', 'forward_from', 'forward_from_chat', 'forward_sender_name', 'forward_date')
-        )
         inbound = InboundMessage(
             connector_id=self.connector_id,
             platform=self.platform,
@@ -229,7 +230,7 @@ class TelegramConnector(IMConnector):
             message_id=message_id,
             text=text,
             modality='text',
-            direct_message=(not is_reply and not is_forward),
+            direct_message=direct_msg,
         )
         self.handle_inbound(inbound, deliver=True)
         return True

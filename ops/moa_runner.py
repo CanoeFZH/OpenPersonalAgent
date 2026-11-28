@@ -39,6 +39,7 @@ import re
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -55,6 +56,7 @@ if str(ROOT) not in sys.path:
 from server import moa_commands
 
 MOA_TIMEOUT_SECONDS = 300
+LEASE_REFRESH_INTERVAL = 60
 PR_SET_NO_NEW_PRIVS = 38
 
 DEFAULT_WORKER_ENDPOINTS = {
@@ -843,7 +845,7 @@ def _find_token_file(base: Path, engine: str, default_name: str) -> Path:
     return base / default_name
 
 
-def _resolve_worker_endpoint(engine, *, state_dir=None, worker_endpoints=None):
+def _resolve_worker_endpoint(engine, *, state_dir=None, tokens_dir=None, worker_endpoints=None):
     if isinstance(worker_endpoints, dict) and engine in worker_endpoints:
         origin, token_path = worker_endpoints[engine]
         return origin, Path(token_path)
@@ -856,8 +858,21 @@ def _resolve_worker_endpoint(engine, *, state_dir=None, worker_endpoints=None):
     env_token = (os.environ.get(f'{env_prefix}_TOKEN_FILE') or '').strip()
     if env_token:
         return origin, Path(env_token)
+    eff_tokens_dir = tokens_dir or (os.environ.get('OPA_MOA_TOKENS_DIR') or '').strip()
+    if eff_tokens_dir:
+        return origin, _find_token_file(Path(eff_tokens_dir), engine, token_name)
     base = Path(state_dir) if state_dir is not None else Path('./runtime')
     return origin, _find_token_file(base, engine, token_name)
+
+
+class MoaLeaseRevokedError(MoaCancelledError):
+    """Raised when the backend rejects the runner's job lease (HTTP 401/403)."""
+
+
+class MoaBackendHttpError(RuntimeError):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = int(status)
 
 
 def _sanitize_public_moa_error(exc, engine):
@@ -882,6 +897,7 @@ def execute_moa_job(
     agy_home=None,
     moa_home=None,
     state_dir=None,
+    tokens_dir=None,
     worker_endpoints=None,
     moa_executor=None,
     timeout_seconds=MOA_TIMEOUT_SECONDS,
@@ -896,13 +912,27 @@ def execute_moa_job(
             kwargs['claim_token'] = claim_token
         return backend.update_moa_job(job_id, **kwargs)
 
+    next_refresh = time.monotonic() + LEASE_REFRESH_INTERVAL
+
     def _check_cancelled():
+        nonlocal next_refresh
         try:
-            latest = backend.get_moa_job(job_id)
+            try:
+                latest = backend.get_moa_job(job_id, claim_token=claim_token)
+            except TypeError:
+                latest = backend.get_moa_job(job_id)
             if latest and (latest.get('cancel_requested') or latest.get('status') == 'cancelled'):
                 raise MoaCancelledError('用户已取消该多代理任务')
+            if not latest or latest.get('status') != 'running':
+                raise MoaLeaseRevokedError('多代理任务租约已失效或被回收')
+            if claim_token and time.monotonic() >= next_refresh:
+                _update()
+                next_refresh = time.monotonic() + LEASE_REFRESH_INTERVAL
         except MoaCancelledError:
             raise
+        except MoaBackendHttpError as exc:
+            if exc.status in (401, 403, 404):
+                raise MoaLeaseRevokedError('多代理任务租约已失效或被回收') from None
         except Exception:
             pass
 
@@ -939,13 +969,13 @@ def execute_moa_job(
                     check_cancelled=_check_cancelled,
                     on_progress=_on_progress,
                     timeout_seconds=timeout_seconds,
-                    context={'state_dir': state_dir, 'worker_endpoints': worker_endpoints},
+                    context={'state_dir': state_dir, 'tokens_dir': tokens_dir, 'worker_endpoints': worker_endpoints},
                 )
             else:
                 outcome = custom_runner(job, check_cancelled=_check_cancelled, on_progress=_on_progress)
         elif engine in ('codex', 'deepseekharness'):
             origin, token_path = _resolve_worker_endpoint(
-                engine, state_dir=state_dir, worker_endpoints=worker_endpoints,
+                engine, state_dir=state_dir, tokens_dir=tokens_dir, worker_endpoints=worker_endpoints,
             )
             outcome = run_worker_moa(
                 job,
@@ -985,8 +1015,19 @@ def execute_moa_job(
             notify_text=notify_text,
             record_history=True,
         )
+    except MoaLeaseRevokedError:
+        return {'status': 'lease_revoked', 'job_id': job_id, 'engine': engine}
     except MoaCancelledError:
         return _finish('cancelled')
+    except MoaBackendHttpError as exc:
+        if exc.status in (401, 403):
+            return {'status': 'lease_revoked', 'job_id': job_id, 'engine': engine}
+        err_msg = _sanitize_public_moa_error(exc, engine)
+        return _finish(
+            'failed',
+            error=err_msg,
+            notify_text=f'❌ 多代理任务 {job_id} 未完成：\n{err_msg}\n你可以稍后重新发送 /moa 需求，或直接普通对话提问。',
+        )
     except Exception as exc:
         err_msg = _sanitize_public_moa_error(exc, engine)
         return _finish(
@@ -1023,29 +1064,47 @@ class MoaBackendClient:
             handlers.insert(0, urllib.request.ProxyHandler({}))
         self._opener = urllib.request.build_opener(*handlers)
 
+    def _read_regular_token(self, path: Path, label: str) -> str:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise ValueError
+                with open(fd, encoding='utf-8', closefd=False) as stream:
+                    tok = stream.read().strip()
+            finally:
+                os.close(fd)
+        except (OSError, ValueError):
+            raise RuntimeError(f'无法读取 {label} 令牌文件：{path}') from None
+        if not tok:
+            raise RuntimeError(f'{label} 令牌文件为空：{path}')
+        return tok
+
     def _resolve_token(self) -> str:
         if self._explicit_token:
             return self._explicit_token
-        candidates = []
         if self.token_file is not None:
-            candidates.append(self.token_file)
+            # Fail closed when an explicit token file is configured: never silently fall back to admin.token!
+            return self._read_regular_token(self.token_file, 'runner')
         if self.state_dir is not None:
-            candidates.extend([self.state_dir / 'admin.token', self.state_dir / 'runtime' / 'admin.token'])
-        for path in candidates:
-            if path.is_symlink():
-                raise RuntimeError('管理员令牌文件不能为符号链接')
-            if path.is_file():
-                tok = path.read_text(encoding='utf-8').strip()
-                if tok:
-                    return tok
-        raise RuntimeError('未找到 OpenPersonalAgent 的 admin.token 令牌文件')
+            runner_candidates = [self.state_dir / 'runner.token', self.state_dir / 'runtime' / 'runner.token']
+            for path in runner_candidates:
+                if path.exists() or path.is_symlink():
+                    return self._read_regular_token(path, 'runner')
+            admin_candidates = [self.state_dir / 'admin.token', self.state_dir / 'runtime' / 'admin.token']
+            for path in admin_candidates:
+                if path.exists() or path.is_symlink():
+                    return self._read_regular_token(path, 'admin')
+        raise RuntimeError('未找到 OpenPersonalAgent 的 runner.token 或 admin.token 令牌文件')
 
-    def _request(self, method: str, path: str, body: dict | None = None):
+    def _request(self, method: str, path: str, body: dict | None = None, *, extra_headers: dict | None = None):
         data = None
         headers = {
             'Authorization': 'Bearer ' + self._resolve_token(),
             'Accept': 'application/json',
         }
+        if extra_headers:
+            headers.update(extra_headers)
         if body is not None:
             data = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
             headers['Content-Type'] = 'application/json; charset=utf-8'
@@ -1068,10 +1127,10 @@ class MoaBackendClient:
                 pass
             finally:
                 exc.close()
-            raise RuntimeError(f'控制面请求失败（HTTP {exc.code}）：{detail or exc.reason}') from None
+            raise MoaBackendHttpError(exc.code, f'控制面请求失败（HTTP {exc.code}）：{detail or exc.reason}') from None
 
-    def recover_stale(self) -> list[dict]:
-        doc = self._request('POST', '/api/moa-runner/recover', {})
+    def recover_stale(self, *, stale_only=True) -> list[dict]:
+        doc = self._request('POST', '/api/moa-runner/recover', {'stale_only': True} if stale_only else {})
         return doc.get('recovered') if isinstance(doc.get('recovered'), list) else []
 
     def claim_next(self) -> dict | None:
@@ -1079,14 +1138,19 @@ class MoaBackendClient:
         job = doc.get('job') if isinstance(doc, dict) else None
         return job if isinstance(job, dict) else None
 
-    def get_moa_job(self, job_id: str) -> dict | None:
-        doc = self._request('GET', f'/api/moa-runner/jobs/{urllib.parse.quote(job_id, safe="")}')
+    def get_moa_job(self, job_id: str, *, claim_token: str | None = None) -> dict | None:
+        extra = {'X-Runner-Lease': str(claim_token)} if claim_token else None
+        doc = self._request('GET', f'/api/moa-runner/jobs/{urllib.parse.quote(job_id, safe="")}', extra_headers=extra)
         job = doc.get('job') if isinstance(doc, dict) else None
         return job if isinstance(job, dict) else None
 
     def update_moa_job(self, job_id: str, **fields) -> dict | None:
         payload = {k: v for k, v in fields.items() if v is not None}
-        doc = self._request('POST', f'/api/moa-runner/jobs/{urllib.parse.quote(job_id, safe="")}/update', payload)
+        claim_tok = payload.get('claim_token')
+        extra = {'X-Runner-Lease': str(claim_tok)} if claim_tok else None
+        doc = self._request(
+            'POST', f'/api/moa-runner/jobs/{urllib.parse.quote(job_id, safe="")}/update', payload, extra_headers=extra,
+        )
         job = doc.get('job') if isinstance(doc, dict) else None
         return job if isinstance(job, dict) else None
 
@@ -1136,6 +1200,7 @@ class MoaRunnerDaemon:
         backend,
         *,
         state_dir=None,
+        tokens_dir=None,
         lock_file=None,
         agy_bin=None,
         agy_home=None,
@@ -1147,6 +1212,7 @@ class MoaRunnerDaemon:
     ):
         self.backend = backend
         self.state_dir = Path(state_dir) if state_dir is not None else None
+        self.tokens_dir = Path(tokens_dir) if tokens_dir is not None else None
         self.lock_file = Path(lock_file) if lock_file is not None else None
         self.agy_bin = agy_bin
         self.agy_home = agy_home
@@ -1164,6 +1230,7 @@ class MoaRunnerDaemon:
             agy_home=self.agy_home,
             moa_home=self.moa_home,
             state_dir=self.state_dir,
+            tokens_dir=self.tokens_dir,
             worker_endpoints=self.worker_endpoints,
             moa_executor=self.moa_executor,
             timeout_seconds=self.timeout_seconds,
@@ -1199,15 +1266,17 @@ class MoaRunnerDaemon:
             signal.signal(signal.SIGTERM, _handle_signal)
 
         with acquire_runner_lock(self.lock_file, state_dir=self.state_dir):
-            while recover_on_start and not stop.is_set():
-                try:
-                    self.backend.recover_stale()
-                except Exception as exc:
-                    print(f'[moa-runner] startup recover error: {exc}', file=sys.stderr, flush=True)
-                    stop.wait(self.poll_interval)
-                else:
-                    break
+            next_recovery = None
             while not stop.is_set():
+                if recover_on_start and (next_recovery is None or time.monotonic() >= next_recovery):
+                    try:
+                        # A previous process may have crashed with a lease still too fresh at startup.
+                        self.backend.recover_stale()
+                    except Exception as exc:
+                        print(f'[moa-runner] recovery error: {exc}', file=sys.stderr, flush=True)
+                        stop.wait(self.poll_interval)
+                        continue
+                    next_recovery = time.monotonic() + LEASE_REFRESH_INTERVAL
                 try:
                     job = self.backend.claim_next()
                 except Exception as exc:
@@ -1235,13 +1304,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         '--state-dir',
-        default=os.environ.get('OPA_STATE_DIR', './runtime'),
-        help='Runtime state directory containing admin.token and harness tokens',
+        default=os.environ.get('OPA_STATE_DIR', ''),
+        help='Optional local runtime directory for fallback token/worker lookup',
     )
     parser.add_argument(
         '--token-file',
-        default=os.environ.get('OPA_ADMIN_TOKEN_FILE', ''),
-        help='Explicit path to admin.token (overrides --state-dir lookup)',
+        default=os.environ.get('OPA_RUNNER_TOKEN_FILE') or os.environ.get('OPA_ADMIN_TOKEN_FILE', ''),
+        help='Explicit path to runner.token (fails closed if missing/invalid; overrides --state-dir)',
+    )
+    parser.add_argument(
+        '--tokens-dir',
+        default=os.environ.get('OPA_MOA_TOKENS_DIR', ''),
+        help='Isolated directory holding optional worker tokens (codex/deepseekharness)',
     )
     parser.add_argument(
         '--lock-file',
@@ -1282,29 +1356,36 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> int:
     args = _build_arg_parser().parse_args(argv)
-    state_dir = Path(args.state_dir) if args.state_dir else None
+    explicit_token_file = (args.token_file or '').strip()
+    raw_state_dir = (args.state_dir or '').strip()
+    if not raw_state_dir and not explicit_token_file:
+        raw_state_dir = './runtime'
+    state_dir = Path(raw_state_dir) if raw_state_dir else None
+    tokens_dir = Path(args.tokens_dir) if args.tokens_dir else None
+    worker_token_base = tokens_dir or state_dir or Path('./runtime')
     worker_endpoints = {}
     if args.codex_origin or args.codex_token_file:
         origin = args.codex_origin or DEFAULT_WORKER_ENDPOINTS['codex'][0]
         tok = Path(args.codex_token_file) if args.codex_token_file else _find_token_file(
-            state_dir or Path('./runtime'), 'codex', DEFAULT_WORKER_ENDPOINTS['codex'][1],
+            worker_token_base, 'codex', DEFAULT_WORKER_ENDPOINTS['codex'][1],
         )
         worker_endpoints['codex'] = (origin, tok)
     if args.deepseek_origin or args.deepseek_token_file:
         origin = args.deepseek_origin or DEFAULT_WORKER_ENDPOINTS['deepseekharness'][0]
         tok = Path(args.deepseek_token_file) if args.deepseek_token_file else _find_token_file(
-            state_dir or Path('./runtime'), 'deepseekharness', DEFAULT_WORKER_ENDPOINTS['deepseekharness'][1],
+            worker_token_base, 'deepseekharness', DEFAULT_WORKER_ENDPOINTS['deepseekharness'][1],
         )
         worker_endpoints['deepseekharness'] = (origin, tok)
 
     backend = MoaBackendClient(
         args.backend,
-        token_file=args.token_file or None,
+        token_file=explicit_token_file or None,
         state_dir=state_dir,
     )
     daemon = MoaRunnerDaemon(
         backend,
         state_dir=state_dir,
+        tokens_dir=tokens_dir,
         lock_file=args.lock_file or None,
         agy_bin=args.agy_bin or None,
         agy_home=args.agy_home or None,

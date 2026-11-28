@@ -3,21 +3,24 @@ Issue a new pairing code: python3 -m server.http_server pair --state-dir ./runti
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import copy
 from datetime import datetime
 import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
+import stat
 import sys
 import threading
 import time
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 import urllib.request
 from .agent import Agent, ModelError, _public_chat_result, public_item, validate_model_url
 from .gemini_api_client import GeminiAPIClient
@@ -25,6 +28,10 @@ from .store import Store, UNSET, iso, now_iso, string, strings, uid
 from .inbox import Inbox
 from .harnesses import Harnesses, HarnessError, PUBLIC_HEALTH_REASONS, TARGETS
 from . import memory as personal
+from .proactive_commands import normalize_action_id
+from .proactive_engine import ProactiveEngine
+from .watch_radar import WatchRadarEngine
+from .web_access import WebAccess
 from .wechat_media import WechatMedia
 from .im_gateway import IMGateway
 from .media_payload import MAX_MEDIA_BODY
@@ -36,9 +43,10 @@ from .telemetry import (
     status_class,
 )
 
-VERSION = '0.8.0'
+VERSION = '0.9.0'
 MAX_BODY = 65536
 MAX_UPLOAD_BODY = 12 * 1024 * 1024
+MAX_WATCH_TARGET_CHARS = 200
 OWNER = 'single-local-owner'
 
 
@@ -46,9 +54,88 @@ def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+class ForbiddenError(Exception):
+    """Raised when an authenticated principal lacks permission for a route or lease."""
+
+
+def _validate_runner_token(token):
+    if len(token) < 32 or not token.isascii() or not token.isprintable() or ' ' in token:
+        raise ValueError('runner.token 无效，至少需要 32 个非空白 ASCII 字符')
+    return token
+
+
+def _read_runner_token(path):
+    if path.is_symlink():
+        raise ValueError('runner.token 不能是符号链接')
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+    except FileNotFoundError:
+        return None
+    try:
+        mode = os.fstat(fd).st_mode
+        if not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o600:
+            raise ValueError('runner.token 必须是权限为 0600 的普通文件')
+        with open(fd, encoding='utf-8', closefd=False) as source:
+            return _validate_runner_token(source.read().strip())
+    finally:
+        os.close(fd)
+
+
+def _paired_device_uses_token(state_dir, token):
+    db_path = state_dir / 'state.sqlite3'
+    if db_path.is_symlink():
+        raise ValueError('state.sqlite3 不能是符号链接')
+    if not db_path.exists():
+        return False
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='devices'").fetchone():
+            return False
+        return bool(db.execute('SELECT 1 FROM devices WHERE token_hash=?', (digest(token),)).fetchone())
+
+
+def provision_runner_token(state_dir):
+    """Provision only runtime/runner.token, without creating or migrating a database."""
+    sdir = Path(state_dir)
+    if sdir.is_symlink() or not sdir.is_dir():
+        raise ValueError('state_dir 不存在或为符号链接')
+    sdir.chmod(0o700)
+    other_tokens = set()
+    for name in ('admin.token', 'metrics.token'):
+        path = sdir / name
+        if path.is_symlink():
+            raise ValueError(f'{name} 不能是符号链接')
+        if path.exists():
+            if not path.is_file():
+                raise ValueError(f'{name} 必须是普通文件')
+            other_tokens.add(path.read_text(encoding='utf-8').strip())
+
+    rpath = sdir / 'runner.token'
+    for _ in range(8):
+        existing = _read_runner_token(rpath)
+        if existing is not None:
+            if existing in other_tokens or _paired_device_uses_token(sdir, existing):
+                raise ValueError('现有 runner.token 与管理、监控或已配对设备令牌冲突')
+            return rpath, existing, False
+
+        candidate = secrets.token_urlsafe(32)
+        if candidate in other_tokens or _paired_device_uses_token(sdir, candidate):
+            continue
+        with tempfile.NamedTemporaryFile(dir=sdir, prefix='.runner-token-', mode='w', encoding='utf-8') as tmp:
+            os.fchmod(tmp.fileno(), 0o600)
+            tmp.write(candidate + '\n')
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            try:
+                os.link(tmp.name, rpath)
+            except FileExistsError:
+                continue
+            return rpath, candidate, True
+    raise RuntimeError('无法生成唯一 runner.token')
+
+
 class Application:
     def __init__(self, state_dir, demo=False, now=None, *, media_target='deepseekharness-local',
-                 metrics_token=None, proxy_metrics=None):
+                 metrics_token=None, runner_token=None, proxy_metrics=None):
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.chmod(0o700)
@@ -65,6 +152,7 @@ class Application:
         if len(self.admin_token) < 32:
             raise ValueError('admin.token 无效，请恢复安全的管理令牌')
         self.metrics_token = self._load_metrics_token(metrics_token)
+        self.runner_token = self._load_runner_token(runner_token)
         self.metrics = MetricsRegistry('backend')
         self._remote_metrics_lock = threading.Lock()
         self._remote_metrics = {}
@@ -79,7 +167,9 @@ class Application:
         self.agent = Agent(self.store, demo=demo, now=now, metrics=self.metrics)
         self.harnesses = Harnesses(
             self.state_dir, self.meta_get, self.meta_set,
-            transaction=self.store.transaction, on_change=self._clear_status_cache,
+            transaction=self.store.transaction,
+            read_connection=self.store.read_connection,
+            on_change=self._clear_status_cache,
         )
         self.gemini_api = GeminiAPIClient(self.state_dir)
         self.agent.harnesses = self.harnesses
@@ -99,6 +189,13 @@ class Application:
                 self.store.close()
                 raise ValueError('本机模型配置文件无效，请检查 model.json')
         self.store.db.execute('CREATE TABLE IF NOT EXISTS devices(token_hash TEXT PRIMARY KEY,created_at TEXT NOT NULL)')
+        try:
+            for role, token in (('admin', self.admin_token), ('metrics', self.metrics_token), ('runner', self.runner_token)):
+                if token:
+                    self._reject_paired_token(role, token)
+        except ValueError:
+            self.store.close()
+            raise
         self.inbox = Inbox(self)
         self.agent.inbox = self.inbox
         self.wechat_media = WechatMedia(
@@ -107,23 +204,49 @@ class Application:
         )
         self.agent.wechat_media = self.wechat_media
         self.im_gateway = IMGateway(self)
+        self.proactive = ProactiveEngine(
+            self.store,
+            agent=self.agent,
+            web=self.agent.web or WebAccess(),
+            harnesses=self.harnesses,
+            now=self.agent.now,
+            metrics=self.metrics,
+        )
+        self.watch = WatchRadarEngine(
+            self.store,
+            proactive_engine=self.proactive,
+            web=self.proactive.web,
+            harnesses=self.harnesses,
+            now=self.agent.now,
+            metrics=self.metrics,
+            route_resolver=self.im_gateway._proactive_route_resolver,
+        )
+        self.proactive.watch = self.watch
+        self.agent.proactive = self.proactive
+        self.agent.watch = self.watch
 
     def _load_metrics_token(self, explicit=None):
         if explicit is not None:
             tok = str(explicit).strip()
-            if len(tok) < 32:
-                raise ValueError('metrics_token 至少需要 32 个字符')
-            return tok
-        path = self.state_dir / 'metrics.token'
-        if not path.exists() and not path.is_symlink():
-            return None
-        if path.is_symlink() or not path.is_file():
-            raise ValueError('metrics.token 必须是普通文件')
-        path.chmod(0o600)
-        tok = path.read_text().strip()
+        else:
+            path = self.state_dir / 'metrics.token'
+            if not path.exists() and not path.is_symlink():
+                return None
+            if path.is_symlink() or not path.is_file():
+                raise ValueError('metrics.token 必须是普通文件')
+            path.chmod(0o600)
+            tok = path.read_text().strip()
         if len(tok) < 32:
             raise ValueError('metrics.token 无效，至少需要 32 个字符')
+        if tok == self.admin_token or tok == getattr(self, 'runner_token', None):
+            raise ValueError('metrics.token 必须独立于 admin.token 与 runner.token')
         return tok
+
+    def _reject_paired_token(self, role, token):
+        with self.store.read_connection() as conn:
+            paired = conn.execute('SELECT 1 FROM devices WHERE token_hash=?', (digest(token),)).fetchone()
+        if paired:
+            raise ValueError(f'{role}.token 与已配对设备令牌冲突')
 
     def ensure_metrics_token(self):
         if self.metrics_token:
@@ -137,8 +260,30 @@ class Application:
             with os.fdopen(fd, 'w') as stream:
                 stream.write(secrets.token_urlsafe(32))
         path.chmod(0o600)
-        self.metrics_token = self._load_metrics_token()
+        token = self._load_metrics_token()
+        self._reject_paired_token('metrics', token)
+        self.metrics_token = token
         return self.metrics_token
+
+    def _load_runner_token(self, explicit=None):
+        if explicit is not None:
+            tok = _validate_runner_token(str(explicit).strip())
+        else:
+            tok = _read_runner_token(self.state_dir / 'runner.token')
+            if tok is None:
+                return None
+        if hmac.compare_digest(tok, self.admin_token):
+            raise ValueError('runner.token 不能与 admin.token 相同')
+        if self.metrics_token and hmac.compare_digest(tok, self.metrics_token):
+            raise ValueError('runner.token 不能与 metrics.token 相同')
+        return tok
+
+    def ensure_runner_token(self):
+        if self.runner_token:
+            return self.runner_token
+        _, tok, _ = provision_runner_token(self.state_dir)
+        self.runner_token = self._load_runner_token(tok)
+        return self.runner_token
 
     def _clear_status_cache(self):
         with self._status_cache_lock:
@@ -224,16 +369,22 @@ class Application:
             return {'ok': True, 'verified': True, 'model': snapshot[1]}
 
     def close(self):
+        if getattr(self, 'proactive', None) is not None:
+            self.proactive.stop_scheduler()
+        if getattr(self, 'watch', None) is not None:
+            self.watch.stop_worker()
         self.store.close()
 
     def meta_get(self, key):
-        with self.store.lock:
-            row = self.store.db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
+        with self.store.read_connection() as conn:
+            row = conn.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
             return row['value'] if row else None
 
     def meta_set(self, key, value):
         with self.store.transaction():
             self.store.db.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, value))
+            if key == 'wechat_sender' and value:
+                self.store.sync_legacy_wechat_connector(value)
 
     def issue_pair(self):
         code = str(secrets.randbelow(10 ** 10)).zfill(10)
@@ -266,10 +417,21 @@ class Application:
         token = header[7:]
         if hmac.compare_digest(token, self.admin_token):
             return 'admin'
-        with self.store.lock:
-            if self.store.db.execute('SELECT 1 FROM devices WHERE token_hash=?', (digest(token),)).fetchone():
+        if self.runner_token and hmac.compare_digest(token, self.runner_token):
+            return 'runner'
+        with self.store.read_connection() as conn:
+            if conn.execute('SELECT 1 FROM devices WHERE token_hash=?', (digest(token),)).fetchone():
                 return 'device'
         raise PermissionError('访问令牌无效')
+
+    def is_runner_header(self, header):
+        return bool(
+            self.runner_token
+            and isinstance(header, str)
+            and header.startswith('Bearer ')
+            and header.isascii()
+            and hmac.compare_digest(header[7:], self.runner_token)
+        )
 
     def authenticate_metrics(self, header):
         if not header.startswith('Bearer '):
@@ -279,8 +441,10 @@ class Application:
             return 'admin'
         if self.metrics_token and hmac.compare_digest(token, self.metrics_token):
             return 'metrics'
-        with self.store.lock:
-            if self.store.db.execute('SELECT 1 FROM devices WHERE token_hash=?', (digest(token),)).fetchone():
+        if self.runner_token and hmac.compare_digest(token, self.runner_token):
+            return 'runner'
+        with self.store.read_connection() as conn:
+            if conn.execute('SELECT 1 FROM devices WHERE token_hash=?', (digest(token),)).fetchone():
                 return 'device'
         raise PermissionError('访问令牌无效')
 
@@ -391,8 +555,8 @@ class Application:
         }
 
     def public_memories(self):
-        with self.store.lock:
-            rows = self.store.db.execute("""
+        with self.store.read_connection() as conn:
+            rows = conn.execute("""
                 SELECT m.id, m.text, m.kind, m.topic, m.importance, m.tags, m.access_count,
                        m.created_at, m.updated_at, s.text AS source_text,
                        CASE
@@ -428,7 +592,7 @@ class Application:
             return out
 
     def memory_state(self):
-        with self.store.lock:
+        with self.store.read_connection():
             return {'memories': self.public_memories(), 'memory_enabled': self.store.memory_enabled()}
 
     def state(self):
@@ -493,14 +657,19 @@ class Application:
                 return _public_chat_result(result)
             self.meta_set('wechat_sender', sender)
             self.meta_set('wechat_last_message_at', now_iso())
+            self.store.bind_im_connector_sender('wechat', sender, touch_message=True)
+            if not previous:
+                self.store.ingest(channel, message_id, text)
         # Sender identity is part of the dedup namespace, never accepted from a device.
+        bound_before = (previous == sender)
         return self.agent.chat(
             text, message_id, channel=channel,
-            standalone_text=standalone and previous == sender,
+            standalone_text=standalone and bound_before,
             input_modality=modality,
-            standalone_voice=standalone_voice and previous == sender,
-            case_quote_verified=case_quote_verified and previous == sender,
-            pending_file_import=pending_file_import and previous == sender,
+            standalone_voice=standalone_voice and bound_before,
+            case_quote_verified=case_quote_verified and bound_before,
+            pending_file_import=pending_file_import and bound_before,
+            allow_proactive_run=(standalone and modality == 'text' and bound_before and not pending_file_import),
         )
 
     def complete_image_turn(self, payload):
@@ -546,8 +715,7 @@ class Application:
             seen_ids.add(req_id)
             ordered.append((seq, req_id))
         ordered.sort(key=lambda pair: pair[0])
-        with self.store.lock:
-            existing_owner = self.meta_get('wechat_sender')
+        existing_owner = self.meta_get('wechat_sender')
         if existing_owner and existing_owner != sender:
             raise PermissionError('该服务已绑定其他微信身份')
         extracted_items = []
@@ -563,6 +731,8 @@ class Application:
             bound = (previous == sender)
             if bound:
                 self.meta_set('wechat_last_message_at', now_iso())
+                self.store.sync_legacy_wechat_connector(sender)
+                self.store.bind_im_connector_sender('wechat', sender, touch_message=True)
         if not bound:
             # Unbound image never auto-binds sender or calls Stage 2 model; return persisted Stage 1 description.
             fallback = '\n\n'.join('【图片内容】\n' + item['analysis'] for item in extracted_items)[:5800]
@@ -624,11 +794,11 @@ class Application:
 
     def item_detail(self, item_id):
         mode = self.agent.mode
-        item = self.store.get_item(item_id)
-        with self.store.lock:
+        with self.store.read_connection() as conn:
+            item = self.store.get_item(item_id)
             history, sources, seen = [], [], set()
             for event in item['history']:
-                source = self.store.db.execute('SELECT text,created_at FROM messages WHERE id=?', (event['source_message_id'],)).fetchone()
+                source = conn.execute('SELECT text,created_at FROM messages WHERE id=?', (event['source_message_id'],)).fetchone()
                 history.append({'id': event['id'], 'text': event['text'], 'at': event['created_at'], 'source_text': source['text']})
                 if event['source_message_id'] not in seen:
                     sources.append({'text': source['text'], 'at': source['created_at']}); seen.add(event['source_message_id'])
@@ -758,105 +928,35 @@ class Application:
         )
         return {'routine': routine}
 
-    def _legacy_moa_allows_wechat(self, source_id, wechat_sender):
-        """Legacy /api/outbox must never steal or block non-WeChat IM MOA notifications."""
-        if not wechat_sender:
-            return False
-        try:
-            src_channel = self.store.get_moa_job(source_id).get('channel') or ''
-        except KeyError:
-            return False
-        if not src_channel:
-            return self.im_gateway.resolve_primary_connector() in ('', 'wechat')
-        if src_channel.startswith('wechat:'):
-            return src_channel == 'wechat:' + hashlib.sha256(wechat_sender.encode('utf-8')).hexdigest()
-        return False
-
     def outbox(self):
-        self.store.queue_due()
-        sender = self.meta_get('wechat_sender')
-        queued = self.store.list_outbox('queued')
-        routine_queued = self.store.list_routine_deliveries('queued')
-        if not sender:
-            sys_queued = self.store.list_system_notifications('queued', limit=1000)
-            for delivery in queued + routine_queued + sys_queued:
-                if delivery.get('source_type') == 'moa_job':
-                    continue
-                self.store.mark_delivery(delivery['id'], 'blocked', '尚未绑定微信接收者')
-            self.metrics.set_gauge('pa_reminders_due_lag_seconds', 0)
-            return {'items': []}
-        result = []
-        reminder_times = []
-        for delivery in queued:
-            detail = self.outbox_item(delivery['id'])
-            if detail['active']:
-                detail.pop('active')
-                detail['item_id'] = delivery['item_id']
-                result.append(detail)
-                reminder_times.append(detail['scheduled_for'])
-        for delivery in routine_queued:
-            detail = self.outbox_item(delivery['id'])
-            if detail['active']:
-                detail.pop('active')
-                detail['routine_id'] = delivery['routine_id']
-                result.append(detail)
-                reminder_times.append(detail['scheduled_for'])
-        batch_limit = len(result) + 1000
-        for delivery in self.store.iter_queued_system_notifications():
-            detail = self.outbox_item(delivery['id'])
-            if detail['active']:
-                detail.pop('active')
-                detail['source_type'] = delivery['source_type']
-                detail['source_id'] = delivery['source_id']
-                result.append(detail)
-                if len(result) >= batch_limit:
-                    break
-        oldest = min(reminder_times, default=None)
-        lag = max(0, time.time() - datetime.fromisoformat(oldest).timestamp()) if oldest else 0
-        self.metrics.set_gauge('pa_reminders_due_lag_seconds', lag)
-        return {'items': result}
+        """Legacy WeChat outbox delegating to IMGateway shared route selectors (never steals/blocks other IMs)."""
+        batch = self.im_gateway.outbox(connector_id='wechat')
+        return {'items': batch['items']}
 
     def outbox_item(self, delivery_id):
-        with self.store.lock:
-            row = self.store.db.execute('SELECT * FROM outbox WHERE id=?', (delivery_id,)).fetchone()
-            if row is not None:
-                item = self.store.get_item(row['item_id'])
-                sender = self.meta_get('wechat_sender')
-                active = bool(sender and row['status'] == 'queued' and item['status'] in {'open', 'waiting'} and item['next_followup'] == row['scheduled_for'])
-                return {'id': row['id'], 'active': active, 'text': row['text'] if active else '', 'recipient_id': sender if active else '',
-                        'authorized': active, 'scheduled_for': row['scheduled_for']}
-            rrow = self.store.db.execute('SELECT * FROM routine_deliveries WHERE id=?', (delivery_id,)).fetchone()
-            if rrow is not None:
-                routine = self.store.get_routine(rrow['routine_id'])
-                sender = self.meta_get('wechat_sender')
-                active = bool(sender and rrow['status'] == 'queued' and routine['enabled'])
-                return {'id': rrow['id'], 'active': active, 'text': rrow['text'] if active else '', 'recipient_id': sender if active else '',
-                        'authorized': active, 'scheduled_for': rrow['scheduled_for']}
-            srow = self.store.db.execute('SELECT * FROM system_notifications WHERE id=?', (delivery_id,)).fetchone()
-            if srow is None:
-                raise KeyError('发送记录不存在')
-            sender = self.meta_get('wechat_sender')
-            allowed = True
-            if srow['source_type'] == 'moa_job':
-                allowed = self._legacy_moa_allows_wechat(srow['source_id'], sender)
-            active = bool(sender and allowed and srow['status'] == 'queued')
-            return {'id': srow['id'], 'active': active, 'text': srow['text'] if active else '', 'recipient_id': sender if active else '',
-                    'authorized': active, 'scheduled_for': srow['scheduled_for']}
+        return self.im_gateway.outbox_item(delivery_id, connector_id='wechat')
 
-    def mark_wechat_delivery(self, delivery_id, state, error=None):
-        with self.store.transaction():
-            moa = self.store.db.execute(
-                "SELECT source_id FROM system_notifications WHERE id=? AND source_type='moa_job'",
-                (delivery_id,),
-            ).fetchone()
-            if moa and not self._legacy_moa_allows_wechat(moa['source_id'], self.meta_get('wechat_sender')):
-                raise PermissionError('该多代理通知不属于当前微信接收者')
-            self.store.mark_delivery(delivery_id, state, error)
+    def mark_wechat_delivery(self, delivery_id, state, error=None, *, attempt_id=None):
+        payload = {'state': state, 'connector_id': 'wechat'}
+        if error is not None:
+            payload['error'] = error
+        if attempt_id:
+            payload['attempt_id'] = attempt_id
+        self.im_gateway.ack_outbox(delivery_id, payload)
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = 'PersonalAgent/0.4'
     timeout = 15
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if self.command not in ('GET', 'POST', 'DELETE') and self.server.app.is_runner_header(
+                self.headers.get('Authorization', '')):
+            self.json_response(403, {'error': {'code': 'forbidden', 'message': 'runner 令牌无权使用该方法'}})
+            return False
+        return True
 
     def log_message(self, format, *args):
         # Do not log paths containing IDs, Authorization headers, messages, or pairing codes.
@@ -871,7 +971,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != 'HEAD':
+            self.wfile.write(data)
 
     def body(self, limit=MAX_BODY):
         try:
@@ -910,38 +1011,87 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(data)
         return True
 
+    def _extract_runner_lease(self, payload=None, *, query=None):
+        if query and 'claim_token' in query:
+            raise ValueError('租约令牌不得通过 URL 查询参数传递，请使用 X-Runner-Lease 请求头')
+        hdr = (self.headers.get('X-Runner-Lease') or '').strip()
+        body_tok = ''
+        if isinstance(payload, dict) and payload.get('claim_token') is not None:
+            if not isinstance(payload['claim_token'], str):
+                raise ValueError('claim_token 必须为字符串')
+            body_tok = payload['claim_token'].strip()
+        if hdr and body_tok and not hmac.compare_digest(hdr, body_tok):
+            raise ForbiddenError('请求头 X-Runner-Lease 与请求体 claim_token 不一致')
+        return hdr or body_tok or None
+
     def handle_route(self):
         app = self.server.app
         parsed_url = urlparse(self.path)
         path = parsed_url.path
         query = parse_qs(parsed_url.query)
-        if self.command == 'GET' and self.static(path):
-            return
+        auth_header = self.headers.get('Authorization', '')
+        if app.is_runner_header(auth_header):
+            # BaseHTTPRequestHandler collapses leading slashes and urlparse strips path params.
+            # Validate the raw request target BEFORE reading body or touching DB.
+            raw_path = self.requestline.split()[1].partition('?')[0]
+            runner_ok = (
+                (self.command == 'GET' and raw_path in ('/health', '/api/settings/feature-dev'))
+                or (self.command == 'GET' and re.fullmatch(
+                    r'/api/(?:feature-runner/jobs/F|moa-runner/jobs/M)-[0-9]{3,}', raw_path,
+                ))
+                or (self.command == 'POST' and raw_path in (
+                    '/api/feature-runner/claim', '/api/feature-runner/recover',
+                    '/api/feature-runner/diag/claim', '/api/moa-runner/claim', '/api/moa-runner/recover',
+                ))
+                or (self.command == 'POST' and re.fullmatch(
+                    r'/api/(?:feature-runner/jobs/F-[0-9]{3,}/update|moa-runner/jobs/M-[0-9]{3,}/update'
+                    r'|feature-runner/diag/diag-[a-f0-9]{12}/finish)', raw_path,
+                ))
+            )
+            if not runner_ok:
+                raise ForbiddenError('runner 令牌无权访问该接口')
         if self.command == 'GET' and path == '/health':
             self.json_response(200, app.health()); return
+        if self.command == 'GET' and self.static(path):
+            return
         if self.command == 'POST' and path == '/api/pair':
             payload = self.body()
             self.json_response(200, app.pair(payload.get('code'))); return
-        role = app.authenticate(self.headers.get('Authorization', ''))
+        role = app.authenticate(auth_header)
         im_readonly = (
             self.command == 'GET'
             and (
                 path in (
                     '/api/v1/im/schema', '/api/v1/im/connectors', '/api/v1/im/routing',
                     '/api/v1/im/moa/settings', '/api/v1/im/moa/jobs',
+                    '/api/v1/im/proactive/settings', '/api/v1/im/proactive/state',
+                    '/api/v1/im/watch/state', '/api/v1/im/watch/digest',
                 )
                 or (path.startswith('/api/v1/im/moa/jobs/') and path.count('/') == 6)
             )
         )
-        admin_route = (
-            path in ('/api/messages', '/api/wechat/media', '/api/wechat/image-turn', '/api/outbox')
-            or path.startswith('/api/outbox/')
-            or path.startswith('/api/feature-runner/')
+        runner_route = (
+            path.startswith('/api/feature-runner/')
             or path.startswith('/api/moa-runner/')
+        )
+        coordinator_route = path.startswith('/api/feature-coordinator/')
+        admin_only_route = (
+            path in (
+                '/api/messages', '/api/wechat/media', '/api/wechat/image-turn', '/api/outbox',
+                '/api/proactive/run', '/api/watch/bootstrap', '/api/watch/run',
+            )
+            or (self.command == 'POST' and path == '/api/watch/topics')
+            or (self.command in ('POST', 'DELETE') and path.startswith('/api/watch/topics/'))
+            or path.startswith('/api/outbox/')
+            or coordinator_route
             or (path.startswith('/api/v1/im/') and not im_readonly)
         )
-        if admin_route and role != 'admin':
-            self.json_response(403, {'error': {'code': 'forbidden', 'message': '该接口仅允许桥接服务访问'}}); return
+        if admin_only_route and role != 'admin':
+            self.json_response(403, {'error': {'code': 'forbidden', 'message': '该接口仅允许管理员或桥接服务访问'}}); return
+        if runner_route and role not in ('admin', 'runner'):
+            self.json_response(403, {'error': {'code': 'forbidden', 'message': '该接口仅允许运行器或管理员访问'}}); return
+        if role == 'runner' and not (runner_route or (self.command == 'GET' and path == '/api/settings/feature-dev')):
+            self.json_response(403, {'error': {'code': 'forbidden', 'message': 'runner 令牌无权访问该接口'}}); return
         parts = path.strip('/').split('/')
         if self.command == 'POST' and path == '/api/inbox':
             result = app.inbox.upload(self.body(MAX_UPLOAD_BODY), role=role)
@@ -1007,7 +1157,11 @@ class Handler(BaseHTTPRequestHandler):
             payload = self.body()
             if set(payload) - {'message_id', 'text', 'item_id'}:
                 raise ValueError('聊天请求字段不支持')
-            result = app.agent.chat(payload.get('text'), payload.get('message_id'), item_id=payload.get('item_id'))
+            result = app.agent.chat(
+                payload.get('text'), payload.get('message_id'),
+                item_id=payload.get('item_id'),
+                allow_proactive_run=(role == 'admin'),
+            )
         elif self.command == 'POST' and path == '/api/messages':
             result = app.receive(self.body())
         elif self.command == 'POST' and path == '/api/wechat/media':
@@ -1072,53 +1226,111 @@ class Handler(BaseHTTPRequestHandler):
             diag, reused = app.store.create_diag_request(payload.get('job_id') or '')
             result = {'diag': diag, 'reused': reused}
         elif self.command == 'POST' and path == '/api/feature-runner/claim':
-            result = {'job': app.store.claim_next_feature_job()}
+            result = {'job': app.store.claim_next_feature_job(caller_role=role)}
         elif self.command == 'POST' and path == '/api/feature-runner/diag/claim':
             result = {'diag': app.store.claim_next_diag_request()}
         elif self.command == 'POST' and len(parts) == 5 and parts[:3] == ['api', 'feature-runner', 'diag'] and parts[4] == 'finish':
             payload = self.body()
-            if set(payload) - {'result_text', 'notify_wechat'}:
+            if set(payload) - {'result_text', 'notify_wechat', 'claim_token'}:
                 raise ValueError('日志巡检结果字段不支持')
-            diag = app.store.finish_diag_request(
-                parts[3], payload.get('result_text'), notify_wechat=payload.get('notify_wechat', True),
-            )
+            lease = self._extract_runner_lease(payload, query=query)
+            try:
+                diag = app.store.finish_diag_request(
+                    parts[3], payload.get('result_text'),
+                    notify_wechat=payload.get('notify_wechat', True),
+                    caller_role=role,
+                    claim_token=lease,
+                )
+            except PermissionError as exc:
+                raise ForbiddenError(str(exc)) from None
             result = {'diag': diag}
         elif self.command == 'POST' and path == '/api/feature-runner/recover':
             payload = self.body()
             reason = payload.get('reason') if isinstance(payload, dict) else None
-            recovered = app.store.recover_stale_feature_jobs(reason) if isinstance(reason, str) and reason.strip() else app.store.recover_stale_feature_jobs()
-            result = {'recovered': recovered}
+            inc_deploy = (role == 'admin')
+            recovered = (
+                app.store.recover_stale_feature_jobs(reason, include_deploying=inc_deploy, caller_role=role)
+                if isinstance(reason, str) and reason.strip()
+                else app.store.recover_stale_feature_jobs(include_deploying=inc_deploy, caller_role=role)
+            )
+            diag_recovered = app.store.recover_stale_diag_requests(caller_role=role)
+            result = {'recovered': recovered, 'diag_recovered': diag_recovered}
         elif self.command == 'GET' and len(parts) == 4 and parts[:3] == ['api', 'feature-runner', 'jobs']:
-            result = {'job': app.store.get_feature_job(parts[3])}
+            lease = self._extract_runner_lease(query=query)
+            if role == 'runner':
+                try:
+                    result = {'job': app.store.get_feature_job_for_runner(parts[3], lease)}
+                except PermissionError as exc:
+                    raise ForbiddenError(str(exc)) from None
+            else:
+                result = {'job': app.store.get_feature_job(parts[3])}
         elif self.command == 'POST' and len(parts) == 5 and parts[:3] == ['api', 'feature-runner', 'jobs'] and parts[4] == 'update':
             payload = self.body()
             allowed_keys = {
                 'status', 'stage', 'branch_name', 'base_sha', 'head_sha',
                 'pr_number', 'pr_url', 'summary', 'changed_files', 'diff_stat',
                 'regression_summary', 'deploy_result', 'error', 'diagnostic_log',
-                'notify_text', 'notify_key',
+                'notify_text', 'notify_key', 'claim_token',
             }
             if set(payload) - allowed_keys:
                 raise ValueError('迭代任务更新字段不支持')
-            job = app.store.update_feature_job(
-                parts[3],
-                status=payload.get('status', UNSET),
-                stage=payload.get('stage', UNSET),
-                branch_name=payload.get('branch_name', UNSET),
-                base_sha=payload.get('base_sha', UNSET),
-                head_sha=payload.get('head_sha', UNSET),
-                pr_number=payload.get('pr_number', UNSET),
-                pr_url=payload.get('pr_url', UNSET),
-                summary=payload.get('summary', UNSET),
-                changed_files=payload.get('changed_files', UNSET),
-                diff_stat=payload.get('diff_stat', UNSET),
-                regression_summary=payload.get('regression_summary', UNSET),
-                deploy_result=payload.get('deploy_result', UNSET),
-                error=payload.get('error', UNSET),
-                diagnostic_log=payload.get('diagnostic_log', UNSET),
-                notify_text=payload.get('notify_text'),
-                notify_key=payload.get('notify_key'),
-            )
+            lease = self._extract_runner_lease(payload, query=query)
+            try:
+                job = app.store.update_feature_job(
+                    parts[3],
+                    status=payload.get('status', UNSET),
+                    stage=payload.get('stage', UNSET),
+                    branch_name=payload.get('branch_name', UNSET),
+                    base_sha=payload.get('base_sha', UNSET),
+                    head_sha=payload.get('head_sha', UNSET),
+                    pr_number=payload.get('pr_number', UNSET),
+                    pr_url=payload.get('pr_url', UNSET),
+                    summary=payload.get('summary', UNSET),
+                    changed_files=payload.get('changed_files', UNSET),
+                    diff_stat=payload.get('diff_stat', UNSET),
+                    regression_summary=payload.get('regression_summary', UNSET),
+                    deploy_result=payload.get('deploy_result', UNSET),
+                    error=payload.get('error', UNSET),
+                    diagnostic_log=payload.get('diagnostic_log', UNSET),
+                    notify_text=payload.get('notify_text'),
+                    notify_key=payload.get('notify_key'),
+                    caller_role=role,
+                    claim_token=lease,
+                )
+            except PermissionError as exc:
+                raise ForbiddenError(str(exc)) from None
+            result = {'job': job}
+        elif self.command == 'POST' and path in (
+                '/api/feature-coordinator/prepare-deploy', '/api/feature-coordinator/redeem-deploy'):
+            payload = self.body()
+            prepare_only = path.endswith('/prepare-deploy')
+            allowed = {'job_id', 'expected_pr', 'expected_head_sha'}
+            if not prepare_only:
+                allowed.update(('pending_grant_id', 'resume_grant_id'))
+            if 'job_id' not in payload or set(payload) - allowed:
+                raise ValueError('兑现上线授权缺少任务编号或含非法字段')
+            try:
+                job = app.store.redeem_feature_deploy_grant(**payload, prepare_only=prepare_only)
+            except PermissionError as exc:
+                raise ForbiddenError(str(exc)) from None
+            result = {'job': job}
+        elif self.command == 'POST' and path == '/api/feature-coordinator/finalize-deploy':
+            payload = self.body()
+            allowed_fin = {'job_id', 'deploy_grant_id', 'status', 'merge_sha', 'deploy_result', 'error', 'diagnostic_log'}
+            if not payload or set(payload) - allowed_fin or not {'job_id', 'deploy_grant_id', 'status'}.issubset(payload):
+                raise ValueError('提交部署终态缺少必填字段或含非法字段')
+            try:
+                job = app.store.finalize_feature_deploy(
+                    payload['job_id'],
+                    deploy_grant_id=payload['deploy_grant_id'],
+                    status=payload['status'],
+                    merge_sha=payload.get('merge_sha', ''),
+                    deploy_result=payload.get('deploy_result', ''),
+                    error=payload.get('error', ''),
+                    diagnostic_log=payload.get('diagnostic_log', ''),
+                )
+            except PermissionError as exc:
+                raise ForbiddenError(str(exc)) from None
             result = {'job': job}
         elif self.command == 'GET' and path in ('/api/settings/moa', '/api/v1/im/moa/settings'):
             result = app.store.moa_config()
@@ -1156,10 +1368,22 @@ class Handler(BaseHTTPRequestHandler):
         elif self.command == 'POST' and path == '/api/moa-runner/recover':
             payload = self.body()
             reason = payload.get('reason') if isinstance(payload, dict) else None
-            recovered = app.store.recover_stale_moa_jobs(reason) if isinstance(reason, str) and reason.strip() else app.store.recover_stale_moa_jobs()
+            min_age = 360 if payload.get('stale_only') is True else None
+            recovered = (
+                app.store.recover_stale_moa_jobs(reason, caller_role=role, min_age_seconds=min_age)
+                if isinstance(reason, str) and reason.strip()
+                else app.store.recover_stale_moa_jobs(caller_role=role, min_age_seconds=min_age)
+            )
             result = {'recovered': recovered}
         elif self.command == 'GET' and len(parts) == 4 and parts[:3] == ['api', 'moa-runner', 'jobs']:
-            result = {'job': app.store.get_moa_job(parts[3])}
+            lease = self._extract_runner_lease(query=query)
+            if role == 'runner':
+                try:
+                    result = {'job': app.store.get_moa_job_for_runner(parts[3], lease)}
+                except PermissionError as exc:
+                    raise ForbiddenError(str(exc)) from None
+            else:
+                result = {'job': app.store.get_moa_job(parts[3])}
         elif self.command == 'POST' and len(parts) == 5 and parts[:3] == ['api', 'moa-runner', 'jobs'] and parts[4] == 'update':
             payload = self.body()
             allowed_keys = {
@@ -1169,30 +1393,175 @@ class Handler(BaseHTTPRequestHandler):
             }
             if set(payload) - allowed_keys:
                 raise ValueError('MOA 任务更新字段不支持')
-            job = app.store.update_moa_job(
-                parts[3],
-                status=payload.get('status', UNSET),
-                stage=payload.get('stage', UNSET),
-                fast_reply=payload.get('fast_reply', UNSET),
-                delegated_agents=payload.get('delegated_agents', UNSET),
-                final_reply=payload.get('final_reply', UNSET),
-                duration_seconds=payload.get('duration_seconds', UNSET),
-                error=payload.get('error', UNSET),
-                notify_text=payload.get('notify_text'),
-                notify_key=payload.get('notify_key'),
-                record_history=bool(payload.get('record_history', False)),
-                claim_token=payload.get('claim_token'),
-            )
+            lease = self._extract_runner_lease(payload, query=query)
+            try:
+                job = app.store.update_moa_job(
+                    parts[3],
+                    status=payload.get('status', UNSET),
+                    stage=payload.get('stage', UNSET),
+                    fast_reply=payload.get('fast_reply', UNSET),
+                    delegated_agents=payload.get('delegated_agents', UNSET),
+                    final_reply=payload.get('final_reply', UNSET),
+                    duration_seconds=payload.get('duration_seconds', UNSET),
+                    error=payload.get('error', UNSET),
+                    notify_text=payload.get('notify_text'),
+                    notify_key=payload.get('notify_key'),
+                    record_history=bool(payload.get('record_history', False)),
+                    claim_token=lease,
+                    caller_role=role,
+                )
+            except PermissionError as exc:
+                raise ForbiddenError(str(exc)) from None
             result = {'job': job}
+        elif self.command == 'GET' and path in ('/api/settings/proactive', '/api/v1/im/proactive/settings'):
+            result = app.store.proactive_config()
+        elif self.command == 'POST' and path in ('/api/settings/proactive', '/api/v1/im/proactive/settings'):
+            payload = self.body()
+            allowed_pro_cfg = {'level', 'memory_mode', 'max_l2_per_day', 'quiet_hours', 'interval_minutes'}
+            if not payload or set(payload) - allowed_pro_cfg:
+                raise ValueError('请指定要修改的主动配置（level、memory_mode、max_l2_per_day、quiet_hours 或 interval_minutes）')
+            result = app.store.update_proactive_config(
+                level=payload.get('level', UNSET),
+                memory_mode=payload.get('memory_mode', UNSET),
+                max_l2_per_day=payload.get('max_l2_per_day', UNSET),
+                quiet_hours=payload.get('quiet_hours', UNSET),
+                interval_minutes=payload.get('interval_minutes', UNSET),
+            )
+        elif self.command == 'GET' and path in ('/api/proactive/state', '/api/v1/im/proactive/state'):
+            result = app.store.proactive_state(
+                now=app.agent.now(),
+                scheduler_active=app.proactive.scheduler_running(),
+            )
+        elif self.command == 'POST' and (
+            (len(parts) == 5 and parts[:3] == ['api', 'proactive', 'actions'] and parts[4] == 'confirm')
+            or (len(parts) == 7 and parts[:5] == ['api', 'v1', 'im', 'proactive', 'actions'] and parts[6] == 'confirm')
+        ):
+            if self.body():
+                raise ValueError('确认请求不需要额外字段')
+            aid = parts[3] if len(parts) == 5 else parts[5]
+            if role != 'admin' and app.store.get_proactive_action(aid)['kind'] == 'watch_suggest':
+                self.json_response(403, {'error': {'code': 'forbidden', 'message': '开启盯盘仅允许管理员确认'}})
+                return
+            result = app.store.confirm_proactive_action(aid, now_iso=app.agent.utc_now_iso())
+        elif self.command == 'POST' and (
+            (len(parts) == 5 and parts[:3] == ['api', 'proactive', 'actions'] and parts[4] == 'dismiss')
+            or (len(parts) == 7 and parts[:5] == ['api', 'v1', 'im', 'proactive', 'actions'] and parts[6] == 'dismiss')
+        ):
+            if self.body():
+                raise ValueError('忽略请求不需要额外字段')
+            aid = parts[3] if len(parts) == 5 else parts[5]
+            result = app.store.dismiss_proactive_action(aid, now_iso=app.agent.utc_now_iso())
+        elif self.command == 'POST' and (
+            path in ('/api/proactive/undo', '/api/v1/im/proactive/undo')
+            or (len(parts) == 5 and parts[:3] == ['api', 'proactive', 'actions'] and parts[4] == 'undo')
+            or (len(parts) == 7 and parts[:5] == ['api', 'v1', 'im', 'proactive', 'actions'] and parts[6] == 'undo')
+        ):
+            payload = self.body()
+            if set(payload) - {'action_id', 'idempotency_key'}:
+                raise ValueError('撤销请求仅支持 action_id 与 idempotency_key 字段')
+            aid_val = payload.get('action_id')
+            if parts[-3] == 'actions':
+                path_aid = unquote(parts[-2])
+                if 'action_id' in payload and (
+                    normalize_action_id(string(aid_val, 'action_id', 40)) != normalize_action_id(path_aid)
+                ):
+                    raise ValueError('路径与请求体中的 action_id 不一致')
+                aid_val = path_aid
+            result = app.store.undo_proactive_memory(
+                action_id=string(aid_val, 'action_id', 40) if aid_val is not None else None,
+                idempotency_key=string(payload['idempotency_key'], 'idempotency_key', 120)
+                if 'idempotency_key' in payload else None,
+                now_iso=app.agent.utc_now_iso(),
+            )
+        elif self.command == 'POST' and path in ('/api/proactive/run', '/api/v1/im/proactive/run'):
+            payload = self.body()
+            if set(payload) - {'force'}:
+                raise ValueError('运行请求仅支持可选布尔字段 force')
+            force = payload.get('force', True)
+            if type(force) is not bool:
+                raise ValueError('force 必须为布尔值')
+            result = app.proactive.run_cycle(trigger='http', force_ignore_interval=force)
+        elif self.command == 'GET' and path in ('/api/watch/state', '/api/v1/im/watch/state'):
+            result = app.store.watch_state(
+                now=app.agent.now(),
+                editorial_available=app.watch.editorial_available(),
+            )
+        elif self.command == 'GET' and path in ('/api/watch/digest', '/api/v1/im/watch/digest'):
+            topic_q = (query.get('topic') or [''])[0]
+            try:
+                lim = int((query.get('limit') or ['10'])[0])
+            except ValueError:
+                raise ValueError('limit 必须为整数')
+            result = {'events': app.store.list_watch_digest_events(topic_query=topic_q, limit=lim)}
+        elif self.command == 'POST' and path in ('/api/watch/topics', '/api/v1/im/watch/topics'):
+            payload = self.body()
+            if not payload or set(payload) - {'spec', 'query', 'topic'}:
+                raise ValueError('添加盯盘仅支持 spec、query 或 topic 字段')
+            raw_spec = payload.get('spec') or payload.get('topic') or payload.get('query') or ''
+            result = app.store.add_watch_topic(raw_spec, auth_origin='explicit', now_iso=app.agent.utc_now_iso())
+        elif self.command == 'POST' and (
+            (len(parts) >= 5 and parts[:3] == ['api', 'watch', 'topics'] and parts[-1] in ('mute', 'unmute'))
+            or (len(parts) >= 7 and parts[:5] == ['api', 'v1', 'im', 'watch', 'topics'] and parts[-1] in ('mute', 'unmute'))
+        ):
+            op = parts[-1]
+            target = unquote('/'.join(parts[3:-1] if parts[1] == 'watch' else parts[5:-1]))
+            payload = self.body()
+            if op == 'mute':
+                if set(payload) - {'days'}:
+                    raise ValueError('静默请求仅支持可选整数字段 days')
+                days = payload.get('days', 7)
+                if type(days) is not int or not 1 <= days <= 365:
+                    raise ValueError('days 必须为 1 到 365 的整数')
+                result = app.store.mute_watch_topic(target, days=days, now=app.agent.now())
+            else:
+                if payload:
+                    raise ValueError('解除静默请求不需要额外字段')
+                result = app.store.unmute_watch_topic(target, now_iso=app.agent.utc_now_iso())
+        elif self.command == 'DELETE' and (
+            (len(parts) >= 4 and parts[:3] == ['api', 'watch', 'topics'])
+            or (len(parts) >= 6 and parts[:5] == ['api', 'v1', 'im', 'watch', 'topics'])
+        ):
+            target = unquote('/'.join(parts[3:] if parts[1] == 'watch' else parts[5:]))
+            result = app.store.remove_watch_topic(target, now_iso=app.agent.utc_now_iso())
+        elif self.command == 'POST' and path in (
+            '/api/watch/bootstrap', '/api/watch/run', '/api/v1/im/watch/bootstrap', '/api/v1/im/watch/run',
+        ):
+            mode = parts[-1]
+            payload = self.body()
+            fields = {'sync', 'topic_key', 'max_sources'}
+            if mode == 'run':
+                fields.add('force')
+            if set(payload) - fields:
+                raise ValueError('盯盘同步仅支持 ' + '、'.join(sorted(fields)))
+            sync = payload.get('sync', False)
+            force = payload.get('force', True)
+            if type(sync) is not bool or type(force) is not bool:
+                raise ValueError('sync 与 force 必须为布尔值')
+            tkey = payload.get('topic_key')
+            if tkey is not None and (not isinstance(tkey, str) or not tkey.strip() or len(tkey) > MAX_WATCH_TARGET_CHARS):
+                raise ValueError('topic_key 格式无效')
+            max_src = payload.get('max_sources')
+            upper_bound = 40 if mode == 'bootstrap' else 24
+            if max_src is not None and (type(max_src) is not int or not 1 <= max_src <= upper_bound):
+                raise ValueError(f'max_sources 必须为 1 到 {upper_bound} 的整数')
+            options = dict(mode=mode, trigger='http', topic_key=tkey, force_ignore_interval=force, max_sources=max_src)
+            if sync:
+                result = app.watch.run_cycle(**options)
+            else:
+                self.json_response(202, app.watch.enqueue_run(**options))
+                return
         elif self.command == 'GET' and path == '/api/outbox':
             result = app.outbox()
         elif self.command == 'GET' and len(parts) == 3 and parts[:2] == ['api', 'outbox']:
             result = app.outbox_item(parts[2])
         elif self.command == 'POST' and len(parts) == 4 and parts[:2] == ['api', 'outbox'] and parts[3] == 'result':
             payload = self.body()
-            if set(payload) - {'state', 'error'}:
+            if set(payload) - {'state', 'error', 'attempt_id'}:
                 raise ValueError('发送结果字段不支持')
-            app.mark_wechat_delivery(parts[2], payload.get('state'), payload.get('error'))
+            app.mark_wechat_delivery(
+                parts[2], payload.get('state'), payload.get('error'),
+                attempt_id=payload.get('attempt_id'),
+            )
             result = {'ok': True}
         elif self.command == 'GET' and path == '/api/v1/im/schema':
             result = app.im_gateway.schema()
@@ -1234,6 +1603,8 @@ class Handler(BaseHTTPRequestHandler):
         route = normalize_route(urlparse(self.path).path)
         try:
             self.handle_route()
+        except ForbiddenError as exc:
+            self.json_response(403, {'error': {'code': 'forbidden', 'message': str(exc)}})
         except PermissionError as exc:
             self.json_response(401, {'error': {'code': 'unauthorized', 'message': str(exc)}})
         except KeyError as exc:
@@ -1310,6 +1681,14 @@ class MetricsHandler(BaseHTTPRequestHandler):
     """Dedicated private observability endpoint; never exposed on the public Caddy proxy."""
     server_version = 'PersonalAgentMetrics/0.1'
     timeout = 10
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if self.server.app.is_runner_header(self.headers.get('Authorization', '')):
+            self._json(403, {'error': {'code': 'forbidden', 'message': 'runner 令牌无权访问观测端点'}})
+            return False
+        return True
 
     def log_message(self, format, *args):
         pass

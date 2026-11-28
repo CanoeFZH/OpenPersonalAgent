@@ -8,7 +8,7 @@
 - `ops/harness_services.py` `enable-gemini-api` / `disable-gemini-api` & Dockerfile check
 """
 import base64
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
 import hashlib
 import json
@@ -198,6 +198,26 @@ sys.exit(2)
 
 
 class GeminiAPICLIIntegrationTests(unittest.TestCase):
+    def test_outbound_clients_reject_role_token_aliases(self):
+        with tempfile.TemporaryDirectory() as tmp, closing(Application(tmp, demo=True)) as app:
+            root = Path(tmp)
+            runner = root / 'runner.token'
+            runner.write_text('synthetic-runner-credential')
+            alias = root / 'service.token'
+            alias.hardlink_to(runner)
+            for name in (alias.name, 'RUNNER.TOKEN', 'runner.token', 'copied.token'):
+                with self.subTest(name=name):
+                    # Also exercise the case-insensitive denylist on a case-sensitive filesystem.
+                    if not (root / name).exists():
+                        (root / name).write_text('synthetic-runner-credential')
+                    endpoint = {'origin': 'https://example.org', 'token_file': name}
+                    (root / 'harnesses.json').write_text(json.dumps({'targets': {'codex-local': endpoint}}))
+                    (root / 'gemini_api.json').write_text(json.dumps(endpoint))
+                    with self.assertRaises(HarnessError):
+                        app.harnesses.endpoint('codex-local')
+                    with self.assertRaises(GeminiAPIClientError):
+                        GeminiAPIClient(root)._endpoint()
+
     def test_cli_runner_fallback_errors_and_proxy_endpoints(self):
         with ExitStack() as stack:
             tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))

@@ -13,6 +13,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='OpenPersonalAgent Universal HTTP Webhook Connector')
     parser.add_argument('--backend', default=os.environ.get('OPA_BACKEND_URL', 'http://127.0.0.1:8765'))
     parser.add_argument('--state-dir', default=os.environ.get('OPA_STATE_DIR', './runtime'))
+    parser.add_argument('--token-file', help='Path to the backend admin token (env: OPA_ADMIN_TOKEN_FILE)')
     parser.add_argument('--connector-id', default=os.environ.get('OPA_CONNECTOR_ID', 'webhook'))
     parser.add_argument('--platform', default=os.environ.get('OPA_CONNECTOR_PLATFORM', 'webhook'))
     parser.add_argument('--display-name', default=os.environ.get('OPA_CONNECTOR_NAME', 'Universal Webhook'))
@@ -30,7 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    client = OpenPersonalAgentClient(args.backend, state_dir=args.state_dir)
+    client = OpenPersonalAgentClient(args.backend, token_file=args.token_file, state_dir=args.state_dir)
     srv = build_webhook_server(
         args.host,
         args.port,

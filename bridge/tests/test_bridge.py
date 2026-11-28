@@ -175,6 +175,24 @@ class BridgeTests(unittest.TestCase):
     def test_followup_revalidated_before_send(self):
         self.followup();self.backend.inactive=True;self.bridge.drain_outbox()
         self.assertEqual(self.api.sent,[]);self.assertEqual(self.backend.acks[0][1],'blocked')
+
+    def test_proactive_send_uses_revalidated_text_and_attempt(self):
+        self.followup(id='proact-1')
+        current = dict(self.backend.items[0], active=True, text='fresh text', attempt_id='attempt-1')
+        self.backend.outbox_item = lambda _: current
+        receipts = []
+        self.backend.result = lambda mid, state, reason, cid, **kwargs: receipts.append((state, kwargs))
+        self.bridge.drain_outbox()
+        self.assertEqual(self.api.sent[0][1], 'fresh text')
+        self.assertEqual(receipts, [('sent', {'attempt_id': 'attempt-1'})])
+
+    def test_proactive_dispatch_loser_does_not_ack(self):
+        self.followup(id='proact-1')
+        self.backend.inactive = True
+        self.bridge.drain_outbox()
+        self.assertEqual(self.api.sent, [])
+        self.assertEqual(self.backend.acks, [])
+        self.assertNotIn('proact-1', self.bridge.state['outbox'])
     def test_ack_timeout_does_not_resend(self):
         self.followup();self.backend.ack_failure=True
         with self.assertRaises(RequestError):self.bridge.drain_outbox()

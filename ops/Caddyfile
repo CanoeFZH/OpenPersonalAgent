@@ -16,7 +16,7 @@
 	}
 
 	@blocked_metrics {
-		path /metrics /metrics/* /metrics-ui /metrics-ui/* /api/metrics /api/metrics/* /grafana /grafana/*
+		path /metrics /metrics/* /metrics-ui /metrics-ui/* /api/metrics /api/metrics/* /grafana /grafana/* /api/feature-runner /api/feature-runner/* /api/moa-runner /api/moa-runner/* /api/feature-coordinator /api/feature-coordinator/*
 	}
 
 	handle @blocked_metrics {

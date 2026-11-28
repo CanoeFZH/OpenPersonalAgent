@@ -27,6 +27,9 @@ wechat-state/
 model.json
 harnesses.json
 gemini-api.json
+gemini_api.json
+s3_config.json
+*.pabak
 .dispatch-locks/
 inbox-files/
 

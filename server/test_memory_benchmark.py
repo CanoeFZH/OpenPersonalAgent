@@ -412,6 +412,7 @@ class MemoryBenchmarkTests(unittest.TestCase):
                 CREATE TABLE memories(id TEXT PRIMARY KEY, text TEXT NOT NULL, source_message_id TEXT NOT NULL,
                     created_at TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'explicit', topic TEXT NOT NULL DEFAULT 'other',
                     slot TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '', superseded TEXT NOT NULL DEFAULT '0');
+                INSERT INTO meta(key, value) VALUES ('owner', 'owner');
                 INSERT INTO messages(id, channel, external_id, text, created_at, result)
                     VALUES ('m1', 'wechat:owner', 'ext1', '我对花生严重过敏', '2026-01-01T10:00:00+08:00', '{"reply":"收到"}');
                 INSERT INTO memories(id, text, source_message_id, created_at, kind, topic, slot, updated_at, superseded)

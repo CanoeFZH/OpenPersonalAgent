@@ -5,40 +5,32 @@ import re
 ALLOWED_PREFIXES = (
     'server/',
     'bridge/',
+    'connectors/',
     'web/',
-    'miniprogram/',
-    'regression/',
+    'tests/',
+    'docs/',
 )
 
 ALLOWED_EXACT_FILES = frozenset({
     'README.md',
-    'requirements.txt',
-    'Dockerfile',
-    'compose.yaml',
-    'ops/dsh_adapter.py',
-    'ops/antigravity_adapter.py',
     'ops/agy_cli_adapter.py',
-    'ops/cloud_entry.py',
-    'ops/cloud_cutover.py',
-    'ops/cloud_update.py',
-    'ops/cloud_state.py',
-    'ops/harness_services.py',
-    'ops/Dockerfile.harness',
-    'ops/compose.harnesses.yaml',
-    'ops/compose.harnesses.oauth.yaml',
 })
 
 FORBIDDEN_EXACT_FILES = frozenset({
+    '.dockerignore',
+    'Dockerfile',
+    'compose.yaml',
+    'requirements.txt',
+    'ops/cloud_entry.py',
+    'ops/cloud_backup.py',
     'ops/Caddyfile',
-    'ops/compose.https.yaml',
-    'ops/https_setup.py',
     'ops/feature_guard.py',
     'ops/feature_github.py',
     'ops/feature_diag.py',
-    'ops/feature_runner.py',
-    'ops/feature_setup.py',
     'ops/moa_runner.py',
-    'ops/pa-feature-runner.service',
+    'ops/pa_diag_wrapper.py',
+    'ops/runner_credentials.py',
+    'tests/test_security_and_backup.py',
 })
 
 FORBIDDEN_PREFIXES = (
@@ -47,7 +39,8 @@ FORBIDDEN_PREFIXES = (
     '.venv/',
     '.dev/',
     '.runtime/',
-    'regression/reports/',
+    'runtime/',
+    'runtime-data/',
 )
 
 FORBIDDEN_SUFFIXES = (
@@ -78,31 +71,32 @@ _BENIGN_PLACEHOLDER_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Files that require backend/wechat container rollout via ops/cloud_update.py
-APP_ROLLOUT_PREFIXES = ('server/', 'bridge/', 'web/')
+APP_ROLLOUT_PREFIXES = ('server/', 'bridge/', 'connectors/', 'web/')
 APP_ROLLOUT_EXACT = frozenset({
     'Dockerfile', 'compose.yaml', 'requirements.txt', '.dockerignore',
-    'ops/cloud_entry.py', 'ops/cloud_cutover.py', 'ops/cloud_update.py', 'ops/cloud_state.py',
-    'ops/harness_services.py',
+    'ops/__init__.py', 'ops/cloud_entry.py', 'ops/cloud_backup.py', 'ops/moa_runner.py',
+    'ops/agy_cli_adapter.py', 'ops/runner_credentials.py', 'ops/feature_diag.py',
+    'ops/feature_github.py', 'ops/feature_guard.py', 'ops/pa_diag_wrapper.py',
 })
 
-# Files mapped to specific harness Docker services on Tokyo Lightsail
+WORKER_IMAGES = ('deepseekharness', 'antigravity', 'gemini-proxy', 'codex', 'cc')
 HARNESS_REBUILD_MAP = {
+    'ops/Dockerfile.harness': WORKER_IMAGES,
     'ops/dsh_adapter.py': ('deepseekharness',),
     'ops/antigravity_adapter.py': ('antigravity',),
     'ops/agy_cli_adapter.py': ('antigravity',),
     'ops/agy_oauth_settings.json': ('antigravity',),
+    'server/__init__.py': WORKER_IMAGES,
+    'server/moa_protocol.py': WORKER_IMAGES,
+    'server/adapter_output.py': WORKER_IMAGES,
+    'server/media_payload.py': WORKER_IMAGES,
+    'server/harness_worker.py': WORKER_IMAGES,
+    'server/telemetry.py': WORKER_IMAGES,
     'server/gemini_api_cli.py': ('gemini-proxy',),
     'server/gemini_proxy.py': ('gemini-proxy',),
     'server/gemini_protocol.py': ('gemini-proxy',),
     'server/deepseek_protocol.py': ('gemini-proxy',),
     'server/bedrock_protocol.py': ('gemini-proxy',),
-    'server/moa_protocol.py': ('deepseekharness', 'antigravity', 'gemini-proxy', 'codex', 'cc'),
-    'server/adapter_output.py': ('deepseekharness', 'antigravity', 'gemini-proxy'),
-    'server/media_payload.py': ('deepseekharness', 'antigravity', 'gemini-proxy'),
-    'server/harness_worker.py': ('deepseekharness', 'antigravity', 'gemini-proxy', 'codex', 'cc'),
-    'server/telemetry.py': ('deepseekharness', 'antigravity', 'gemini-proxy', 'codex', 'cc'),
-    'ops/Dockerfile.harness': ('deepseekharness', 'antigravity', 'gemini-proxy', 'codex', 'cc'),
 }
 
 
@@ -113,7 +107,9 @@ class GuardViolation(ValueError):
 def _normalize_relpath(raw):
     if not isinstance(raw, str) or not raw.strip():
         raise GuardViolation('检测到空文件路径')
-    path = raw.strip().replace('\\', '/')
+    if raw != raw.strip() or '\\' in raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise GuardViolation('Git 文件路径必须使用原始规范名称')
+    path = raw
     if path.startswith('/') or path.startswith('./') or '//' in path:
         raise GuardViolation(f'路径格式非法：{path}')
     parts = path.split('/')
@@ -190,29 +186,50 @@ def scan_diff_for_secrets(diff_text):
         for label, pat in _SECRET_PATTERNS:
             for match in pat.finditer(added):
                 token_str = match.group(0)
-                if _BENIGN_PLACEHOLDER_RE.search(added):
+                if _BENIGN_PLACEHOLDER_RE.search(token_str):
                     continue
-                if current_file.startswith('regression/') and ('test_' in current_file) and len(set(token_str[-16:])) <= 4:
+                if current_file.startswith('tests/') and ('test_' in current_file) and len(set(token_str[-16:])) <= 4:
                     continue
                 raise GuardViolation(f'改动中疑似包含敏感凭据（{label}，文件：{current_file or "未知"}），已拦截推送')
 
 
+ALLOWED_GIT_MODES = frozenset({'100644', '100755'})
+
+
+def validate_tree_delta(old_entries, new_entries):
+    """Validate raw git tree entries (path -> (mode, sha)) for renames, deletions, mode & type safety."""
+    changed = []
+    all_paths = sorted(set(old_entries) | set(new_entries))
+    for path in all_paths:
+        old_val = old_entries.get(path)
+        new_val = new_entries.get(path)
+        if old_val == new_val:
+            continue
+        if new_val is not None:
+            mode = str(new_val[0])
+            if mode not in ALLOWED_GIT_MODES:
+                raise GuardViolation(f'检测到非法 Git 条目类型或权限模式（mode={mode}）：{path}')
+        if old_val is not None:
+            old_mode = str(old_val[0])
+            if old_mode not in ALLOWED_GIT_MODES:
+                raise GuardViolation(f'基线包含受限 Git 条目类型（mode={old_mode}）：{path}')
+        changed.append(path)
+    return validate_changed_paths(changed)
+
+
 def classify_deploy_targets(changed_files):
-    """Determine which AWS services must roll out for a validated set of changed paths."""
+    """Determine which services must roll out for a validated set of changed paths."""
     needs_app = False
     harness_services = []
-    miniprogram_changed = False
     for raw in changed_files:
         path = _normalize_relpath(raw)
-        if path.startswith('miniprogram/'):
-            miniprogram_changed = True
-        if path in APP_ROLLOUT_EXACT or any(path.startswith(p) for p in APP_ROLLOUT_PREFIXES):
+        if path in APP_ROLLOUT_EXACT or any(path.startswith(pfx) for pfx in APP_ROLLOUT_PREFIXES):
             needs_app = True
         for svc in HARNESS_REBUILD_MAP.get(path, ()):
             if svc not in harness_services:
                 harness_services.append(svc)
     return {
+        'needs_app': needs_app,
         'needs_app_rollout': needs_app,
         'harness_services': harness_services,
-        'miniprogram_changed': miniprogram_changed,
     }

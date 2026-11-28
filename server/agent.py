@@ -1,7 +1,7 @@
 """AI-native personal agent with bounded read-only tools and structured action execution."""
 from contextlib import contextmanager
 import base64
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import ipaddress
 import json
@@ -11,6 +11,7 @@ import sqlite3
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
@@ -19,7 +20,10 @@ from . import feature_commands
 from . import harnesses
 from . import memory as personal
 from . import moa_commands
+from . import proactive_commands
+from . import proactive_policy
 from . import telemetry
+from . import watch_commands
 from .gemini_api_client import GeminiAPIClientError
 from .store import iso, string, strings
 
@@ -48,7 +52,7 @@ FAILOVER_ELIGIBLE_KINDS = {
 }
 _INTERNAL_RESULT_FIELDS = frozenset({
     'control_turn', 'modality', 'objects', 'degraded',
-    'untrusted_object_used', 'route_target', 'image_turn_fingerprint',
+    'untrusted_object_used', 'route_target', 'image_turn_fingerprint', 'watch_reply_prefix_length',
 })
 _TIME_HM_RE = re.compile(r'^(?:[01]\d|2[0-3]):[0-5]\d$')
 _SLASH_FEEDBACK_RE = re.compile(r'^/feedback(?:\s+(.*))?$', re.I | re.S)
@@ -284,6 +288,8 @@ class Agent:
         self.gemini_api = None
         self.inbox = None
         self.wechat_media = None
+        self.proactive = None
+        self.watch = None
         self.mode = 'demo' if demo or not any([self.base, self.model, self.key]) else 'model'
         self.web = None
 
@@ -331,7 +337,11 @@ class Agent:
                     self._inflight.pop(key, None)
 
     def _time(self):
-        return getattr(self._turn, 'now', None) or self.now()
+        now = getattr(self._turn, 'now', None) or self.now()
+        return proactive_policy.to_shanghai(now) if now.tzinfo is None else now
+
+    def utc_now_iso(self):
+        return self._time().astimezone(timezone.utc).isoformat(timespec='seconds')
 
     def _commit_pending_failover(self, *, validated=True):
         pending = getattr(self._turn, 'pending_failover', None)
@@ -860,8 +870,8 @@ class Agent:
             if entry_id not in allowed_files:
                 return {'tool': 'read_file', 'entry_id': entry_id, 'ok': False, 'error': '该文件不在当前会话可访问列表中'}, False
             try:
-                with self.store.lock:
-                    row = self.store.db.execute('SELECT * FROM inbox_entries WHERE id=?', (entry_id,)).fetchone()
+                with self.store.read_connection() as conn:
+                    row = conn.execute('SELECT * FROM inbox_entries WHERE id=?', (entry_id,)).fetchone()
             except sqlite3.OperationalError:
                 row = None
             if row is None or row['parse_status'] != 'ready' or not (row['extracted_text'] or '').strip():
@@ -940,8 +950,8 @@ class Agent:
                     if entry_id not in allowed_files:
                         return {'tool': tool, 'entry_id': entry_id, 'ok': False, 'error': '该文件不在当前会话可访问列表中'}, False
                     try:
-                        with self.store.lock:
-                            row = self.store.db.execute('SELECT * FROM inbox_entries WHERE id=?', (entry_id,)).fetchone()
+                        with self.store.read_connection() as conn:
+                            row = conn.execute('SELECT * FROM inbox_entries WHERE id=?', (entry_id,)).fetchone()
                     except sqlite3.OperationalError:
                         row = None
                     if row is None:
@@ -1249,6 +1259,20 @@ class Agent:
             gapi_ref = self.gemini_api
         if gapi_ref is not None and gapi_ref.configured():
             ctx['gemini_api_available'] = True
+        if getattr(self._turn, 'verified_owner', False) and not pending_file_import and item_id is None:
+            p_ctx = self.store.lookup_proactive_chat_context(text, channel, now=now, skip_if_contended=True)
+            if p_ctx.get('briefs'):
+                ctx['proactive_prepared_briefs'] = [
+                    {
+                        'id': b['id'],
+                        'title': b['title'],
+                        'summary': b['summary'],
+                        'sources': b['sources'][:2],
+                        'read_only': True,
+                    }
+                    for b in p_ctx['briefs']
+                ]
+            self._turn.proactive_nudge = p_ctx.get('nudge')
         allowed_files = {f['object_ref'] for f in recent_files if f.get('object_ref')}
         return ctx, allowed_files, bool(memories)
 
@@ -1884,12 +1908,12 @@ class Agent:
                             reply = f"🔍 {job['id']} 已保存的诊断日志：\n{job['diagnostic_log'][:1800]}"
                         else:
                             self.store.create_diag_request(job['id'])
-                            reply = f"任务 {job['id']} 暂无历史诊断日志，已触发 AWS 宿主机实时抓取脱敏日志，几秒后自动推送给你。"
+                            reply = f"任务 {job['id']} 暂无历史诊断日志，已触发 部署主机实时抓取脱敏日志，几秒后自动推送给你。"
                     except KeyError as exc:
                         reply = str(exc).strip("'")
                 else:
                     self.store.create_diag_request('')
-                    reply = '已触发 AWS 线上实时脱敏日志巡检（容器状态、近 10 分钟错误、runner 与内存/OOM），几秒后自动推送到微信。'
+                    reply = '已触发 线上实时脱敏日志巡检（容器状态、近 10 分钟错误、runner 与内存/OOM），完成后会推送结果。'
             elif action == 'sensitive':
                 reply = '该迭代请求未创建：请勿在需求描述中包含密码、密钥、令牌、邮箱或个人号码。'
             elif action == 'too_long':
@@ -1909,10 +1933,10 @@ class Agent:
                     if state == 'already_deployed':
                         reply = f'任务 {job["id"]} 已经上线完成，无需重复部署。'
                     elif state == 'already_deploying':
-                        reply = f'任务 {job["id"]} 已在上线队列/发布中，请稍候，完成后会自动发微信通知你。'
+                        reply = f'任务 {job["id"]} 已在上线队列/发布中，请稍候，完成后会推送结果。'
                     else:
                         pr_hint = f'（PR #{job["pr_number"]}）' if job.get('pr_number') else ''
-                        reply = f'收到确认，已触发 {job["id"]}{pr_hint} 合并到 main 并滚动部署到 AWS，结果稍后微信推送给你。'
+                        reply = f'收到确认，已触发 {job["id"]}{pr_hint} 合并到 main 并部署，完成后会推送结果。'
                 except (KeyError, ValueError) as exc:
                     reply = str(exc).strip("'")
             elif action == 'cancel':
@@ -1930,7 +1954,7 @@ class Agent:
                 try:
                     job, _ = self.store.create_feature_job(raw['id'], channel, arg)
                     reply = (
-                        f'已接单 {job["id"]}，正在 AWS 隔离工作区拉取最新代码并开始开发。\n'
+                        f'已接单 {job["id"]}，正在 隔离工作区拉取最新代码并开始开发。\n'
                         f'完成后会自动跑全量回归并提交 GitHub PR，再推送链接等你确认上线。\n'
                         f'随时可用 /feature status {job["id"]} 查看进度，或 /feature cancel {job["id"]} 取消。'
                     )
@@ -1968,13 +1992,13 @@ class Agent:
     def _dispatch_moa_job(self, raw, request_text, *, channel, trigger_source='command', modality='text', engine_override=''):
         mode_snapshot = self.mode
         t_commit = time.monotonic()
-        with self.store.lock:
+        with self.store.read_connection() as conn:
             existing = self.store.message_result(raw['id'])
             if existing is not None:
                 if self.metrics is not None:
                     self.metrics.inc('pa_agent_replays_total')
                 return _public_chat_result(existing, replayed=True)
-            active_cnt = self.store.db.execute(
+            active_cnt = conn.execute(
                 "SELECT COUNT(*) FROM moa_jobs WHERE status IN ('queued', 'running')"
             ).fetchone()[0]
         if active_cnt >= 5:
@@ -2131,6 +2155,245 @@ class Agent:
             }
             self.store.mark_memory_turn(raw['id'], conversational=0)
             self.store.finish(raw['id'], result)
+        if self.metrics is not None:
+            self.metrics.observe('pa_agent_stage_duration_seconds', time.monotonic() - t_commit, {'stage': 'commit'})
+        return _public_chat_result(result)
+
+    def _run_proactive_for_message(self, message_id):
+        # Serialize duplicate commands across backend instances without holding SQLite during a scan.
+        with self.store.acquire_dispatch_lock('proactive_run', message_id):
+            existing = self.store.message_result(message_id)
+            if existing is not None:
+                return existing['reply']
+            dispatch, record = self.store.claim_dispatch('proactive_run', message_id, message_id)
+            if dispatch == 'done':
+                return json.loads(record['result_json'])
+            if dispatch != 'claimed':
+                return '上次处理这条复盘指令时中断，完成状态未知。发送 /proactive 可查看最近记录。'
+            try:
+                outcome = self.proactive.run_cycle(trigger='chat', force_ignore_interval=True)
+            except Exception:
+                outcome = {'ran': False, 'reason': 'error'}
+            if outcome.get('ran'):
+                count = len(outcome.get('actions') or [])
+                reply = f"已完成一次主动复盘（结论：{outcome.get('reason', 'ok')}，新生成 {count} 条记录，仍严格遵循所有防打扰规则）。"
+            else:
+                reply = f"本次主动复盘未生成新动作（原因：{outcome.get('reason', 'skipped')}）。"
+            self.store.finish_dispatch('proactive_run', message_id, 'done', result=reply)
+            return reply
+
+    def _slash_proactive_command(self, raw, spec, *, channel, allowed, allow_run=False, modality='text'):
+        action, arg = spec
+        mode_snapshot = self.mode
+        now_dt = self._time()
+        now_utc = self.utc_now_iso()
+        run_reply = None
+        if action == 'run' and allowed and allow_run and modality == 'text' and self.proactive is not None:
+            run_reply = self._run_proactive_for_message(raw['id'])
+
+        t_commit = time.monotonic()
+        with self.store.transaction():
+            existing = self.store.message_result(raw['id'])
+            if existing is not None:
+                if self.metrics is not None:
+                    self.metrics.inc('pa_agent_replays_total')
+                return _public_chat_result(existing, replayed=True)
+            if not allowed or modality != 'text':
+                reply = '为确保安全，/proactive 指令仅支持在已绑定主人的独立文字消息中使用（不支持转发、引用或首次绑定）。'
+            elif action == 'help':
+                reply = proactive_commands.format_help()
+            elif action == 'status':
+                sched_on = bool(self.proactive and self.proactive.scheduler_running())
+                reply = proactive_commands.format_status(
+                    self.store.proactive_state(now=now_dt, scheduler_active=sched_on)
+                )
+            elif action == 'config_view':
+                reply = proactive_commands.format_config(self.store.proactive_config())
+            elif action == 'config_invalid':
+                reply = (
+                    f'未识别的主动配置项（{arg}）。可用示例：\n'
+                    '· /proactive config level off / quiet / balanced\n'
+                    '· /proactive config memory confirm / auto\n'
+                    '· /proactive config max_l2 0 / 1 / 2\n'
+                    '· /proactive config quiet_hours 22:30-08:30'
+                )
+            elif action == 'invalid':
+                reply = str(arg)
+            elif action == 'config_set':
+                key_name, val = arg
+                try:
+                    kw = {
+                        'proactive_level': 'level',
+                        'proactive_memory_mode': 'memory_mode',
+                        'proactive_max_l2_per_day': 'max_l2_per_day',
+                        'proactive_quiet_hours': 'quiet_hours',
+                    }[key_name]
+                    cfg = self.store.update_proactive_config(**{kw: val})
+                    reply = '已更新主动助手配置：\n' + proactive_commands.format_config(cfg)
+                except ValueError as exc:
+                    reply = f'配置未生效：{exc}'
+            elif action == 'mute':
+                res = self.store.mute_proactive_topic(arg, days=7, now=now_dt)
+                reply = f'已静音主题「{res["topic"]}」7 天（至 {res["muted_until"][:16]}），期间不会推送或顺提该主题。'
+            elif action == 'unmute':
+                res = self.store.unmute_proactive_topic(arg)
+                reply = f'已恢复主题「{res["topic"]}」的主动关注（解除 {res["cleared"]} 条静音）。' if res['cleared'] else f'未找到已静音的主题「{res["topic"]}」。'
+            elif action == 'confirm':
+                try:
+                    if not allow_run and self.store.get_proactive_action(arg)['kind'] == 'watch_suggest':
+                        reply = '权限不足：开启盯盘仅允许管理员或已绑定主人独立文字确认。'
+                    else:
+                        res = self.store.confirm_proactive_action(arg, now_iso=now_utc)
+                        reply = res['message']
+                except (KeyError, ValueError) as exc:
+                    reply = str(exc).strip("'")
+            elif action == 'dismiss':
+                try:
+                    res = self.store.dismiss_proactive_action(arg, now_iso=now_utc)
+                    reply = res['message']
+                except (KeyError, ValueError) as exc:
+                    reply = str(exc).strip("'")
+            elif action == 'undo':
+                try:
+                    res = self.store.undo_proactive_memory(
+                        action_id=arg or None,
+                        idempotency_key=f'chat-undo:{raw["id"]}',
+                        now_iso=now_utc,
+                    )
+                    reply = res['message']
+                except (KeyError, ValueError) as exc:
+                    reply = str(exc).strip("'")
+            elif action == 'run':
+                if not allow_run:
+                    reply = '权限不足：/proactive run 仅允许管理员会话或已绑定主人独立文字触发（配对设备聊天不可强制触发）。'
+                elif self.proactive is None:
+                    reply = '主动引擎未初始化，暂无法执行扫描。'
+                else:
+                    reply = run_reply
+            else:
+                reply = proactive_commands.format_help()
+            result = {
+                'reply': reply, 'mode': mode_snapshot, 'items': [], 'replayed': False,
+                'control_turn': 'proactive', 'modality': modality,
+            }
+            self.store.mark_memory_turn(raw['id'], conversational=0)
+            self.store.finish(raw['id'], result)
+        if self.metrics is not None:
+            self.metrics.observe('pa_agent_stage_duration_seconds', time.monotonic() - t_commit, {'stage': 'commit'})
+        return _public_chat_result(result)
+
+    def _slash_watch_command(self, raw, spec, *, channel, allowed, allow_write=False, modality='text'):
+        action, arg = spec
+        mode_snapshot = self.mode
+        now_dt = self._time()
+        now_utc = self.utc_now_iso()
+        enqueue_spec = None
+        t_commit = time.monotonic()
+        with self.store.transaction():
+            existing = self.store.message_result(raw['id'])
+            if existing is not None:
+                if self.metrics is not None:
+                    self.metrics.inc('pa_agent_replays_total')
+                return _public_chat_result(existing, replayed=True)
+            write_actions = {'add', 'remove', 'mute', 'unmute', 'bootstrap', 'run'}
+            if not allowed or modality != 'text':
+                reply = '为确保安全，/watch 指令仅支持在已配对会话中单独发送文字使用（不支持语音、转发或引用消息）。'
+            elif action in write_actions and not allow_write:
+                reply = '权限不足：修改或触发盯盘仅允许已绑定主人独立文字消息或管理员触发（配对设备聊天仅支持只读查询 /watch 与 /watch digest）。'
+            elif action == 'help':
+                reply = watch_commands.format_help()
+            elif action == 'invalid':
+                reply = str(arg)
+            elif action == 'status':
+                ed_ok = bool(self.watch and self.watch.editorial_available())
+                reply = watch_commands.format_status(
+                    self.store.watch_state(now=now_dt, editorial_available=ed_ok)
+                )
+            elif action == 'digest':
+                try:
+                    events = self.store.list_watch_digest_events(topic_query=arg or '', limit=10)
+                    reply = watch_commands.format_digest(events, topic_filter=arg or '')
+                except ValueError as exc:
+                    reply = str(exc)
+            elif action == 'add':
+                try:
+                    added = self.store.add_watch_topic(arg, auth_origin='explicit', now_iso=now_utc)
+                    topic = added['topic']
+                    src_cnt = topic.get('source_count', 0)
+                    if added.get('created') or added.get('reactivated'):
+                        reply = (
+                            f"已开启盯盘「{topic['display_name']}」（共绑定 {src_cnt} 个公开数据源）。\n"
+                            "首次同步将静默建立基线，之后仅在有真正重要进展时通过模型审稿把关提醒（每天全局最多 2 条）。\n"
+                            "可随时发送 /watch digest 查看最新简报，或 /watch remove 取消。"
+                        )
+                    else:
+                        reply = f"「{topic['display_name']}」已在你的盯盘列表中（当前共 {src_cnt} 个公开数据源）。发送 /watch 可查看状态。"
+                except ValueError as exc:
+                    reply = f'未能添加盯盘：{exc}'
+            elif action == 'remove':
+                try:
+                    res = self.store.remove_watch_topic(arg, now_iso=now_utc)
+                    reply = f"已取消盯盘「{res['display_name']}」，并清理其待发送队列（后续不会再自动提醒或重复建议）。"
+                except KeyError:
+                    reply = f"未找到正在盯盘的话题「{arg}」。发送 /watch 可查看当前清单。"
+                except ValueError as exc:
+                    reply = str(exc)
+            elif action == 'mute':
+                try:
+                    res = self.store.mute_watch_topic(arg, days=7, now=now_dt)
+                    until = proactive_policy.to_shanghai(res['muted_until']).strftime('%Y-%m-%d %H:%M')
+                    reply = f"已将「{res['display_name']}」静音 7 天（至北京时间 {until}），期间暂停增量检查和主动推送。"
+                except KeyError:
+                    reply = f"未找到盯盘话题「{arg}」。发送 /watch 可查看当前清单。"
+                except ValueError as exc:
+                    reply = str(exc)
+            elif action == 'unmute':
+                try:
+                    res = self.store.unmute_watch_topic(arg, now_iso=now_utc)
+                    reply = f"已恢复「{res['display_name']}」的盯盘提醒。"
+                except KeyError:
+                    reply = f"未找到盯盘话题「{arg}」。"
+                except ValueError as exc:
+                    reply = str(exc)
+            elif action in ('bootstrap', 'run'):
+                if self.watch is None:
+                    reply = '动态盯盘引擎尚未初始化，暂无法执行同步。'
+                else:
+                    target_key = None
+                    if arg:
+                        found = self.store.find_watch_topic(arg, include_removed=False)
+                        if found is None:
+                            reply = f'未找到正在盯盘的话题「{arg}」，未触发同步。'
+                        else:
+                            target_key = found['topic_key']
+                            run_id = 'wrun-' + hashlib.sha256(f'{raw["id"]}:{action}:{target_key}'.encode()).hexdigest()[:12]
+                            enqueue_spec = (action, target_key, run_id)
+                    else:
+                        run_id = 'wrun-' + hashlib.sha256(f'{raw["id"]}:{action}:all'.encode()).hexdigest()[:12]
+                        enqueue_spec = (action, None, run_id)
+                    if enqueue_spec is not None:
+                        if action == 'bootstrap':
+                            reply = (
+                                f"已受理后台静默基线同步（任务号 {enqueue_spec[2]}），不阻塞当前聊天、不会触发主动推送。\n"
+                                "稍后可发 /watch 查看各数据源基线状态。"
+                            )
+                        else:
+                            reply = (
+                                f"已受理后台增量盯盘检查（任务号 {enqueue_spec[2]}），不阻塞当前聊天。\n"
+                                "若有真正重磅进展会由模型审稿并按防打扰上限把关；也可稍后发 /watch digest 查看简报。"
+                            )
+            else:
+                reply = watch_commands.format_help()
+            result = {
+                'reply': reply, 'mode': mode_snapshot, 'items': [], 'replayed': False,
+                'control_turn': 'watch', 'modality': modality,
+            }
+            self.store.mark_memory_turn(raw['id'], conversational=0)
+            self.store.finish(raw['id'], result)
+        if enqueue_spec is not None and self.watch is not None:
+            self.watch.enqueue_run(
+                mode=enqueue_spec[0], trigger='chat', topic_key=enqueue_spec[1], run_id=enqueue_spec[2],
+            )
         if self.metrics is not None:
             self.metrics.observe('pa_agent_stage_duration_seconds', time.monotonic() - t_commit, {'stage': 'commit'})
         return _public_chat_result(result)
@@ -2306,7 +2569,7 @@ class Agent:
 
     def chat(self, text, message_id, channel='debug', item_id=None, standalone_text=False,
              input_modality='text', standalone_voice=False, case_quote_verified=False,
-             pending_file_import=False):
+             pending_file_import=False, allow_proactive_run=False):
         text = string(text, 'text', 12000)
         if input_modality not in ('text', 'voice'):
             raise ValueError('input_modality 仅支持 text 或 voice')
@@ -2323,6 +2586,8 @@ class Agent:
                 self._turn.channel = channel
                 self._turn.pending_failover = None
                 self._turn.relay_gemini_api = False
+                self._turn.proactive_nudge = None
+                self._turn.verified_owner = False
                 self._turn.deadline = time.monotonic() + 110.0
                 try:
                     if item_id:
@@ -2330,13 +2595,42 @@ class Agent:
                     direct = personal.direct_channel(channel)
                     standalone_allowed = (
                         channel == 'debug'
-                        or (standalone_voice if modality == 'voice' else standalone_text)
+                        or (not case_quote_verified and (standalone_voice if modality == 'voice' else standalone_text))
                     )
-                    raw, duplicate = self.store.ingest(channel, message_id, text)
-                    if duplicate and raw['result']:
-                        if self.metrics is not None:
-                            self.metrics.inc('pa_agent_replays_total')
-                        return _public_chat_result(raw['result'], replayed=True)
+                    is_im_channel = isinstance(channel, str) and (
+                        channel.startswith('wechat:') or channel.startswith('im:')
+                    )
+                    verified_owner = bool(
+                        (is_im_channel and standalone_allowed and not pending_file_import)
+                        or (channel == 'debug' and allow_proactive_run)
+                    )
+                    now_utc = self.utc_now_iso()
+                    turn_excluded = bool(re.search(r'这条不要记|不要记这条|别记这条|不用记这条', text))
+                    with self.store.transaction():
+                        raw, duplicate = self.store.ingest(channel, message_id, text)
+                        if duplicate and raw['result']:
+                            if self.metrics is not None:
+                                self.metrics.inc('pa_agent_replays_total')
+                            return _public_chat_result(raw['result'], replayed=True)
+                        if duplicate:
+                            # A retry after binding or role changes cannot upgrade the original turn.
+                            prior = self.store.message_provenance(raw['id'])
+                            standalone_allowed = bool(standalone_allowed and prior.get('is_standalone')
+                                                      and prior.get('modality') == modality)
+                            verified_owner = bool(verified_owner and standalone_allowed and prior.get('verified_owner'))
+                        self.store.record_message_provenance(
+                            raw['id'], channel,
+                            verified_owner=verified_owner,
+                            modality=modality,
+                            is_standalone=standalone_allowed,
+                            is_synthetic=False,
+                            memory_eligible=(self.store.memory_enabled() and not turn_excluded),
+                            created_at=now_utc,
+                        )
+                        if verified_owner and not duplicate:
+                            self.store.record_genuine_owner_activity(now_utc)
+                    self._turn.verified_owner = verified_owner
+                    allow_proactive_run = allow_proactive_run and verified_owner
 
                     # Infrastructure slash commands work even when the AI model is down.
                     if self.harnesses and direct:
@@ -2359,6 +2653,34 @@ class Agent:
                                 allowed=(standalone_allowed and not pending_file_import),
                                 modality=modality,
                             )
+                        slash_pro = proactive_commands.parse_proactive_command(text)
+                        if slash_pro:
+                            return self._slash_proactive_command(
+                                raw, slash_pro, channel=channel,
+                                allowed=(standalone_allowed and not pending_file_import),
+                                allow_run=bool(allow_proactive_run),
+                                modality=modality,
+                            )
+                        slash_watch = watch_commands.parse_watch_command(text)
+                        if slash_watch:
+                            return self._slash_watch_command(
+                                raw, slash_watch, channel=channel,
+                                allowed=(standalone_allowed and not pending_file_import),
+                                allow_write=bool(allow_proactive_run),
+                                modality=modality,
+                            )
+                        if standalone_allowed and modality == 'text' and item_id is None and not pending_file_import:
+                            explicit_watch_spec = watch_commands.parse_explicit_watch_request(text)
+                            if explicit_watch_spec:
+                                return self._slash_watch_command(
+                                    raw, explicit_watch_spec, channel=channel,
+                                    allowed=True,
+                                    allow_write=bool(allow_proactive_run),
+                                    modality=modality,
+                                )
+
+                    if verified_owner and not duplicate and not turn_excluded:
+                        self.store.record_proactive_engagement(text, channel, now=self._time())
 
                     self.store.mark_memory_turn(raw['id'], conversational=0)
                     turn_mode = self.mode
@@ -2377,6 +2699,11 @@ class Agent:
                     try:
                         if turn_mode == 'demo':
                             t_demo = time.monotonic()
+                            if verified_owner and not pending_file_import and item_id is None:
+                                p_ctx = self.store.lookup_proactive_chat_context(
+                                    text, channel, now=self._time(), skip_if_contended=True,
+                                )
+                                self._turn.proactive_nudge = p_ctx.get('nudge')
                             plan = self._demo_reply(text)
                             if self.metrics is not None:
                                 self.metrics.observe('pa_agent_stage_duration_seconds', time.monotonic() - t_demo, {'stage': 'rule'})
@@ -2404,6 +2731,7 @@ class Agent:
                             raise
 
                         reply = self._format_sources_footer(reply, text, collected_sources)
+                        pending_nudge = getattr(self._turn, 'proactive_nudge', None)
                         t_commit = time.monotonic()
                         with self.result_transaction(message_id=raw['id']) as existing:
                             if existing is not None:
@@ -2417,11 +2745,55 @@ class Agent:
                             if safety_notes:
                                 reply = (reply + '\n' + '\n'.join(safety_notes))[:6000]
                             is_control = bool(extra_meta.get('control_turn'))
+                            consumed_nudge = None
+                            watch_prefix_length = None
+                            if (not is_control and verified_owner
+                                    and not turn_excluded and pending_nudge):
+                                nudge_line = '\n\n💡 顺便一提：' + pending_nudge['result_text']
+                                if len(reply) + len(nudge_line) <= 6000:
+                                    consumed_nudge = self.store.consume_proactive_nudge(
+                                        pending_nudge['id'], channel=channel, now_iso=now_utc,
+                                    )
+                                    if consumed_nudge is not None:
+                                        if consumed_nudge['kind'] == 'watch_alert':
+                                            watch_prefix_length = len(reply)
+                                        reply += nudge_line
+                            # Backend-rendered L0 Watch excerpts appended AFTER normal reply & actions finish
+                            # (untrusted external Watch content NEVER enters the tool-capable foreground LLM prompt!).
+                            if (not is_control and verified_owner
+                                    and not turn_excluded and item_id is None):
+                                w_excerpts = self.store.lookup_watch_chat_excerpts(
+                                    text, now=self._time(), limit=2, skip_if_contended=True,
+                                )
+                                if consumed_nudge and consumed_nudge['kind'] == 'watch_alert':
+                                    shown_ids = consumed_nudge['evidence_ids']
+                                    w_excerpts = [event for event in w_excerpts if event['id'] not in shown_ids]
+                                if w_excerpts:
+                                    w_lines = ['\n\n📡 相关盯盘新动态：']
+                                    for ev in w_excerpts:
+                                        ev_url = ''
+                                        for src in (ev.get('evidence') or []):
+                                            if isinstance(src, dict) and src.get('url'):
+                                                ev_url = src['url']
+                                                break
+                                        date_tag = f"（{ev['published_at'][:10]}）" if ev.get('published_at') else ''
+                                        w_lines.append(f"· [{ev['entity_name']}]{date_tag} {ev['title'][:100]}")
+                                        if ev_url:
+                                            w_lines.append(f'  {ev_url}')
+                                    w_block = '\n'.join(w_lines)
+                                    if len(reply) + len(w_block) <= 6000:
+                                        if watch_prefix_length is None:
+                                            watch_prefix_length = len(reply)
+                                        reply += w_block
                             self.store.mark_memory_turn(raw['id'], conversational=0 if is_control else 1)
                             result = {
                                 'reply': reply, 'mode': turn_mode, 'items': changed,
                                 'replayed': False, 'modality': modality, **extra_meta,
                             }
+                            if consumed_nudge is not None:
+                                result['proactive_nudge_id'] = consumed_nudge['id']
+                            if watch_prefix_length is not None:
+                                result['watch_reply_prefix_length'] = watch_prefix_length
                             if untrusted_object_used:
                                 result['untrusted_object_used'] = True
                             self.store.finish(raw['id'], result)
@@ -2439,6 +2811,8 @@ class Agent:
                     self._turn.channel = 'debug'
                     self._turn.pending_failover = None
                     self._turn.relay_gemini_api = False
+                    self._turn.proactive_nudge = None
+                    self._turn.verified_owner = False
                     self._turn.deadline = None
         finally:
             with self._inflight_lock:

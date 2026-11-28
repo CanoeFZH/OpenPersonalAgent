@@ -216,10 +216,9 @@ class IMGatewayWechatBackend(BackendAPI):
         q = urllib.parse.urlencode({'connector_id': self.connector_id})
         return self.call('GET', f'/api/v1/im/outbox/{quoted}?{q}')
 
-    def result(self, item_id, status, reason, client_id):
+    def result(self, item_id, status, reason, client_id, *, attempt_id=None):
         quoted = urllib.parse.quote(str(item_id), safe='')
-        return self.call(
-            'POST',
-            f'/api/v1/im/outbox/{quoted}/ack',
-            {'state': status, 'error': reason or None, 'connector_id': self.connector_id},
-        )
+        payload = {'state': status, 'error': reason or None, 'connector_id': self.connector_id}
+        if attempt_id:
+            payload['attempt_id'] = str(attempt_id)
+        return self.call('POST', f'/api/v1/im/outbox/{quoted}/ack', payload)

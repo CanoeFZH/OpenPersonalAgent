@@ -1,6 +1,6 @@
 # OpenPersonalAgent IM Gateway Specification (`/api/v1/im/*`)
 
-Version: `1.0`
+Version: `1.1`
 
 OpenPersonalAgent separates the **single-owner Personal Agent Core** (long-term bi-temporal memory, tasks, reminders, recurring routines, Material Inbox, web research, multimodal vision/ASR, multi-model Harnesses, and MOA async delegation) from **IM platform transports** via a stable, channel-agnostic HTTP+JSON Gateway API.
 
@@ -13,7 +13,9 @@ Any IM platform — **WeChat** (shipped as our full production showcase), **Tele
 | Role | Token Source | Permitted `/api/v1/im/*` Routes |
 |---|---|---|
 | **`admin`** | `Authorization: Bearer <runtime/admin.token>` (file mode `0600`) | All connector registration, inbound messaging, multimodal media, file upload, routing, and outbox routes. |
-| **`device`** | Paired browser / client token from `POST /api/pair` | Read-only discovery only: `GET /api/v1/im/schema`, `GET /api/v1/im/connectors`, `GET /api/v1/im/routing`, `GET /api/v1/im/moa/settings`, `GET /api/v1/im/moa/jobs`, `GET /api/v1/im/moa/jobs/:id`. Returns `403 forbidden` on connector write/inbound/outbox and MOA mutation routes. |
+| **`device`** | Paired browser / client token from `POST /api/pair` | Read-only discovery & status only: `GET /api/v1/im/schema`, `GET /api/v1/im/connectors`, `GET /api/v1/im/routing`, `GET /api/v1/im/moa/settings`, `GET /api/v1/im/moa/jobs`, `GET /api/v1/im/moa/jobs/:id`, `GET /api/v1/im/proactive/settings`, `GET /api/v1/im/proactive/state`, `GET /api/v1/im/watch/state`, `GET /api/v1/im/watch/digest`. Returns `403 forbidden` on connector write/inbound/outbox, `/proactive/run`, and `/watch` write routes. |
+| **`runner`** | `Authorization: Bearer <runtime/runner.token>` (`0600`) | Least-privilege worker role restricted to `GET /health`, `GET /api/settings/feature-dev`, `/api/feature-runner/*`, and `/api/moa-runner/*` (with `X-Runner-Lease` fencing). Denied (`403`) on all `/api/v1/im/*`, dashboard, outbox, and metrics routes. |
+| **`metrics`** | `Authorization: Bearer <runtime/metrics.token>` (`0600`) | Read-only observability on the private metrics listener (`GET /metrics`, `GET /api/metrics`). |
 
 Remote backends **must** be accessed over HTTPS; plain HTTP is permitted only on loopback (`127.0.0.1`, `localhost`, `::1`).
 
@@ -240,6 +242,8 @@ Call immediately before transmitting on the target IM platform to ensure the rem
 
 Allowed `state` values: `"sent"`, `"failed"`, `"blocked"`, `"uncertain"` (non-`sent` states require a non-empty `error` string). Repeating the same terminal state is idempotent. Passing `connector_id` enforces ownership verification so a connector cannot acknowledge a delivery belonging to another IM.
 
+For a `proact-*` delivery, include the `attempt_id` returned by the final revalidation. The SDK saves outstanding receipts in a private directory under `$XDG_STATE_HOME/open-personal-agent/outbox-receipts` (default state home `~/.local/state`). Set `OPA_OUTBOX_RECEIPT_DIR` to a persistent connector-owned directory to choose another location. After a restart the SDK reports interrupted sends as uncertain and retries outstanding acknowledgments.
+
 #### Active Webhook Push (Optional)
 
 `POST /api/v1/im/connectors/:connector_id/push` *(admin)*
@@ -250,7 +254,7 @@ Pushes pending outbox items for `:connector_id` directly to its registered `webh
 X-OPA-Signature: sha256=<hmac_sha256_hex(webhook_secret, raw_json_body)>
 ```
 
-Use `connectors.sdk.verify_webhook_signature(secret, raw_body, header)` to verify in constant time.
+Use `connectors.sdk.verify_webhook_signature(secret, raw_body, header)` to verify in constant time. The starter webhook connector requires an outbox signing secret when listening on an external address and receiving outbox pushes.
 
 ---
 
@@ -263,6 +267,24 @@ Connectors and paired dashboards can inspect and control MOA tasks through the I
 - `GET /api/v1/im/moa/jobs` *(admin or device)* — List recent MOA jobs (public projection; internal `claim_token` is never exposed).
 - `GET /api/v1/im/moa/jobs/:job_id` *(admin or device)* — Fetch full job status, delegated agents, and full `final_reply` synthesis.
 - `POST /api/v1/im/moa/jobs/:job_id/cancel` *(admin)* — Request live cancellation of a queued or running MOA job.
+
+3. **Proactive & Watch L2 Deliveries (`proact-*`) — Strict IM Affinity & Persisted Attempt ACK**:
+   - IM-originated private actions (`im:<connector_id>:<sha256(sender_id)>` or `wechat:<sha256(sender_id)>`) route **only** to that exact `(connector_id, bound_sender_id)` pair with `push_outbox`. Deleting or rebinding the connector holds the delivery untouched with zero leak and zero quota burn.
+   - System origins (`""`, `"watch"`, `"proactive"`, `"dashboard"`, `"debug"`, `"web"`) route to `effective_primary`.
+   - Polling with `?connector_id=<id>` uses bounded non-starving pagination across foreign rows; omitting `connector_id` returns a read-only preview (`preview: true`, `authorized: false`) without mutating state.
+   - Revalidating `GET /api/v1/im/outbox/proact-...?connector_id=<id>` atomically authorizes delivery and persists `(dispatch_connector_id, dispatch_recipient_id, dispatch_attempt_id)`. Subsequent `POST /api/v1/im/outbox/:id/ack` verifies the persisted attempt (`connector_id` and the matching `attempt_id` from revalidation) so primary switches mid-flight settle cleanly while pre-dispatch, competing, or blank-ID ACKs are rejected.
+
+---
+
+### 3.10 Proactive Assistant & Watch Radar (`/api/v1/im/proactive/*`, `/api/v1/im/watch/*`)
+
+See [PROACTIVE_AND_WATCH.md](PROACTIVE_AND_WATCH.md) for the complete policy and editorial pipeline:
+
+- `GET /api/v1/im/proactive/settings` *(admin or device)* · `POST /api/v1/im/proactive/settings` *(admin)* — Read/update `level` (`off|quiet|balanced`), `memory_mode` (`confirm|auto`), `max_l2_per_day` (`0..2`), `quiet_hours`, `interval_minutes`.
+- `GET /api/v1/im/proactive/state` *(admin or device)* — Inspect quota usage, muted topics, and recent actions.
+- `POST /api/v1/im/proactive/actions/:id/confirm` *(admin; `watch_suggest` strictly admin)* · `.../dismiss` *(admin)* · `.../undo` or `POST /api/v1/im/proactive/undo` *(admin, idempotent via `idempotency_key`)* · `POST /api/v1/im/proactive/run` *(admin)*.
+- `GET /api/v1/im/watch/state` *(admin or device)* · `GET /api/v1/im/watch/digest?topic=&limit=` *(admin or device)*.
+- `POST /api/v1/im/watch/topics` *(admin)* · `DELETE /api/v1/im/watch/topics/:topic_key` *(admin, URL-encoded)* · `POST /api/v1/im/watch/topics/:topic_key/mute` or `.../unmute` *(admin)* · `POST /api/v1/im/watch/bootstrap` & `/run` *(admin, `202 Accepted` async or `sync: true`)*.
 
 ---
 

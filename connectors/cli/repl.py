@@ -29,6 +29,8 @@ class CLIConnector(IMConnector):
         self._print_lock = threading.Lock()
 
     def send_text(self, recipient_id: str, text: str, *, reply_to: str | None = None) -> None:
+        if recipient_id != self.sender_id:
+            raise PermissionError(f'CLI recipient mismatch: expected {self.sender_id}, got {recipient_id}')
         with self._print_lock:
             tag = 'Agent' if reply_to else 'Agent [Proactive]'
             self.output_fn(f'\n{tag}> {text}\n')

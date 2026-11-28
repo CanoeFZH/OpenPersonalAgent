@@ -37,7 +37,12 @@ class WebhookBridgeServer(ThreadingHTTPServer):
         outbox_secret: str = '',
         reply_url: str = '',
         on_outbox: Callable[[dict[str, Any]], None] | None = None,
+        allow_insecure_unauthenticated: bool = False,
     ):
+        host = str(address[0] or '').strip().lower() if address else ''
+        self.requires_auth = host not in ('127.0.0.1', 'localhost', '::1') and not allow_insecure_unauthenticated
+        if self.requires_auth and not inbound_secret:
+            raise ValueError('Externally bound webhook server requires inbound_secret to authenticate sender identity')
         self.client = client
         self.connector_id = connector_id
         self.platform = platform
@@ -51,6 +56,8 @@ class WebhookBridgeServer(ThreadingHTTPServer):
         super().__init__(address, _WebhookHandler)
 
     def register_self(self, *, advertise_outbox_url: str = '') -> dict[str, Any]:
+        if advertise_outbox_url and self.requires_auth and not self.outbox_secret:
+            raise ValueError('Externally bound webhook server requires outbox_secret to advertise an outbox URL')
         info = self.client.register_connector(
             self.connector_id,
             platform=self.platform,
@@ -186,6 +193,9 @@ class _WebhookHandler(BaseHTTPRequestHandler):
 
         if self.path == '/outbox':
             secret = self.server.outbox_secret
+            if self.server.requires_auth and not secret:
+                self._send_json(403, {'error': 'Outbox receiving requires a configured secret'})
+                return
             if secret and not verify_webhook_signature(secret, raw, self.headers.get('X-OPA-Signature', '')):
                 self._send_json(401, {'error': 'Invalid X-OPA-Signature'})
                 return

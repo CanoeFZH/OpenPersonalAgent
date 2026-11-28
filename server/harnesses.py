@@ -8,6 +8,7 @@ import re
 from urllib.parse import urlsplit
 import urllib.error
 import urllib.request
+from .service_tokens import read_service_token
 from .telemetry import parse_retry_after, sanitize_label
 
 KINDS = {'codex': 'Codex', 'deepseekharness': 'DeepSeek Harness', 'cc': 'Claude Code (CC)', 'antigravity': 'Antigravity'}
@@ -99,11 +100,12 @@ def validate_origin(value, target):
 
 
 class Harnesses:
-    def __init__(self, state_dir, get_meta, set_meta, *, transaction=None, on_change=None):
+    def __init__(self, state_dir, get_meta, set_meta, *, transaction=None, read_connection=None, on_change=None):
         self.directory = Path(state_dir).resolve()
         self.get_meta = get_meta
         self.set_meta = set_meta
         self._transaction = transaction
+        self._read_connection = read_connection
         self._on_change = on_change
         self.client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         self._expect_continue_support = {}
@@ -121,6 +123,9 @@ class Harnesses:
             return 0
 
     def active_snapshot(self):
+        if self._read_connection is not None:
+            with self._read_connection():
+                return self.active, self.active_version
         if self._transaction is not None:
             with self._transaction():
                 return self.active, self.active_version
@@ -162,15 +167,7 @@ class Harnesses:
             raise HarnessError('此 Harness 尚未配置。')
         origin = validate_origin(config.get('origin'), target)
         try:
-            name = Path(config['token_file'])
-            if name.is_absolute() or '..' in name.parts or not name.parts or name.name in ('admin.token', 'model.json', 'harnesses.json'):
-                raise ValueError
-            path = self.directory / name
-            if path.resolve() != path or not path.is_file() or path.stat().st_size > 4096:
-                raise ValueError
-            token = path.read_text().strip()
-            if not re.fullmatch(r'[!-~]{16,4096}', token):
-                raise ValueError
+            token = read_service_token(self.directory, config['token_file'])
         except (KeyError, ValueError, TypeError, OSError, RuntimeError):
             raise HarnessError('Harness 专用令牌文件不可用，请检查服务端配置。') from None
         return origin, token
@@ -445,13 +442,24 @@ class Harnesses:
             self._on_change()
         return committed
 
-    def run(self, target, messages, *, timeout=None, priority=None):
+    def run(self, target, messages, *, timeout=None, priority=None, no_fallback=False):
         if target not in TARGETS:
             raise HarnessError('保存的 Harness 目标无效，请重新选择。', stage='backend', kind='invalid_input')
+        extra_headers = {}
         if priority in ('interactive', 'background'):
+            extra_headers['X-Personal-Agent-Priority'] = priority
+        if timeout is not None and priority == 'background':
+            try:
+                timeout = float(timeout)
+                extra_headers['X-Personal-Agent-Timeout'] = str(max(2, min(int(timeout), 60)))
+            except (TypeError, ValueError, OverflowError):
+                timeout = None
+        if no_fallback:
+            extra_headers['X-Personal-Agent-No-Fallback'] = '1'
+        if extra_headers:
             res = self.request(
                 target, '/v1/run', {'messages': messages}, timeout=timeout,
-                extra_headers={'X-Personal-Agent-Priority': priority},
+                extra_headers=extra_headers,
             )
         else:
             res = self.request(target, '/v1/run', {'messages': messages}, timeout=timeout)

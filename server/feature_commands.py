@@ -29,7 +29,7 @@ FEATURE_STAGE_LABELS = {
     'deploy_queued': '等待上线',
     'verifying_pr': '核验 PR 提交指纹',
     'merging_pr': '合并 PR 至 main',
-    'deploying_aws': '滚动发布至 AWS',
+    'deploying_aws': '滚动部署',
     'cancelling': '正在停止',
     'interrupted': '服务重启中断',
 }
@@ -112,10 +112,10 @@ def parse_feature_command(text):
 def format_help():
     return (
         '云端代码迭代命令（仅限已绑定本人单独发送文字）：\n'
-        '· /feature <需求描述> — 在 AWS 隔离分支上写码、跑回归并提 GitHub PR\n'
+        '· /feature <需求描述> — 在 隔离分支上写码、跑回归并提 GitHub PR\n'
         '· /feature list — 查看最近迭代任务\n'
         '· /feature status F-001 — 查看任务详情、改动文件与 PR 链接\n'
-        '· /feature deploy F-001 — 确认合并 PR 到 main 并滚动发布到 AWS\n'
+        '· /feature deploy F-001 — 确认合并 PR 到 main 并滚动部署\n'
         '· /feature cancel F-001 — 取消排队/开发中/待确认的任务\n'
         '· /feature logs [F-001] — 立即抓取线上脱敏日志巡检（或查看指定任务诊断）\n'
         '· /feature config — 查看开关（/feature config 日志检查 开|关、/feature config 开发 开|关）'
@@ -193,6 +193,6 @@ def format_job_detail(job):
             diag_preview = diag_preview[:500] + '…'
         lines.append(f"诊断日志：\n{diag_preview}")
     if job['status'] == 'awaiting_deploy':
-        lines.append(f"确认合并并发布到 AWS 请发：/feature deploy {job['id']}")
+        lines.append(f"确认合并并部署请发：/feature deploy {job['id']}")
         lines.append(f"放弃本次改动请发：/feature cancel {job['id']}")
     return '\n'.join(lines)

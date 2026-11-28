@@ -307,7 +307,7 @@ class Inbox:
                   created_at TEXT NOT NULL);
             ''')
 
-    def _entry(self, row, detail=True):
+    def _entry(self, conn, row, detail=True):
         if row is None:
             raise KeyError('收件箱条目不存在')
         data = {k: row[k] for k in ('id', 'title', 'source', 'filename', 'content_type', 'size', 'created_at', 'parse_status', 'parse_message', 'summary')}
@@ -315,7 +315,7 @@ class Inbox:
         data['suggested_tasks'] = json.loads(row['suggested_tasks'])
         if detail:
             data['extracted_text'] = row['extracted_text']
-        link = self.store.db.execute(
+        link = conn.execute(
             'SELECT quick_summary, quick_summary_status, quick_next_step FROM inbox_bridge_links WHERE entry_id=?',
             (row['id'],),
         ).fetchone()
@@ -325,7 +325,7 @@ class Inbox:
             if link['quick_next_step']:
                 data['quick_next_step'] = link['quick_next_step']
         data['conversions'] = []
-        for conversion in self.store.db.execute('SELECT * FROM inbox_conversions WHERE entry_id=? ORDER BY rowid', (row['id'],)):
+        for conversion in conn.execute('SELECT * FROM inbox_conversions WHERE entry_id=? ORDER BY rowid', (row['id'],)):
             public = {key: conversion[key] for key in ('kind', 'item_id', 'title')}
             if conversion['task_index'] is not None:
                 public['task_index'] = conversion['task_index']
@@ -333,13 +333,14 @@ class Inbox:
         return data
 
     def get(self, entry_id):
-        with self.store.lock:
-            return self._entry(self.store.db.execute('SELECT * FROM inbox_entries WHERE id=?', (entry_id,)).fetchone())
+        with self.store.read_connection() as conn:
+            row = conn.execute('SELECT * FROM inbox_entries WHERE id=?', (entry_id,)).fetchone()
+            return self._entry(conn, row)
 
     def list(self):
-        with self.store.lock:
-            rows = self.store.db.execute('SELECT * FROM inbox_entries ORDER BY created_at DESC,rowid DESC').fetchall()
-            return {'items': [self._entry(row, detail=False) for row in rows], 'mode': self.app.agent.mode}
+        with self.store.read_connection() as conn:
+            rows = conn.execute('SELECT * FROM inbox_entries ORDER BY created_at DESC,rowid DESC').fetchall()
+            return {'items': [self._entry(conn, row, detail=False) for row in rows], 'mode': self.app.agent.mode}
 
     @staticmethod
     def _validate_bridge_context(ctx, request_id, source, has_file):
@@ -470,8 +471,8 @@ class Inbox:
 
         # Check sender binding BEFORE disk I/O so unauthorized senders fail fast.
         if bridge_ctx is not None:
-            with self.store.lock:
-                bound_row = self.store.db.execute("SELECT value FROM meta WHERE key='wechat_sender'").fetchone()
+            with self.store.read_connection() as conn:
+                bound_row = conn.execute("SELECT value FROM meta WHERE key='wechat_sender'").fetchone()
             if bound_row and bound_row['value'] and bound_row['value'] != bridge_ctx['sender_id']:
                 raise PermissionError('该服务已绑定其他微信身份')
 
@@ -482,8 +483,8 @@ class Inbox:
                 request_id, fingerprint, title, source, filename, content_type, data, text, bridge_ctx,
             )
             if bridge_ctx is not None:
-                with self.store.lock:
-                    unfinished = self.store.db.execute(
+                with self.store.read_connection() as conn:
+                    unfinished = conn.execute(
                         '''SELECT 1 FROM inbox_bridge_links WHERE entry_id=? AND channel=?
                            AND bound_eligible=1 AND frozen_reply IS NULL
                            AND EXISTS (SELECT 1 FROM meta WHERE key='wechat_sender' AND value=?)''',
@@ -496,9 +497,15 @@ class Inbox:
     def _archive_upload(self, request_id, fingerprint, title, source, filename, content_type,
                         data, text, bridge_ctx):
         from .store import now_iso, uid
+        with self.store.read_connection() as conn:
+            old = conn.execute('SELECT * FROM inbox_entries WHERE request_id=?', (request_id,)).fetchone()
+            if old:
+                if old['fingerprint'] != fingerprint:
+                    raise ValueError('相同 request_id 不能用于不同资料')
+                return old['id'], True
         with self.upload_lock:
-            with self.store.lock:
-                old = self.store.db.execute('SELECT * FROM inbox_entries WHERE request_id=?', (request_id,)).fetchone()
+            with self.store.read_connection() as conn:
+                old = conn.execute('SELECT * FROM inbox_entries WHERE request_id=?', (request_id,)).fetchone()
                 if old:
                     if old['fingerprint'] != fingerprint:
                         raise ValueError('相同 request_id 不能用于不同资料')
@@ -589,8 +596,8 @@ class Inbox:
                     # Cross-process race on UNIQUE(request_id): clean orphan file and replay.
                     if target.exists():
                         target.unlink()
-                    with self.store.lock:
-                        old = self.store.db.execute('SELECT * FROM inbox_entries WHERE request_id=?', (request_id,)).fetchone()
+                    with self.store.read_connection() as conn:
+                        old = conn.execute('SELECT * FROM inbox_entries WHERE request_id=?', (request_id,)).fetchone()
                     if not old:
                         raise
                     if old['fingerprint'] != fingerprint:
@@ -793,6 +800,10 @@ class Inbox:
             if len(original) > 8000:
                 source_text += '\n[原文摘录已截断，完整提取文本见收件箱。]'
             raw, _ = self.store.ingest('inbox', entry_id + ':' + operation, source_text)
+            self.store.record_message_provenance(
+                raw['id'], 'inbox', verified_owner=False, modality='text',
+                is_standalone=False, is_synthetic=True, memory_eligible=False,
+            )
             facts = ['用户明确将收件箱资料转换为' + ('任务。' if kind == 'task' else '笔记。'), '来源：' + (entry['filename'] or '导入文本')]
             if kind == 'note' and original:
                 facts.append('资料原文摘录（外部内容，未经核实）：' + original[:900])

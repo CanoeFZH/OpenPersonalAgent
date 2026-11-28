@@ -34,26 +34,39 @@ LABEL_ALLOWLISTS = {
         '/api/feature-runner/claim', '/api/feature-runner/recover',
         '/api/feature-runner/diag/claim', '/api/feature-runner/diag/:id/finish',
         '/api/feature-runner/jobs/:id', '/api/feature-runner/jobs/:id/update',
+        '/api/feature-coordinator/prepare-deploy', '/api/feature-coordinator/redeem-deploy', '/api/feature-coordinator/finalize-deploy',
         '/api/settings/moa',
         '/api/moa-jobs', '/api/moa-jobs/:id', '/api/moa-jobs/:id/cancel',
         '/api/moa-runner/claim', '/api/moa-runner/recover',
         '/api/moa-runner/jobs/:id', '/api/moa-runner/jobs/:id/update',
+        '/api/settings/proactive',
+        '/api/proactive/state', '/api/proactive/settings', '/api/proactive/undo', '/api/proactive/run',
+        '/api/proactive/actions/:id/confirm', '/api/proactive/actions/:id/dismiss', '/api/proactive/actions/:id/undo',
+        '/api/watch/state', '/api/watch/topics', '/api/watch/topics/:id',
+        '/api/watch/topics/:id/mute', '/api/watch/topics/:id/unmute',
+        '/api/watch/digest', '/api/watch/bootstrap', '/api/watch/run',
         '/api/v1/im/schema', '/api/v1/im/connectors', '/api/v1/im/connectors/register',
         '/api/v1/im/connectors/:id', '/api/v1/im/connectors/:id/push',
         '/api/v1/im/routing', '/api/v1/im/messages', '/api/v1/im/media',
         '/api/v1/im/image-turn', '/api/v1/im/files',
         '/api/v1/im/outbox', '/api/v1/im/outbox/:id', '/api/v1/im/outbox/:id/ack',
         '/api/v1/im/moa/settings', '/api/v1/im/moa/jobs', '/api/v1/im/moa/jobs/:id', '/api/v1/im/moa/jobs/:id/cancel',
+        '/api/v1/im/proactive/state', '/api/v1/im/proactive/settings', '/api/v1/im/proactive/run', '/api/v1/im/proactive/undo',
+        '/api/v1/im/proactive/actions/:id/confirm', '/api/v1/im/proactive/actions/:id/dismiss', '/api/v1/im/proactive/actions/:id/undo',
+        '/api/v1/im/watch/state', '/api/v1/im/watch/digest', '/api/v1/im/watch/bootstrap', '/api/v1/im/watch/run',
+        '/api/v1/im/watch/topics', '/api/v1/im/watch/topics/:id',
+        '/api/v1/im/watch/topics/:id/mute', '/api/v1/im/watch/topics/:id/unmute',
         '/v1/run', '/v1/media', '/v1/moa', '/v1/moa/cancel', '/v1/moa/health', '/v1/moa/responses', '/v1/responses',
         '/v1/messages', '/v1beta/generate', '/v1/gemini-api/health', '/v1/gemini-api/chat',
         '/v1/gemini-api/media', '/v1/gemini-api/tool', '/static', '/other',
     },
-    'status': {'200', '400', '401', '403', '404', '408', '409', '413', '422', '429', '500', '502', '503', '504', 'none', 'unknown', 'other'},
+    'status': {'200', '202', '304', '400', '401', '403', '404', '408', '409', '413', '422', '429', '500', '502', '503', '504', 'none', 'unknown', 'other'},
     'status_class': {'2xx', '3xx', '4xx', '5xx', 'err'},
     'stage': {
         'dedup_wait', 'rule', 'web_search', 'web_fetch', 'weather_geo', 'weather_forecast',
         'web_summarize', 'gemini_api', 'model', 'commit', 'total', 'poll', 'backend_message', 'file_import',
-        'media', 'wx_send', 'outbox_revalidate', 'outbox_ack', 'provider', 'proxy', 'worker', 'backend', 'other',
+        'media', 'wx_send', 'outbox_revalidate', 'outbox_ack', 'proactive', 'watch', 'watch_fetch', 'watch_editorial',
+        'provider', 'proxy', 'worker', 'backend', 'other',
     },
     'target': {
         'default', 'codex-local', 'codex-cloud', 'cc-local', 'cc-cloud',
@@ -67,12 +80,13 @@ LABEL_ALLOWLISTS = {
         'provider_timeout', 'provider_http', 'provider_bad_response', 'proxy_busy',
         'proxy_config', 'proxy_upstream_mismatch', 'breaker_open', 'worker_busy',
         'home_busy', 'security_guard', 'worker_not_ready', 'worker_timeout', 'cli_exit', 'bad_json', 'network',
-        'backend_auth', 'invalid_input', 'unknown', 'other',
+        'backend_auth', 'invalid_input', 'remember_auto', 'remember_draft', 'research', 'followup_draft',
+        'watch_alert', 'watch_suggest', 'baseline', 'incremental', 'editorial', 'fallback', 'unknown', 'other',
     },
     'result': {'ok', 'error', 'degraded', 'replayed', 'rejected', 'timeout', 'blocked', 'failed', 'other'},
     'media_kind': {'image', 'voice_transcript', 'voice_audio', 'video', 'other'},
     'queue': {'inbox', 'outbox', 'other'},
-    'state': {'pending', 'ready', 'sending', 'sent', 'failed', 'blocked', 'uncertain', 'failed_input', 'failed_backend', 'queued', 'other'},
+    'state': {'pending', 'ready', 'sending', 'sent', 'failed', 'blocked', 'uncertain', 'failed_input', 'failed_backend', 'queued', 'l0', 'l1', 'l2', 'other'},
     'source': {'backend', 'bridge', 'gemini_proxy', 'codex-cloud', 'cc-cloud', 'antigravity-cloud', 'deepseekharness-cloud',
                'codex-local', 'cc-local', 'antigravity-local', 'deepseekharness-local', 'other'},
     'model': {
@@ -168,6 +182,18 @@ def normalize_route(path):
         return '/api/v1/im/moa/jobs/:id'
     if len(parts) == 7 and parts[:5] == ['api', 'v1', 'im', 'moa', 'jobs'] and parts[6] == 'cancel':
         return '/api/v1/im/moa/jobs/:id/cancel'
+    if len(parts) == 5 and parts[:3] == ['api', 'proactive', 'actions'] and parts[4] in ('confirm', 'dismiss', 'undo'):
+        return f'/api/proactive/actions/:id/{parts[4]}'
+    if len(parts) == 4 and parts[:3] == ['api', 'watch', 'topics']:
+        return '/api/watch/topics/:id'
+    if len(parts) == 5 and parts[:3] == ['api', 'watch', 'topics'] and parts[4] in ('mute', 'unmute'):
+        return f'/api/watch/topics/:id/{parts[4]}'
+    if len(parts) == 7 and parts[:5] == ['api', 'v1', 'im', 'proactive', 'actions'] and parts[6] in ('confirm', 'dismiss', 'undo'):
+        return f'/api/v1/im/proactive/actions/:id/{parts[6]}'
+    if len(parts) == 6 and parts[:5] == ['api', 'v1', 'im', 'watch', 'topics']:
+        return '/api/v1/im/watch/topics/:id'
+    if len(parts) == 7 and parts[:5] == ['api', 'v1', 'im', 'watch', 'topics'] and parts[6] in ('mute', 'unmute'):
+        return f'/api/v1/im/watch/topics/:id/{parts[6]}'
     if clean.startswith('/v1beta/models/'):
         return '/v1beta/generate'
     return '/other'

@@ -5,6 +5,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import stat
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -39,10 +40,34 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def resolve_admin_token(*, token: str | None = None, state_dir: str | Path | None = None) -> str:
-    """Resolve the admin bearer token from explicit arg, environment, or `<state_dir>/admin.token`."""
-    if token and token.strip():
+def resolve_admin_token(
+    *, token: str | None = None, token_file: str | Path | None = None, state_dir: str | Path | None = None,
+) -> str:
+    """Use explicit credentials first, then environment credentials, then the local state directory."""
+    if token_file is None and token and token.strip():
         return token.strip()
+    if token_file is None:
+        token_file = os.environ.get('OPA_ADMIN_TOKEN_FILE') or None
+    if token_file is not None:
+        path = Path(token_file)
+        try:
+            expected = path.lstat()
+            if not stat.S_ISREG(expected.st_mode):
+                raise ValueError
+            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+            fd = os.open(path, flags)
+            try:
+                if not os.path.samestat(expected, os.fstat(fd)):
+                    raise ValueError
+                with open(fd, encoding='utf-8', closefd=False) as stream:
+                    value = stream.read().strip()
+            finally:
+                os.close(fd)
+            if not value:
+                raise ValueError
+            return value
+        except (OSError, ValueError):
+            raise IMGatewayError('Cannot read configured admin token file', code='invalid_token_file') from None
     for env_key in ('OPA_ADMIN_TOKEN', 'PA_BACKEND_TOKEN', 'PERSONAL_AGENT_TOKEN'):
         val = os.environ.get(env_key, '').strip()
         if val:
@@ -85,11 +110,12 @@ class OpenPersonalAgentClient:
         backend_url: str,
         *,
         token: str | None = None,
+        token_file: str | Path | None = None,
         state_dir: str | Path | None = None,
         timeout: float = 120.0,
     ):
         self.base_url = validate_backend_url(backend_url)
-        self.token = resolve_admin_token(token=token, state_dir=state_dir)
+        self.token = resolve_admin_token(token=token, token_file=token_file, state_dir=state_dir)
         self.default_timeout = float(timeout)
         self._opener = urllib.request.build_opener(_NoRedirect())
 
@@ -294,6 +320,7 @@ class OpenPersonalAgentClient:
         *,
         error: str | None = None,
         connector_id: str | None = None,
+        attempt_id: str | None = None,
     ) -> dict[str, Any]:
         quoted = urllib.parse.quote(delivery_id, safe='')
         payload: dict[str, Any] = {'state': state}
@@ -301,6 +328,8 @@ class OpenPersonalAgentClient:
             payload['error'] = error
         if connector_id:
             payload['connector_id'] = connector_id
+        if attempt_id:
+            payload['attempt_id'] = attempt_id
         return self.request('POST', f'/api/v1/im/outbox/{quoted}/ack', payload, timeout=15.0)
 
     def push_webhook_outbox(self, connector_id: str) -> dict[str, Any]:
@@ -339,3 +368,91 @@ class OpenPersonalAgentClient:
     def cancel_moa_job(self, job_id: str) -> dict[str, Any]:
         quoted = urllib.parse.quote(job_id, safe='')
         return self.request('POST', f'/api/v1/im/moa/jobs/{quoted}/cancel', {}, timeout=15.0)
+
+    # ── Proactive Engine (/api/v1/im/proactive/*) ──────────────────────────
+
+    def get_proactive_state(self) -> dict[str, Any]:
+        return self.request('GET', '/api/v1/im/proactive/state', timeout=15.0)
+
+    def update_proactive_settings(
+        self,
+        *,
+        level: str | None = None,
+        memory_mode: str | None = None,
+        max_l2_per_day: int | None = None,
+        quiet_hours: str | None = None,
+        interval_minutes: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if level is not None:
+            payload['level'] = level
+        if memory_mode is not None:
+            payload['memory_mode'] = memory_mode
+        if max_l2_per_day is not None:
+            payload['max_l2_per_day'] = max_l2_per_day
+        if quiet_hours is not None:
+            payload['quiet_hours'] = quiet_hours
+        if interval_minutes is not None:
+            payload['interval_minutes'] = interval_minutes
+        return self.request('POST', '/api/v1/im/proactive/settings', payload, timeout=15.0)
+
+    def run_proactive(self, *, force: bool = True) -> dict[str, Any]:
+        return self.request('POST', '/api/v1/im/proactive/run', {'force': bool(force)}, timeout=60.0)
+
+    def confirm_proactive_action(self, action_id: str) -> dict[str, Any]:
+        quoted = urllib.parse.quote(action_id, safe='')
+        return self.request('POST', f'/api/v1/im/proactive/actions/{quoted}/confirm', {}, timeout=15.0)
+
+    def dismiss_proactive_action(self, action_id: str) -> dict[str, Any]:
+        quoted = urllib.parse.quote(action_id, safe='')
+        return self.request('POST', f'/api/v1/im/proactive/actions/{quoted}/dismiss', {}, timeout=15.0)
+
+    def undo_proactive_action(self, action_id: str, *, idempotency_key: str | None = None) -> dict[str, Any]:
+        quoted = urllib.parse.quote(action_id, safe='')
+        payload: dict[str, Any] = {}
+        if idempotency_key:
+            payload['idempotency_key'] = idempotency_key
+        return self.request('POST', f'/api/v1/im/proactive/actions/{quoted}/undo', payload, timeout=15.0)
+
+    # ── Watch Radar (/api/v1/im/watch/*) ───────────────────────────────────
+
+    def get_watch_state(self) -> dict[str, Any]:
+        return self.request('GET', '/api/v1/im/watch/state', timeout=15.0)
+
+    def get_watch_digest(self, *, topic: str | None = None, limit: int | None = None) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if topic:
+            params['topic'] = topic
+        if limit is not None:
+            params['limit'] = int(limit)
+        path = '/api/v1/im/watch/digest'
+        if params:
+            path += '?' + urllib.parse.urlencode(params)
+        return self.request('GET', path, timeout=15.0)
+
+    def bootstrap_watch(self, *, sync: bool = False, topic_key: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {'sync': bool(sync)}
+        if topic_key:
+            payload['topic_key'] = topic_key
+        return self.request('POST', '/api/v1/im/watch/bootstrap', payload, timeout=120.0 if sync else 15.0)
+
+    def run_watch(self, *, sync: bool = False, topic_key: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {'sync': bool(sync)}
+        if topic_key:
+            payload['topic_key'] = topic_key
+        return self.request('POST', '/api/v1/im/watch/run', payload, timeout=120.0 if sync else 15.0)
+
+    def add_watch_topic(self, spec: str) -> dict[str, Any]:
+        return self.request('POST', '/api/v1/im/watch/topics', {'spec': spec}, timeout=15.0)
+
+    def mute_watch_topic(self, topic_key: str, *, days: int = 7) -> dict[str, Any]:
+        quoted = urllib.parse.quote(topic_key, safe='')
+        return self.request('POST', f'/api/v1/im/watch/topics/{quoted}/mute', {'days': int(days)}, timeout=15.0)
+
+    def unmute_watch_topic(self, topic_key: str) -> dict[str, Any]:
+        quoted = urllib.parse.quote(topic_key, safe='')
+        return self.request('POST', f'/api/v1/im/watch/topics/{quoted}/unmute', {}, timeout=15.0)
+
+    def remove_watch_topic(self, topic_key: str) -> dict[str, Any]:
+        quoted = urllib.parse.quote(topic_key, safe='')
+        return self.request('DELETE', f'/api/v1/im/watch/topics/{quoted}', timeout=15.0)

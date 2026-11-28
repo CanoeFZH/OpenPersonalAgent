@@ -99,9 +99,12 @@ python3 -m ops.moa_runner --backend http://127.0.0.1:8765 --state-dir ./runtime 
 
 ### Run via Docker Compose
 
-The `moa` profile starts the runner for separately configured Codex and DeepSeekHarness workers. The workers must be reachable on the shared network, with their matching tokens in the mounted runtime directory. Select `/moa @codex` or `/moa @deepseek` to use those workers.
+The `moa` profile starts the least-privilege `moa-runner` container. It mounts **only** `runner.token` (read-only), a dedicated shared lock directory (`moa-runner-lock`), and optional worker tokens (`moa-tokens:ro`) — it never mounts `/data/runtime` (`admin.token`, `state.sqlite3`, `model.json`), and passes job leases via `X-Runner-Lease`.
 
 ```bash
+# Provision runner.token once before starting the isolated runner
+python3 -m ops.cloud_entry runner-token --state-dir ./runtime-data/runtime
+
 docker compose --profile moa up -d --build
 ```
 

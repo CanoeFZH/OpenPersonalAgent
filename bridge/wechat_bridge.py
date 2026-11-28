@@ -567,9 +567,11 @@ class BackendAPI:
     def outbox_item(self, item_id):
         return self.call("GET", "/api/outbox/" + urllib.parse.quote(str(item_id), safe=""))
 
-    def result(self, item_id, status, reason, client_id):
-        return self.call("POST", "/api/outbox/" + urllib.parse.quote(str(item_id), safe="") + "/result",
-                         {"state": status, "error": reason or None})
+    def result(self, item_id, status, reason, client_id, *, attempt_id=None):
+        payload = {"state": status, "error": reason or None}
+        if attempt_id:
+            payload["attempt_id"] = str(attempt_id)
+        return self.call("POST", "/api/outbox/" + urllib.parse.quote(str(item_id), safe="") + "/result", payload)
 
 
 class Bridge:
@@ -589,10 +591,16 @@ class Bridge:
         self._last_metrics_push = 0.0
         # A crash after network dispatch cannot establish whether Weixin delivered it.
         dirty = False
-        for record in list(self.state["inbox"].values()) + list(self.state["outbox"].values()):
-            if record.get("status") == "sending":
-                record.update(status="uncertain", reason="进程在发送中断开，需要人工核对；不会自动重发")
-                dirty = True
+        for queue in ("inbox", "outbox"):
+            for record in self.state[queue].values():
+                if record.get("status") == "sending":
+                    record.update(status="uncertain", reason="进程在发送中断开，需要人工核对；不会自动重发")
+                    if queue == "outbox":
+                        record["acked"] = False
+                    dirty = True
+                elif queue == "outbox" and record.get("status") == "ready" and record.get("attempt_id"):
+                    record.update(status="blocked", acked=False, reason="进程在派发授权后、实际发送前退出")
+                    dirty = True
         if dirty:
             self.save()
         self._refresh_metrics_gauges()
@@ -1688,25 +1696,48 @@ class Bridge:
             raise errors[0]
         return self.summary()
 
+    def _ack_outbox_record(self, key, record):
+        start = time.monotonic()
+        try:
+            att = record.get("attempt_id")
+            if att:
+                self.backend.result(key, record["status"], record.get("reason", ""), record["client_id"], attempt_id=att)
+            else:
+                self.backend.result(key, record["status"], record.get("reason", ""), record["client_id"])
+        except BridgeError:
+            self.metrics.inc("pa_bridge_ops_total", {"stage": "outbox_ack", "result": "error"})
+            raise
+        finally:
+            self.metrics.observe("pa_bridge_op_duration_seconds", time.monotonic() - start, {"stage": "outbox_ack"})
+        record["acked"] = True
+        self.save()
+        self.metrics.inc("pa_bridge_ops_total", {"stage": "outbox_ack", "result": "ok"})
+
     def drain_outbox(self):
         account = self.account()
         if not self.backend:
             raise BridgeError("未配置后端")
         errors = []
+        seen_keys = set()
         for item in self.backend.outbox():
             if not isinstance(item, dict) or not isinstance(item.get("id"), (str, int)):
                 raise BridgeError("后端跟进消息缺少稳定 ID")
             key = str(item["id"])
+            seen_keys.add(key)
             try:
                 record = self.state["outbox"].get(key)
                 if record is None:
                     record = {"id": key, "sender_id": item.get("recipient_id"), "reply": item.get("text"),
-                              "status": "ready", "reason": "", "client_id": "pa-" + uuid.uuid4().hex}
+                              "status": "ready", "reason": "", "client_id": "pa-" + uuid.uuid4().hex, "acked": False}
                     if item.get("authorized") is not True:
                         record.update(status="blocked", reason="未获得该条跟进的用户授权")
                     elif item.get("recipient_id") != account["owner_id"]:
                         record.update(status="blocked", reason="跟进收件人不是已验证 owner")
                     self.state["outbox"][key] = record
+                    self.save()
+                elif record.get("acked") is not False:
+                    # Listing proves an ACK is outstanding, including for pre-upgrade records.
+                    record["acked"] = False
                     self.save()
                 if record["status"] == "ready":
                     t_rev = time.monotonic()
@@ -1718,28 +1749,36 @@ class Bridge:
                         raise
                     self.metrics.inc("pa_bridge_ops_total", {"stage": "outbox_revalidate", "result": "ok"})
                     self.metrics.observe("pa_bridge_op_duration_seconds", time.monotonic() - t_rev, {"stage": "outbox_revalidate"})
-                    if (current.get("active") is not True or current.get("authorized") is not True
-                            or current.get("recipient_id") != account["owner_id"]
-                            or current.get("text") != record["reply"]):
+                    if current.get("active") is not True or current.get("authorized") is not True:
+                        if key.startswith("proact-"):
+                            # Another transport may have won authorization. We own no attempt to settle.
+                            del self.state["outbox"][key]
+                            self.save()
+                            continue
                         record.update(status="blocked", reason="跟进已取消、变更或不再获授权")
                         self.save()
                     else:
+                        if current.get("attempt_id"):
+                            record["attempt_id"] = str(current["attempt_id"])
+                        record.update(sender_id=current.get("recipient_id"), reply=current.get("text"))
                         self.send_record(record)
                 if record["status"] in ("sent", "failed", "blocked", "uncertain"):
                     # If acknowledgment fails, replay only this idempotent acknowledgment, never the send.
-                    t_ack = time.monotonic()
-                    try:
-                        self.backend.result(key, record["status"], record.get("reason", ""), record["client_id"])
-                    except BridgeError:
-                        self.metrics.inc("pa_bridge_ops_total", {"stage": "outbox_ack", "result": "error"})
-                        self.metrics.observe("pa_bridge_op_duration_seconds", time.monotonic() - t_ack, {"stage": "outbox_ack"})
-                        raise
-                    self.metrics.inc("pa_bridge_ops_total", {"stage": "outbox_ack", "result": "ok"})
-                    self.metrics.observe("pa_bridge_op_duration_seconds", time.monotonic() - t_ack, {"stage": "outbox_ack"})
+                    self._ack_outbox_record(key, record)
             except BridgeError as exc:
                 # Isolate per-item revalidation/ACK errors so later due reminders still progress.
                 errors.append(exc)
                 continue
+        # Reconcile pending terminal ACKs even if the backend no longer lists the ID (e.g. dispatched/muted/quiet hours).
+        for key, record in self.state["outbox"].items():
+            if key in seen_keys or record.get("acked") is not False:
+                continue
+            if record.get("status") not in ("sent", "failed", "blocked", "uncertain"):
+                continue
+            try:
+                self._ack_outbox_record(key, record)
+            except BridgeError as exc:
+                errors.append(exc)
         self._refresh_metrics_gauges()
         if errors:
             raise errors[0]

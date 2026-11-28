@@ -13,6 +13,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='OpenPersonalAgent Telegram Bot Connector')
     parser.add_argument('--backend', default=os.environ.get('OPA_BACKEND_URL', 'http://127.0.0.1:8765'))
     parser.add_argument('--state-dir', default=os.environ.get('OPA_STATE_DIR', './runtime'))
+    parser.add_argument('--token-file', help='Path to the backend admin token (env: OPA_ADMIN_TOKEN_FILE)')
     parser.add_argument('--connector-id', default=os.environ.get('OPA_CONNECTOR_ID', 'telegram'))
     parser.add_argument('--api-base', default=os.environ.get('TELEGRAM_API_BASE', 'https://api.telegram.org'))
     parser.add_argument('--allowed-chat-id', default=os.environ.get('TELEGRAM_ALLOWED_CHAT_ID', ''))
@@ -25,7 +26,7 @@ def main(argv: list[str] | None = None) -> int:
         print('Error: set TELEGRAM_BOT_TOKEN in the environment first.', file=sys.stderr)
         return 2
 
-    client = OpenPersonalAgentClient(args.backend, state_dir=args.state_dir)
+    client = OpenPersonalAgentClient(args.backend, token_file=args.token_file, state_dir=args.state_dir)
     bot = TelegramBotAPI(bot_token, api_base=args.api_base)
     connector = TelegramConnector(
         client,

@@ -55,6 +55,13 @@ CODEX_OFF = (
 ).split()
 
 
+def _run_timeout_override(raw):
+    try:
+        return max(2, min(int(float(raw)), RUN_TIMEOUT))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 class WorkerError(Exception):
     """Only fixed, non-sensitive error messages may reach the client."""
     def __init__(self, message, *, stage='worker', kind='unknown', upstream_status='none',
@@ -844,8 +851,13 @@ class Harness:
                 _reap_process_group(pgid)
             done_ev.wait(timeout=2.0)
 
-    def run(self, messages, *, skip_health=False, is_background=False):
-        return self._execute({'messages': messages}, skip_health=skip_health, is_background=is_background)
+    def run(self, messages, *, skip_health=False, is_background=False, timeout_override=None):
+        return self._execute(
+            {'messages': messages},
+            skip_health=skip_health,
+            is_background=is_background,
+            timeout_override=timeout_override,
+        )
 
     def run_moa(self, payload, *, cancel_event=None, on_start=None, skip_health=False):
         """Execute one isolated native multi-agent MOA job (Codex or DeepSeekHarness)."""
@@ -1012,7 +1024,7 @@ class Harness:
                               upstream_status='none',
                               provider='agy-oauth' if self.provider == 'agy-oauth' else None) from None
 
-    def _execute_agy_oauth(self, body, *, media=False, is_background=False):
+    def _execute_agy_oauth(self, body, *, media=False, is_background=False, timeout_override=None):
         agy_mod = _agy_oauth_module()
         cancel_ev = None
         done_ev = None
@@ -1087,6 +1099,7 @@ class Harness:
                         try:
                             return run_process(
                                 args, cwd, env, body,
+                                timeout=timeout_override or RUN_TIMEOUT,
                                 controlled_adapter=True,
                                 error_meta_path=err_meta,
                                 cancel_event=cancel_ev,
@@ -1124,7 +1137,7 @@ class Harness:
                 if done_ev is not None:
                     done_ev.set()
 
-    def _execute(self, payload, *, media=False, skip_health=False, is_background=False):
+    def _execute(self, payload, *, media=False, skip_health=False, is_background=False, timeout_override=None):
         if not skip_health:
             health = self.health()
             if not health['ready']:
@@ -1136,7 +1149,7 @@ class Harness:
                                   provider='agy-oauth' if self.provider == 'agy-oauth' else None)
         body = json.dumps(payload, ensure_ascii=(self.provider != 'agy-oauth'), separators=(',', ':')).encode('utf-8')
         if self.provider == 'agy-oauth':
-            raw = self._execute_agy_oauth(body, media=media, is_background=is_background)
+            raw = self._execute_agy_oauth(body, media=media, is_background=is_background, timeout_override=timeout_override)
         else:
             with tempfile.TemporaryDirectory(prefix='pa-harness-') as directory:
                 cwd, env = private_env(Path(directory))
@@ -1161,7 +1174,11 @@ class Harness:
                         args.append('--media')
                 if self.kind not in ADAPTER_KINDS:
                     body = PROMPT.encode() + body
-                raw = run_process(args, cwd, env, body, controlled_adapter=(self.kind in ADAPTER_KINDS))
+                raw = run_process(
+                    args, cwd, env, body,
+                    timeout=timeout_override or RUN_TIMEOUT,
+                    controlled_adapter=(self.kind in ADAPTER_KINDS),
+                )
         try:
             content = raw.decode('utf-8').strip()
             if self.kind == 'cc':
@@ -1446,9 +1463,14 @@ class Handler(BaseHTTPRequestHandler):
                           else self.server.harness.run_media(payload))
             else:
                 msgs = messages_from(payload)
-                result = (self.server.harness.run(msgs, skip_health=True, is_background=is_background)
-                          if isinstance(self.server.harness, Harness)
-                          else self.server.harness.run(msgs))
+                if isinstance(self.server.harness, Harness):
+                    bg_timeout = _run_timeout_override(self.headers.get('X-Personal-Agent-Timeout')) if is_background else None
+                    if bg_timeout is not None:
+                        result = self.server.harness.run(msgs, skip_health=True, is_background=is_background, timeout_override=bg_timeout)
+                    else:
+                        result = self.server.harness.run(msgs, skip_health=True, is_background=is_background)
+                else:
+                    result = self.server.harness.run(msgs)
             self.server.metrics.inc('pa_worker_runs_total', {'kind': 'ok', 'result': 'ok', 'status': '200'})
             self.server.metrics.observe('pa_worker_run_duration_seconds', time.monotonic() - t0, {'stage': stage_label})
             self.reply(200, {'result': result})

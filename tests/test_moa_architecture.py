@@ -41,7 +41,7 @@ from connectors.sdk import InboundMessage, OpenPersonalAgentClient, verify_webho
 from connectors.telegram import TelegramBotAPI, TelegramConnector
 from connectors.webhook import build_webhook_server
 from connectors.wechat import IMGatewayWechatBackend
-from ops import dsh_adapter, moa_runner
+from ops import dsh_adapter, feature_guard, moa_runner
 from server import gemini_proxy, harness_worker, moa_protocol
 from server.agent import Agent
 from server.http_server import Application, Server
@@ -116,6 +116,17 @@ def _codex_moa_tools(*, namespace='multi_agent_v1', include_user_input=False):
 
 
 class TestStandaloneMoaRunner(unittest.TestCase):
+    def test_deploy_targets_cover_packaged_workers(self):
+        for path, workers in (
+            ('server/harness_worker.py', {'codex', 'cc', 'gemini-proxy', 'antigravity', 'deepseekharness'}),
+            ('server/gemini_proxy.py', {'gemini-proxy'}),
+            ('ops/agy_cli_adapter.py', {'antigravity'}),
+        ):
+            with self.subTest(path=path):
+                result = feature_guard.classify_deploy_targets([path])
+                self.assertEqual(set(result['harness_services']), workers)
+                self.assertTrue(result['needs_app_rollout'])
+
     def test_worker_origin_validation(self):
         for origin in ('http://127.0.0.1:8781', 'http://pa-harness-codex:8781'):
             with self.subTest(origin=origin):
@@ -198,6 +209,78 @@ class TestStandaloneMoaRunner(unittest.TestCase):
             with redirect_stderr(StringIO()):
                 daemon.run_forever(stop_event=stop)
         self.assertEqual(backend.mock_calls, [call.recover_stale(), call.recover_stale(), call.claim_next()])
+
+    def test_runner_revisits_fresh_orphan_after_restart_and_honors_live_lease(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import Mock, patch
+
+        elapsed = 0
+
+        def utc_now():
+            return (datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=elapsed)).isoformat()
+
+        store = Store(':memory:')
+        self.addCleanup(store.close)
+        with patch('server.store.now_iso', utc_now), patch.object(moa_runner.time, 'monotonic', lambda: elapsed):
+            orphan = store.create_moa_job('first', 'cli', 'Previous request')[0]
+            store.claim_next_moa_job()
+            pending = store.create_moa_job('second', 'cli', 'Next request')[0]
+            backend = Mock()
+
+            def recover(*, stale_only=True):
+                return store.recover_stale_moa_jobs(caller_role='runner', min_age_seconds=360 if stale_only else None)
+
+            backend.recover_stale.side_effect = recover
+            backend.claim_next.side_effect = store.claim_next_moa_job
+            backend.get_moa_job.side_effect = store.get_moa_job_for_runner
+            backend.update_moa_job.side_effect = lambda job_id, **kw: store.update_moa_job(job_id, caller_role='runner', **kw)
+            stop = threading.Event()
+
+            def advance(_):
+                nonlocal elapsed
+                elapsed += 60
+                self.assertLessEqual(elapsed, 360)
+
+            def execute(job, *, check_cancelled, on_progress):
+                nonlocal elapsed
+                self.assertEqual(job['id'], pending['id'])
+                for _ in range(7):
+                    elapsed += 60
+                    check_cancelled()
+                    self.assertEqual(recover(stale_only=True), [])
+                stop.set()
+                return {'final_reply': 'Complete'}
+
+            with tempfile.TemporaryDirectory() as tmp, patch.object(stop, 'wait', advance), patch.object(moa_runner.signal, 'signal'):
+                daemon = moa_runner.MoaRunnerDaemon(backend, state_dir=tmp, moa_executor=execute)
+                daemon.run_forever(stop_event=stop)
+            self.assertGreater(backend.recover_stale.call_count, 1)
+            self.assertEqual(store.get_moa_job(orphan['id'])['status'], 'failed')
+            self.assertEqual(store.get_moa_job(pending['id'])['status'], 'done')
+
+    def test_admin_runner_uses_safe_recovery_and_stops_after_forced_recovery(self):
+        from unittest.mock import patch
+
+        client = moa_runner.MoaBackendClient('http://localhost', token='test')
+        with patch.object(client, '_request', return_value={'recovered': []}) as request:
+            client.recover_stale()
+            request.assert_called_once_with('POST', '/api/moa-runner/recover', {'stale_only': True})
+            client.recover_stale(stale_only=False)
+            request.assert_called_with('POST', '/api/moa-runner/recover', {})
+
+        store = Store(':memory:')
+        self.addCleanup(store.close)
+        store.create_moa_job('first', 'cli', 'Previous request')
+        job = store.claim_next_moa_job()
+
+        def execute(job, *, check_cancelled, on_progress):
+            self.assertEqual(store.recover_stale_moa_jobs(caller_role='admin'), [job['id']])
+            check_cancelled()
+            self.fail('Worker continued after administrator revoked its lease')
+
+        result = moa_runner.execute_moa_job(store, job, moa_executor=execute)
+        self.assertEqual(result['status'], 'lease_revoked')
+        self.assertEqual(store.get_moa_job(job['id'])['status'], 'failed')
 
     def test_cancel_arriving_at_terminal_write_is_acknowledged(self):
         from unittest.mock import Mock, patch
@@ -709,6 +792,42 @@ class TestHarnessWorkerMoa(unittest.TestCase):
 
 
 class TestMoaControlPlaneAndRunner(unittest.TestCase):
+    def test_deploy_consumption_requires_prepared_grant_even_on_first_attempt(self):
+        store = Store(':memory:')
+        self.addCleanup(store.close)
+        job, _ = store.create_feature_job('first', 'cli', 'Feature')
+        key = job['id']
+        lease = store.claim_next_feature_job(caller_role='runner')['claim_token']
+        store.update_feature_job(
+            key, caller_role='runner', claim_token=lease, status='awaiting_deploy', pr_number=1,
+            head_sha='a' * 40, pr_url='https://github.com/example/example/pull/1',
+        )
+        store.request_deploy_feature_job(key)
+        with self.assertRaises(PermissionError):
+            store.redeem_feature_deploy_grant(key)
+        self.assertEqual(store.get_feature_job(key)['status'], 'deploy_queued')
+        grant = store.redeem_feature_deploy_grant(key, prepare_only=True)['deploy_grant_id']
+        for _ in range(2):
+            self.assertEqual(store.redeem_feature_deploy_grant(key, pending_grant_id=grant)['status'], 'deploying')
+
+    def test_diagnostic_recovery_preserves_active_lease_and_fences_stale_worker(self):
+        from unittest.mock import patch
+
+        store = Store(':memory:')
+        self.addCleanup(store.close)
+        with patch('server.store.now_iso', return_value='2026-01-01T12:00:00+00:00'):
+            diag, _ = store.create_diag_request()
+            first = store.claim_next_diag_request()['claim_token']
+            self.assertEqual(store.recover_stale_diag_requests(caller_role='runner'), [])
+            self.assertIsNone(store.claim_next_diag_request())
+        with patch('server.store.now_iso', return_value='2026-01-01T12:16:00+00:00'):
+            self.assertEqual(store.recover_stale_diag_requests(caller_role='runner'), [diag['id']])
+            second = store.claim_next_diag_request()['claim_token']
+            with self.assertRaises(PermissionError):
+                store.finish_diag_request(diag['id'], 'late', caller_role='runner', claim_token=first)
+            saved = store.finish_diag_request(diag['id'], 'done', caller_role='runner', claim_token=second)
+            self.assertEqual(saved['result_text'], 'done')
+
     def test_running_job_rejects_tokenless_progress_and_notifications(self):
         store = Store(':memory:')
         self.addCleanup(store.close)

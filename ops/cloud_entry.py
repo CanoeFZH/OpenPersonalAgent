@@ -2,14 +2,26 @@
 import argparse
 import os
 from pathlib import Path
+import sys
 import threading
 
-from server.http_server import Application, MetricsServer, Server
+if __name__ == '__main__' and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from server.http_server import Application, MetricsServer, Server, provision_runner_token
+
+
+def _env_with_fallback(primary, fallback, default):
+    if primary in os.environ and os.environ[primary] != '':
+        return os.environ[primary]
+    if fallback in os.environ and os.environ[fallback] != '':
+        return os.environ[fallback]
+    return default
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('serve', 'pair', 'metrics-token'))
+    parser.add_argument('command', choices=('serve', 'pair', 'metrics-token', 'runner-token'))
     parser.add_argument('--state-dir', type=Path, default=Path('/data/runtime'))
     parser.add_argument('--host', default='0.0.0.0')
     parser.add_argument('--port', type=int, default=8765)
@@ -17,6 +29,11 @@ def main():
     parser.add_argument('--metrics-port', type=int, default=8766)
     args = parser.parse_args()
     os.umask(0o077)
+    if args.command == 'runner-token':
+        rpath, tok, created = provision_runner_token(args.state_dir)
+        action = '已新建' if created else '已校验现有'
+        print(f'隔离 runner 令牌{action}并保存在：{rpath}（0600，长度 {len(tok)}）', flush=True)
+        return
     for name in ('state.sqlite3', 'admin.token'):
         path = args.state_dir / name
         if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
@@ -35,6 +52,11 @@ def main():
             metrics_server = MetricsServer((args.metrics_host, args.metrics_port), app)
             threading.Thread(target=metrics_server.serve_forever, daemon=True).start()
         with Server((args.host, args.port), app) as server:
+            sched_flag = _env_with_fallback('OPA_PROACTIVE_SCHEDULER', 'PA_PROACTIVE_SCHEDULER', '0')
+            if sched_flag == '1':
+                init_delay = float(_env_with_fallback('OPA_PROACTIVE_INITIAL_DELAY', 'PA_PROACTIVE_INITIAL_DELAY', '60'))
+                tick_s = float(_env_with_fallback('OPA_PROACTIVE_TICK_SECONDS', 'PA_PROACTIVE_TICK_SECONDS', '900'))
+                app.proactive.start_scheduler(initial_delay_seconds=init_delay, tick_seconds=tick_s)
             print('个人助手后端已启动。', flush=True)
             server.serve_forever()
     except KeyboardInterrupt:

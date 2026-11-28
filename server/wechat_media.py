@@ -49,8 +49,8 @@ class WechatMedia:
 
     def get_extracted_object(self, request_id):
         """Return completed Stage 1 extracted image object metadata from SQLite, or None."""
-        with self.store.lock:
-            row = self.store.db.execute(
+        with self.store.read_connection() as conn:
+            row = conn.execute(
                 '''SELECT o.request_id, o.fingerprint, o.mode, o.kind, o.object_json, o.route_target, r.analysis
                    FROM wechat_media_objects o
                    JOIN wechat_media_receipts r ON r.request_id = o.request_id

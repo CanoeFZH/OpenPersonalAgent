@@ -8,13 +8,13 @@ from __future__ import annotations
 import ipaddress
 import json
 from pathlib import Path
-import re
 import threading
 import time
 from urllib.parse import urlsplit
 import urllib.error
 import urllib.request
 
+from .service_tokens import read_service_token
 from .telemetry import parse_retry_after, sanitize_label
 
 
@@ -124,16 +124,7 @@ class GeminiAPIClient:
             if not isinstance(cfg, dict):
                 raise ValueError('config not object')
             origin = validate_proxy_origin(cfg.get('origin'))
-            name = Path(cfg['token_file'])
-            if name.is_absolute() or '..' in name.parts or not name.parts or name.name in ('admin.token', 'model.json', 'harnesses.json'):
-                raise ValueError('token path invalid')
-            tok_path = self.directory / name
-            if tok_path.resolve() != tok_path or not tok_path.is_file() or tok_path.stat().st_size > 4096:
-                raise ValueError('token file invalid')
-            token = tok_path.read_text(encoding='utf-8').strip()
-            if not re.fullmatch(r'[!-~]{16,4096}', token):
-                raise ValueError('token format invalid')
-            return origin, token
+            return origin, read_service_token(self.directory, cfg['token_file'])
         except GeminiAPIClientError:
             raise
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):

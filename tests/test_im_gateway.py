@@ -6,9 +6,13 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
+from pathlib import Path
+import re
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 
@@ -19,6 +23,7 @@ from connectors.sdk import (
     IMGatewayError,
     InboundMessage,
     OpenPersonalAgentClient,
+    resolve_admin_token,
     verify_webhook_signature,
 )
 from connectors.telegram import TelegramBotAPI, TelegramConnector
@@ -133,6 +138,52 @@ class _CustomConnector(IMConnector):
         self.delivered.append((recipient_id, text, reply_to))
 
 
+class TestConnectorCredentials(unittest.TestCase):
+    def test_token_file_selection_and_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            root = Path(tmp)
+            (root / 'admin.token').write_text('legacy')
+            explicit = root / 'service.token'
+            explicit.write_text('explicit\n')
+            self.assertEqual(resolve_admin_token(state_dir=root), 'legacy')
+            self.assertEqual(OpenPersonalAgentClient('http://localhost', token_file=explicit).token, 'explicit')
+            os.environ['OPA_ADMIN_TOKEN_FILE'] = str(explicit)
+            self.assertEqual(resolve_admin_token(state_dir=root), 'explicit')
+            os.environ['OPA_ADMIN_TOKEN'] = 'fallback'
+            link = root / 'link'
+            link.symlink_to(explicit)
+            empty = root / 'empty'
+            empty.write_text('\n')
+            for invalid in (link, empty, root, root / 'missing'):
+                with self.subTest(path=invalid), self.assertRaises(IMGatewayError):
+                    resolve_admin_token(state_dir=root, token_file=invalid)
+            os.environ['OPA_ADMIN_TOKEN_FILE'] = str(root / 'missing')
+            with self.assertRaises(IMGatewayError):
+                resolve_admin_token(state_dir=root)
+
+    def test_compose_isolates_backend_runtime_and_packages_required_ops_modules(self):
+        root = Path(__file__).resolve().parents[1]
+        compose = (root / 'compose.yaml').read_text()
+        for service, credential in (('wechat', 'admin'), ('telegram', 'admin'), ('webhook', 'admin'),
+                                    ('moa-runner', 'runner')):
+            with self.subTest(service=service):
+                block = re.search(rf'^  {service}:\n((?:    [^\n]*\n|\n)*)', compose, re.M).group(1)
+                runtime = '${OPA_DATA_DIR:-./runtime-data}/runtime'
+                sources = re.findall(r'^ +source: (.*)$', block, re.M)
+                self.assertEqual([s for s in sources if s == runtime or s.startswith(runtime + '/')],
+                                 [f'{runtime}/{credential}.token'])
+                target = f'/run/open-personal-agent/{credential}.token'
+                self.assertIn(f'target: {target}\n        read_only: true\n        bind:\n'
+                              '          create_host_path: false', block)
+                self.assertNotIn('target: /data/runtime', block)
+                self.assertIn(f'"{target}"', block)
+        ignore = (root / '.dockerignore').read_text().splitlines()
+        dockerfile = (root / 'Dockerfile').read_text()
+        sources = re.search(r'^COPY (ops/.*?) \./ops/$', dockerfile, re.M).group(1).split()
+        for source in sources:
+            self.assertIn('!' + source, ignore)
+
+
 class TestConnectorOutbox(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -193,6 +244,9 @@ class TestConnectorOutbox(unittest.TestCase):
 class TestIMGatewayAndConnectors(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        receipt_env = patch.dict(os.environ, OPA_OUTBOX_RECEIPT_DIR=str(Path(self.tmp.name) / 'receipts'))
+        receipt_env.start()
+        self.addCleanup(receipt_env.stop)
         self.app = Application(self.tmp.name, demo=True)
         self.server = Server(('127.0.0.1', 0), self.app)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)

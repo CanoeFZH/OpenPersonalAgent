@@ -7,9 +7,12 @@ while preserving strict per-connector single-owner binding and idempotent delive
 """
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import re
+import socket
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -18,12 +21,74 @@ from datetime import datetime
 
 from .agent import NoRedirect, _public_chat_result
 from .store import now_iso, string
+from .web_access import WebError, public_ip
 
 CONNECTOR_ID_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,47}$')
 PLATFORM_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,31}$')
 REQUEST_ID_RE = re.compile(r'^[A-Za-z0-9._:-]{1,128}$')
 VALID_CAPABILITIES = frozenset({'text', 'voice', 'image', 'video', 'file', 'push_outbox', 'webhook'})
 DEFAULT_CAPABILITIES = ('text', 'push_outbox')
+SYSTEM_PROACTIVE_CHANNELS = frozenset({'', 'watch', 'proactive', 'dashboard', 'debug', 'web'})
+_LOOPBACK_HOSTS = frozenset({'localhost', '127.0.0.1', '::1'})
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Connect TCP to a pre-validated IP while verifying TLS SNI/certificate against the original host."""
+
+    def __init__(self, pinned_ip, sni_host, port, *, timeout=10.0, context=None):
+        super().__init__(sni_host, port=port, timeout=timeout, context=context)
+        self._pinned_ip = pinned_ip
+        self._sni_host = sni_host
+
+    def connect(self):
+        raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._sni_host)
+        except Exception:
+            raw_sock.close()
+            raise
+
+
+def _resolve_and_validate_webhook_target(url):
+    """Resolve and validate webhook destination at connect time (DNS pinning + explicit loopback exception)."""
+    cleaned = validate_webhook_url(url)
+    if not cleaned:
+        raise ValueError('webhook_url 为空')
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or '').lower()
+    port = parsed.port or (443 if scheme == 'https' else 80)
+    host_header = parsed.netloc
+    path_qs = (parsed.path or '/') + (('?' + parsed.query) if parsed.query else '')
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f'webhook_url 域名解析失败：{exc}') from None
+    if not infos:
+        raise ValueError('webhook_url 未解析到任何地址')
+    is_loopback_host = host in _LOOPBACK_HOSTS
+    if not is_loopback_host:
+        try:
+            is_loopback_host = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            is_loopback_host = False
+    pinned_ip = None
+    for _, _, _, _, sockaddr in infos:
+        ip_str = sockaddr[0]
+        ip = ipaddress.ip_address(ip_str)
+        if is_loopback_host:
+            if not ip.is_loopback:
+                raise ValueError('回环 webhook_url 解析到了非回环地址，已拒绝')
+        else:
+            if scheme != 'https':
+                raise ValueError('非回环 webhook_url 必须使用 HTTPS')
+            try:
+                public_ip(ip_str)
+            except WebError:
+                raise ValueError('webhook_url 解析到了非公开地址，已拒绝') from None
+        if pinned_ip is None:
+            pinned_ip = ip_str
+    return scheme, host, port, pinned_ip, host_header, path_qs
 
 
 def _sha256(value):
@@ -80,12 +145,15 @@ def validate_webhook_url(url):
     is_loopback = host == 'localhost'
     try:
         ip = ipaddress.ip_address(host)
-        is_loopback = is_loopback or ip.is_loopback
-        if not is_loopback and (ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast):
-            raise ValueError('webhook_url 不能指向私网、链路本地或保留 IP 地址')
-    except ValueError as exc:
-        if 'webhook_url' in str(exc):
-            raise
+    except ValueError:
+        pass  # Domain names are resolved and checked at dispatch.
+    else:
+        is_loopback = ip.is_loopback
+        if not is_loopback:
+            try:
+                public_ip(host)
+            except WebError:
+                raise ValueError('webhook_url 不能指向非公开 IP 地址') from None
     if parsed.scheme != 'https' and not (parsed.scheme == 'http' and is_loopback):
         raise ValueError('webhook_url 必须使用 HTTPS（本机回环调试允许 HTTP）')
     return cleaned
@@ -176,8 +244,9 @@ class IMGateway:
         )
         return {'connector': self._public_connector(rec)}
 
-    def _public_connector(self, rec):
-        primary = self.resolve_primary_connector()
+    def _public_connector(self, rec, *, primary=None):
+        if primary is None:
+            primary = self.resolve_primary_connector()
         bound = bool(rec.get('bound_sender_id'))
         return {
             'connector_id': rec['connector_id'],
@@ -194,13 +263,13 @@ class IMGateway:
         }
 
     def list_connectors(self):
-        # Ensure legacy wechat binding is always reflected cleanly in the unified connector list.
-        self._sync_legacy_wechat_connector()
-        rows = self.store.list_im_connectors()
-        return {
-            'primary_connector': self.resolve_primary_connector(),
-            'connectors': [self._public_connector(r) for r in rows],
-        }
+        with self.store.read_connection():
+            rows = self.store.list_im_connectors()
+            primary = self.resolve_primary_connector(connectors=rows)
+            return {
+                'primary_connector': primary,
+                'connectors': [self._public_connector(r, primary=primary) for r in rows],
+            }
 
     def delete_connector(self, connector_id):
         cid = validate_connector_id(connector_id)
@@ -208,12 +277,15 @@ class IMGateway:
         return {'ok': True, 'connector_id': cid}
 
     def routing_status(self):
-        self._sync_legacy_wechat_connector()
-        return {
-            'configured_primary': self.store.im_primary_connector(),
-            'effective_primary': self.resolve_primary_connector(),
-            'connectors': [self._public_connector(r) for r in self.store.list_im_connectors()],
-        }
+        with self.store.read_connection():
+            rows = self.store.list_im_connectors()
+            configured = self.store.im_primary_connector()
+            effective = self.resolve_primary_connector(connectors=rows, configured=configured)
+            return {
+                'configured_primary': configured,
+                'effective_primary': effective,
+                'connectors': [self._public_connector(r, primary=effective) for r in rows],
+            }
 
     def set_routing(self, payload):
         if not isinstance(payload, dict) or set(payload) != {'primary_connector'}:
@@ -227,41 +299,27 @@ class IMGateway:
             self.store.set_im_primary_connector(cid)
         return self.routing_status()
 
-    def _sync_legacy_wechat_connector(self):
-        legacy_sender = self.app.meta_get('wechat_sender')
-        if not legacy_sender:
-            return
-        existing = self.store.get_im_connector('wechat', required=False)
-        if existing is None:
-            self.store.register_im_connector(
-                'wechat',
-                platform='wechat',
-                display_name='WeChat',
-                capabilities=['text', 'voice', 'image', 'video', 'file', 'push_outbox'],
-            )
-            self.store.bind_im_connector_sender('wechat', legacy_sender, touch_message=False)
-        elif not existing.get('bound_sender_id'):
-            self.store.bind_im_connector_sender('wechat', legacy_sender, touch_message=False)
-
-    def resolve_primary_connector(self):
-        self._sync_legacy_wechat_connector()
-        configured = self.store.im_primary_connector()
-        connectors = self.store.list_im_connectors()
-        eligible = [
-            c for c in connectors
-            if c.get('bound_sender_id') and 'push_outbox' in (c.get('capabilities') or [])
-        ]
-        if configured:
+    def resolve_primary_connector(self, *, connectors=None, configured=None):
+        with self.store.read_connection():
+            if configured is None:
+                configured = self.store.im_primary_connector()
+            if connectors is None:
+                connectors = self.store.list_im_connectors()
+            eligible = [
+                c for c in connectors
+                if c.get('bound_sender_id') and 'push_outbox' in (c.get('capabilities') or [])
+            ]
+            if configured:
+                for c in eligible:
+                    if c['connector_id'] == configured:
+                        return configured
             for c in eligible:
-                if c['connector_id'] == configured:
-                    return configured
-        for c in eligible:
-            if c['connector_id'] == 'wechat':
-                return 'wechat'
-        if eligible:
-            eligible.sort(key=lambda c: c.get('last_message_at') or c.get('updated_at') or '', reverse=True)
-            return eligible[0]['connector_id']
-        return ''
+                if c['connector_id'] == 'wechat':
+                    return 'wechat'
+            if eligible:
+                eligible.sort(key=lambda c: c.get('last_message_at') or c.get('updated_at') or '', reverse=True)
+                return eligible[0]['connector_id']
+            return ''
 
     def receive_message(self, payload):
         """Channel-agnostic inbound message entry point for POST /api/v1/im/messages."""
@@ -327,20 +385,26 @@ class IMGateway:
             if cid == 'wechat':
                 self.app.meta_set('wechat_sender', sender)
                 self.app.meta_set('wechat_last_message_at', now_iso())
+            if not previous:
+                # Persist the first turn with its binding so a restart before chat
+                # cannot reinterpret this message as one from an established owner.
+                self.store.ingest(channel, message_id, text)
 
         bound_before = (previous == sender)
+        standalone_ok = (
+            direct_msg and modality == 'text' and bound_before
+            and not quoted_assistant and not pending_file_import
+        )
         res = self.app.agent.chat(
             text,
             message_id,
             channel=channel,
-            standalone_text=(
-                direct_msg and modality == 'text' and bound_before
-                and not quoted_assistant and not pending_file_import
-            ),
+            standalone_text=standalone_ok,
             input_modality=modality,
-            standalone_voice=(direct_msg and modality == 'voice' and bound_before),
+            standalone_voice=(direct_msg and modality == 'voice' and bound_before and not quoted_assistant),
             case_quote_verified=(quoted_assistant and modality == 'text' and bound_before),
             pending_file_import=(pending_file_import and bound_before),
+            allow_proactive_run=standalone_ok,
         )
         res['connector_id'] = cid
         return res
@@ -468,14 +532,17 @@ class IMGateway:
         return {**res, 'connector_id': cid}
 
     def _target_connector_for_delivery(self, source_channel='', explicit_connector=''):
-        connectors = {c['connector_id']: c for c in self.store.list_im_connectors()}
-        for candidate in (explicit_connector, connector_from_channel(source_channel), self.resolve_primary_connector()):
-            if not candidate:
-                continue
-            c = connectors.get(candidate)
-            if c and c.get('bound_sender_id') and 'push_outbox' in (c.get('capabilities') or []):
-                return c
-        return None
+        with self.store.read_connection():
+            rows = self.store.list_im_connectors()
+            connectors = {c['connector_id']: c for c in rows}
+            primary = self.resolve_primary_connector(connectors=rows)
+            for candidate in (explicit_connector, connector_from_channel(source_channel), primary):
+                if not candidate:
+                    continue
+                c = connectors.get(candidate)
+                if c and c.get('bound_sender_id') and 'push_outbox' in (c.get('capabilities') or []):
+                    return c
+            return None
 
     def _target_connector_for_moa(self, source_channel=''):
         """Strict source-channel affinity for MOA notifications.
@@ -486,29 +553,90 @@ class IMGateway:
         Jobs without an IM source channel (e.g., Web UI) fall back to the primary connector.
         """
         src_cid, src_hash = parse_im_channel(source_channel)
-        connectors = {c['connector_id']: c for c in self.store.list_im_connectors()}
-        if src_cid and src_hash:
-            c = connectors.get(src_cid)
-            if (c and c.get('bound_sender_id')
-                    and 'push_outbox' in (c.get('capabilities') or [])
-                    and _sha256(c['bound_sender_id']) == src_hash):
-                return c
+        with self.store.read_connection():
+            rows = self.store.list_im_connectors()
+            connectors = {c['connector_id']: c for c in rows}
+            if src_cid and src_hash:
+                c = connectors.get(src_cid)
+                if (c and c.get('bound_sender_id')
+                        and 'push_outbox' in (c.get('capabilities') or [])
+                        and _sha256(c['bound_sender_id']) == src_hash):
+                    return c
+                return None
+            primary = self.resolve_primary_connector(connectors=rows)
+            if primary:
+                c = connectors.get(primary)
+                if c and c.get('bound_sender_id') and 'push_outbox' in (c.get('capabilities') or []):
+                    return c
             return None
-        primary = self.resolve_primary_connector()
-        if primary:
-            c = connectors.get(primary)
-            if c and c.get('bound_sender_id') and 'push_outbox' in (c.get('capabilities') or []):
-                return c
-        return None
+
+    def _target_connector_for_proactive(self, source_channel=''):
+        """Strict IM affinity for private proactive actions; primary routing for recognized system origins.
+
+        IM-originated actions (`wechat:<hash>` or `im:<cid>:<hash>`) require the EXACT connector_id,
+        EXACT bound sender SHA-256 hash, and `push_outbox` capability — otherwise return None (hold untouched).
+        System origins (`''`, `'watch'`, `'proactive'`, `'dashboard'`, `'debug'`, `'web'`) route to the
+        current eligible primary connector. Unknown non-system channels fail closed (return None).
+        """
+        raw = (source_channel or '').strip()
+        src_cid, src_hash = parse_im_channel(raw)
+        with self.store.read_connection():
+            rows = self.store.list_im_connectors()
+            connectors = {c['connector_id']: c for c in rows}
+            if src_cid and src_hash:
+                c = connectors.get(src_cid)
+                if (c and c.get('bound_sender_id')
+                        and 'push_outbox' in (c.get('capabilities') or [])
+                        and _sha256(c['bound_sender_id']) == src_hash):
+                    return c
+                return None
+            if raw not in SYSTEM_PROACTIVE_CHANNELS:
+                return None
+            primary = self.resolve_primary_connector(connectors=rows)
+            if primary:
+                c = connectors.get(primary)
+                if c and c.get('bound_sender_id') and 'push_outbox' in (c.get('capabilities') or []):
+                    return c
+            return None
+
+    def _proactive_route_resolver(self, arow, _drow=None):
+        src = ''
+        if arow is not None:
+            src = arow['source_channel'] if isinstance(arow, dict) else arow['source_channel']
+        return self._target_connector_for_proactive(src or '')
+
+    def _target_connector_for_reminder(self, item):
+        return self._target_connector_for_delivery(source_channel=(item or {}).get('source_channel') or '')
+
+    def _routine_source_channel(self, routine):
+        src_msg = self.store.get_message(routine['source_message_id']) if (routine or {}).get('source_message_id') else None
+        return (src_msg or {}).get('channel') or ''
+
+    def _target_connector_for_routine(self, routine):
+        return self._target_connector_for_delivery(self._routine_source_channel(routine))
+
+    def _notification_source_channel(self, delivery):
+        src_type = delivery['source_type']
+        src_id = delivery['source_id']
+        try:
+            if src_type == 'moa_job':
+                return self.store.get_moa_job(src_id).get('channel') or ''
+            if src_type == 'feature_job':
+                return self.store.get_feature_job(src_id).get('channel') or ''
+        except KeyError:
+            pass
+        return ''
+
+    def _target_connector_for_system_notification(self, delivery):
+        channel = self._notification_source_channel(delivery)
+        if delivery['source_type'] == 'moa_job':
+            return self._target_connector_for_moa(channel)
+        return self._target_connector_for_delivery(channel)
 
     def outbox(self, *, connector_id=None):
-        """Return pending proactive deliveries routed to a specific connector (or all bound connectors)."""
-        self._sync_legacy_wechat_connector()
+        """Return pending proactive/reminder/routine/MOA deliveries routed to a connector (or preview all)."""
         self.store.queue_due()
         filter_cid = validate_connector_id(connector_id) if connector_id else None
-
-        queued = self.store.list_outbox('queued')
-        routine_queued = self.store.list_routine_deliveries('queued')
 
         connectors = {c['connector_id']: c for c in self.store.list_im_connectors()}
         has_any_push_target = any(
@@ -516,23 +644,35 @@ class IMGateway:
             for c in connectors.values()
         )
         if not has_any_push_target:
-            sys_queued = self.store.list_system_notifications('queued', limit=1000)
-            for delivery in queued + routine_queued + sys_queued:
-                if delivery.get('source_type') == 'moa_job':
-                    # Pause IM-originated MOA deliveries rather than permanently blocking if connector is offline.
-                    continue
-                self.store.mark_delivery(delivery['id'], 'blocked', '尚未绑定任何支持主动推送的 IM 连接器')
+            with self.store.transaction():
+                # Keep IM-sourced work queued while its connector is offline or has lost
+                # push capability. Dashboard reminders retain their visible no-sender state.
+                if not self.resolve_primary_connector():
+                    unsourced = [
+                        d for d in self.store.list_outbox('queued')
+                        if not connector_from_channel(self.store.get_item(d['item_id'], history=False)['source_channel'])
+                    ]
+                    unsourced.extend(
+                        d for d in self.store.list_routine_deliveries('queued')
+                        if not connector_from_channel(self._routine_source_channel(self.store.get_routine(d['routine_id'])))
+                    )
+                    unsourced.extend(
+                        d for d in self.store.list_system_notifications('queued', limit=1000)
+                        if d['source_type'] != 'moa_job' and not connector_from_channel(self._notification_source_channel(d))
+                    )
+                    for d in unsourced:
+                        self.store.mark_delivery(d['id'], 'blocked', '尚未绑定任何支持主动推送的 IM 连接器')
             self.app.metrics.set_gauge('pa_reminders_due_lag_seconds', 0)
             return {'items': [], 'connector_id': filter_cid or ''}
 
         result = []
         reminder_times = []
 
-        for delivery in queued:
+        for delivery in self.store.list_outbox('queued'):
             item = self.store.get_item(delivery['item_id'])
             if item['status'] not in {'open', 'waiting'} or item['next_followup'] != delivery['scheduled_for']:
                 continue
-            target = self._target_connector_for_delivery(source_channel=item.get('source_channel') or '')
+            target = self._target_connector_for_reminder(item)
             if target is None:
                 continue
             if filter_cid and target['connector_id'] != filter_cid:
@@ -550,12 +690,11 @@ class IMGateway:
             })
             reminder_times.append(delivery['scheduled_for'])
 
-        for delivery in routine_queued:
+        for delivery in self.store.list_routine_deliveries('queued'):
             routine = self.store.get_routine(delivery['routine_id'])
             if not routine['enabled']:
                 continue
-            src_msg = self.store.get_message(routine['source_message_id']) if routine.get('source_message_id') else None
-            target = self._target_connector_for_delivery(source_channel=(src_msg or {}).get('channel') or '')
+            target = self._target_connector_for_routine(routine)
             if target is None:
                 continue
             if filter_cid and target['connector_id'] != filter_cid:
@@ -575,23 +714,7 @@ class IMGateway:
 
         batch_limit = len(result) + 1000
         for delivery in self.store.iter_queued_system_notifications():
-            src_channel = ''
-            is_moa = delivery.get('source_type') == 'moa_job'
-            if is_moa:
-                try:
-                    mj = self.store.get_moa_job(delivery['source_id'])
-                    src_channel = mj.get('channel') or ''
-                except KeyError:
-                    pass
-                target = self._target_connector_for_moa(src_channel)
-            else:
-                if delivery.get('source_type') == 'feature_job':
-                    try:
-                        fj = self.store.get_feature_job(delivery['source_id'])
-                        src_channel = fj.get('channel') or ''
-                    except KeyError:
-                        pass
-                target = self._target_connector_for_delivery(source_channel=src_channel)
+            target = self._target_connector_for_system_notification(delivery)
             if target is None:
                 continue
             if filter_cid and target['connector_id'] != filter_cid:
@@ -611,25 +734,108 @@ class IMGateway:
             if len(result) >= batch_limit:
                 break
 
+        # Proactive Engine & Watch Radar L2 deliveries:
+        # - With connector_id: reserve eligible rows for this connector (non-starving across foreign rows).
+        # - Without connector_id: read-only preview without reserving or mutating state.
+        proactive_items = self.store.list_proactive_deliveries_for_outbox(
+            now=self.app.agent.now(),
+            route_resolver=self._proactive_route_resolver,
+            filter_connector_id=filter_cid,
+            reserve=bool(filter_cid),
+            limit=20,
+        )
+        for p in proactive_items:
+            target = p.get('_route_target')
+            if not target:
+                continue
+            act_kind = p.get('action_kind') or 'proactive'
+            entry = {
+                'id': p['id'],
+                'kind': 'watch_alert' if act_kind == 'watch_alert' else 'proactive',
+                'proactive_kind': act_kind,
+                'action_id': p['action_id'],
+                'connector_id': target['connector_id'],
+                'platform': target['platform'],
+                'recipient_id': target['bound_sender_id'],
+                'text': p['text'],
+                'authorized': bool(filter_cid),
+                'scheduled_for': p.get('scheduled_for') or p['created_at'],
+            }
+            if not filter_cid:
+                entry['preview'] = True
+            result.append(entry)
+
         oldest = min(reminder_times, default=None)
         lag = max(0, time.time() - datetime.fromisoformat(oldest).timestamp()) if oldest else 0
         self.app.metrics.set_gauge('pa_reminders_due_lag_seconds', lag)
         return {'items': result, 'connector_id': filter_cid or ''}
 
     def outbox_item(self, delivery_id, *, connector_id=None):
-        """Revalidate a single pending outbox delivery right before an IM connector sends it."""
+        """Revalidate (and for proact-* with connector_id, atomically authorize) a pending delivery."""
+        if str(delivery_id).startswith('proact-'):
+            filter_cid = validate_connector_id(connector_id) if connector_id else None
+            if filter_cid is None:
+                # Omitted connector_id is strictly a read-only preview (never authorizes or burns quota).
+                drow, arow = self.store.get_proactive_delivery_with_action(delivery_id)
+                if drow is None:
+                    raise KeyError('发送记录不存在')
+                act_kind = (arow or {}).get('kind') or 'proactive'
+                return {
+                    'id': drow['id'],
+                    'kind': 'watch_alert' if act_kind == 'watch_alert' else 'proactive',
+                    'proactive_kind': act_kind,
+                    'action_id': drow['action_id'],
+                    'active': False,
+                    'authorized': False,
+                    'preview': True,
+                    'reason': 'connector_id_required',
+                    'connector_id': '',
+                    'platform': '',
+                    'recipient_id': '',
+                    'text': '',
+                    'attempt_id': '',
+                    'scheduled_for': drow.get('scheduled_for') or drow['created_at'],
+                }
+            auth = self.store.authorize_proactive_delivery(
+                delivery_id,
+                now=self.app.agent.now(),
+                reserve=True,
+                connector_id=filter_cid,
+                route_resolver=self._proactive_route_resolver,
+            )
+            if auth is None:
+                raise KeyError('发送记录不存在')
+            d = auth['delivery']
+            active = bool(auth['active'])
+            target = auth.get('target') if active else None
+            _, arow = self.store.get_proactive_delivery_with_action(delivery_id)
+            act_kind = (arow or {}).get('kind') or 'proactive'
+            return {
+                'id': d['id'],
+                'kind': 'watch_alert' if act_kind == 'watch_alert' else 'proactive',
+                'proactive_kind': act_kind,
+                'action_id': d['action_id'],
+                'active': active,
+                'authorized': active,
+                'reason': auth.get('reason') or '',
+                'connector_id': target['connector_id'] if target else '',
+                'platform': target['platform'] if target else '',
+                'recipient_id': target['bound_sender_id'] if target else '',
+                'text': d['text'] if active else '',
+                'attempt_id': auth.get('attempt_id') or '' if active else '',
+                'scheduled_for': d.get('scheduled_for') or d['created_at'],
+            }
         detail, _ = self._delivery_for_connector(delivery_id, connector_id)
         return detail
 
     def _delivery_for_connector(self, delivery_id, connector_id):
-        """Return the masked public detail and, for the matching connector, the stored state."""
-        self._sync_legacy_wechat_connector()
+        """Return the masked public detail and, for the matching connector, the stored state (pure WAL read)."""
         filter_cid = validate_connector_id(connector_id) if connector_id else None
-        with self.store.lock:
-            row = self.store.db.execute('SELECT * FROM outbox WHERE id=?', (delivery_id,)).fetchone()
+        with self.store.read_connection() as conn:
+            row = conn.execute('SELECT * FROM outbox WHERE id=?', (delivery_id,)).fetchone()
             if row is not None:
                 item = self.store.get_item(row['item_id'])
-                target = self._target_connector_for_delivery(source_channel=item.get('source_channel') or '')
+                target = self._target_connector_for_reminder(item)
                 matched = target is not None and (not filter_cid or target['connector_id'] == filter_cid)
                 active = bool(
                     matched and row['status'] == 'queued'
@@ -644,11 +850,10 @@ class IMGateway:
                     'text': row['text'] if active else '',
                     'scheduled_for': row['scheduled_for'], 'item_id': row['item_id'],
                 }, row['status'] if matched else None
-            rrow = self.store.db.execute('SELECT * FROM routine_deliveries WHERE id=?', (delivery_id,)).fetchone()
+            rrow = conn.execute('SELECT * FROM routine_deliveries WHERE id=?', (delivery_id,)).fetchone()
             if rrow is not None:
                 routine = self.store.get_routine(rrow['routine_id'])
-                src_msg = self.store.get_message(routine['source_message_id']) if routine.get('source_message_id') else None
-                target = self._target_connector_for_delivery(source_channel=(src_msg or {}).get('channel') or '')
+                target = self._target_connector_for_routine(routine)
                 matched = target is not None and (not filter_cid or target['connector_id'] == filter_cid)
                 active = bool(matched and rrow['status'] == 'queued' and routine['enabled'])
                 return {
@@ -659,23 +864,10 @@ class IMGateway:
                     'text': rrow['text'] if active else '',
                     'scheduled_for': rrow['scheduled_for'], 'routine_id': rrow['routine_id'],
                 }, rrow['status'] if matched else None
-            srow = self.store.db.execute('SELECT * FROM system_notifications WHERE id=?', (delivery_id,)).fetchone()
+            srow = conn.execute('SELECT * FROM system_notifications WHERE id=?', (delivery_id,)).fetchone()
             if srow is None:
                 raise KeyError('发送记录不存在')
-            src_channel = ''
-            if srow['source_type'] == 'moa_job':
-                try:
-                    src_channel = self.store.get_moa_job(srow['source_id']).get('channel') or ''
-                except KeyError:
-                    pass
-                target = self._target_connector_for_moa(src_channel)
-            else:
-                if srow['source_type'] == 'feature_job':
-                    try:
-                        src_channel = self.store.get_feature_job(srow['source_id']).get('channel') or ''
-                    except KeyError:
-                        pass
-                target = self._target_connector_for_delivery(source_channel=src_channel)
+            target = self._target_connector_for_system_notification(srow)
             matched = target is not None and (not filter_cid or target['connector_id'] == filter_cid)
             active = bool(matched and srow['status'] == 'queued')
             return {
@@ -689,51 +881,151 @@ class IMGateway:
             }, srow['status'] if matched else None
 
     def ack_outbox(self, delivery_id, payload):
-        if not isinstance(payload, dict) or set(payload) - {'state', 'error', 'connector_id'}:
-            raise ValueError('发送回执仅支持 state、error 与 connector_id 字段')
-        cid = payload.get('connector_id')
+        if not isinstance(payload, dict) or set(payload) - {'state', 'error', 'connector_id', 'attempt_id'}:
+            raise ValueError('发送回执仅支持 state、error、connector_id 与 attempt_id 字段')
+        has_cid = 'connector_id' in payload
+        raw_cid = payload.get('connector_id')
+        if has_cid:
+            if not isinstance(raw_cid, str) or not raw_cid.strip():
+                raise PermissionError('connector_id 不能为空')
+            cid = validate_connector_id(raw_cid)
+        else:
+            cid = None
+        attempt_id = payload.get('attempt_id')
+        if attempt_id is not None:
+            if not isinstance(attempt_id, str) or not attempt_id.strip() or len(attempt_id.strip()) > 64:
+                raise ValueError('attempt_id 格式无效')
+            attempt_id = attempt_id.strip()
         state = payload.get('state')
+
+        if str(delivery_id).startswith('proact-'):
+            if not cid:
+                raise PermissionError('确认主动推送回执必须提供有效的 connector_id')
+            with self.store.transaction():
+                drow, arow = self.store.get_proactive_delivery_with_action(delivery_id)
+                if drow is None:
+                    raise KeyError('发送记录不存在')
+                persisted_cid = drow.get('dispatch_connector_id') or ''
+                if not persisted_cid:
+                    # Pre-dispatch proactive delivery: reject sent/uncertain and require route match for failed/blocked.
+                    if state in ('sent', 'uncertain'):
+                        raise PermissionError(f'推送 {delivery_id} 尚未通过发送前授权，拒绝标记 {state}')
+                    target = self._proactive_route_resolver(arow, drow)
+                    if target is None or target['connector_id'] != cid:
+                        raise PermissionError(f'连接器 {cid} 无权确认发送记录 {delivery_id}')
+                self.store.mark_proactive_delivery(
+                    delivery_id,
+                    state,
+                    error=payload.get('error'),
+                    connector_id=cid,
+                    attempt_id=attempt_id,
+                    require_dispatched=True,
+                )
+            return {'ok': True, 'delivery_id': delivery_id}
+
         with self.store.transaction():
-            if cid is not None and cid != '':
-                cid = validate_connector_id(cid)
+            if cid is not None:
                 detail, stored_state = self._delivery_for_connector(delivery_id, cid)
-                if stored_state is None or (not detail['active'] and stored_state != state):
+                if stored_state is None:
+                    raise PermissionError(f'连接器 {cid} 无权确认发送记录 {delivery_id}')
+                if stored_state == 'queued' and not detail['active'] and stored_state != state:
                     raise PermissionError(f'连接器 {cid} 无权确认发送记录 {delivery_id}')
             self.store.mark_delivery(delivery_id, state, payload.get('error'))
         return {'ok': True, 'delivery_id': delivery_id}
 
+    def _post_webhook_pinned(self, target_info, raw_bytes, headers, *, timeout=10.0):
+        scheme, host, port, pinned_ip, host_header, path_qs = target_info
+        req_headers = {'Host': host_header, **headers}
+        if scheme == 'https':
+            ctx = ssl.create_default_context()
+            conn = _PinnedHTTPSConnection(pinned_ip, host, port, timeout=timeout, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(pinned_ip, port, timeout=timeout)
+        try:
+            conn.request('POST', path_qs, body=raw_bytes, headers=req_headers)
+            resp = conn.getresponse()
+            resp.read(4096)
+            return int(resp.status)
+        finally:
+            conn.close()
+
     def push_webhook_outbox(self, connector_id, *, timeout=10.0):
-        """Optional active push for connectors that registered an HTTPS/loopback webhook_url."""
+        """Active push for connectors with an HTTPS/loopback webhook_url (revalidates & pins target per item)."""
         cid = validate_connector_id(connector_id)
-        conn = self.store.get_im_connector(cid)
-        url = conn.get('webhook_url') or ''
-        if not url:
+        conn_rec = self.store.get_im_connector(cid)
+        if not (conn_rec.get('webhook_url') or ''):
             return {'pushed': 0, 'failed': 0}
-        secret = conn.get('webhook_secret') or ''
         batch = self.outbox(connector_id=cid)['items']
         pushed = 0
         failed = 0
-        opener = urllib.request.build_opener(NoRedirect())
         for item in batch:
-            raw = json.dumps(item, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+            # Re-fetch connector registration & validate resolved IP BEFORE authorizing dispatch!
+            fresh_conn = self.store.get_im_connector(cid, required=False)
+            if not fresh_conn:
+                break
+            url = fresh_conn.get('webhook_url') or ''
+            secret = fresh_conn.get('webhook_secret') or ''
+            if not url:
+                break
+            target_error = None
+            try:
+                target_info = _resolve_and_validate_webhook_target(url)
+            except ValueError as exc:
+                target_error = str(exc)[:180]
+
+            # DNS resolution can outlive a change to the connector registration. Bind
+            # the validated destination and signing key to the same snapshot as dispatch.
+            with self.store.transaction():
+                latest = self.store.get_im_connector(cid, required=False)
+                if not latest or latest['webhook_url'] != url or latest['webhook_secret'] != secret:
+                    continue
+                if target_error is not None:
+                    if not item['id'].startswith('proact-') and self.outbox_item(item['id'], connector_id=cid)['active']:
+                        self.ack_outbox(item['id'], {'state': 'failed', 'error': target_error, 'connector_id': cid})
+                    failed += 1
+                    continue
+                check = self.outbox_item(item['id'], connector_id=cid)
+            if not check.get('active'):
+                continue
+            attempt_id = check.get('attempt_id') or None
+            body_obj = {
+                'id': check['id'],
+                'kind': check.get('kind') or item.get('kind') or 'notification',
+                'connector_id': check['connector_id'],
+                'platform': check['platform'],
+                'recipient_id': check['recipient_id'],
+                'text': check['text'],
+                'authorized': True,
+                'scheduled_for': check.get('scheduled_for') or item.get('scheduled_for') or '',
+            }
+            for opt_key in ('item_id', 'routine_id', 'source_type', 'source_id', 'action_id', 'proactive_kind', 'attempt_id'):
+                if check.get(opt_key):
+                    body_obj[opt_key] = check[opt_key]
+            raw = json.dumps(body_obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
             headers = {
                 'Content-Type': 'application/json; charset=utf-8',
-                'User-Agent': 'OpenPersonalAgent-IMGateway/1.0',
+                'User-Agent': 'OpenPersonalAgent-IMGateway/1.1',
             }
             if secret:
                 sig = hmac.new(secret.encode('utf-8'), raw, hashlib.sha256).hexdigest()
                 headers['X-OPA-Signature'] = 'sha256=' + sig
-            req = urllib.request.Request(url, data=raw, headers=headers, method='POST')
+            ack_base = {'connector_id': cid}
+            if attempt_id:
+                ack_base['attempt_id'] = attempt_id
             try:
-                with opener.open(req, timeout=timeout) as resp:
-                    if 200 <= resp.status < 300:
-                        self.store.mark_delivery(item['id'], 'sent')
-                        pushed += 1
-                    else:
-                        self.store.mark_delivery(item['id'], 'failed', f'Webhook 返回 HTTP {resp.status}')
-                        failed += 1
-            except (urllib.error.URLError, OSError, TimeoutError) as exc:
-                self.store.mark_delivery(item['id'], 'uncertain', f'Webhook 推送异常：{str(exc)[:180]}')
+                status = self._post_webhook_pinned(target_info, raw, headers, timeout=timeout)
+                if 200 <= status < 300:
+                    self.ack_outbox(item['id'], {**ack_base, 'state': 'sent'})
+                    pushed += 1
+                elif 300 <= status < 500:
+                    err = f'Webhook 拒绝重定向（HTTP {status}）' if status < 400 else f'Webhook 拒绝投递（HTTP {status}）'
+                    self.ack_outbox(item['id'], {**ack_base, 'state': 'failed', 'error': err})
+                    failed += 1
+                else:
+                    self.ack_outbox(item['id'], {**ack_base, 'state': 'uncertain', 'error': f'Webhook 服务端错误（HTTP {status}）'})
+                    failed += 1
+            except (http.client.HTTPException, OSError, TimeoutError, ssl.SSLError) as exc:
+                self.ack_outbox(item['id'], {**ack_base, 'state': 'uncertain', 'error': f'Webhook 推送异常：{str(exc)[:180]}'})
                 failed += 1
         return {'pushed': pushed, 'failed': failed}
 
@@ -742,10 +1034,11 @@ class IMGateway:
         """Machine-readable discovery schema for third-party IM connector authors."""
         return {
             'name': 'OpenPersonalAgent IM Gateway API',
-            'version': '1.0',
+            'version': '1.1',
             'base_path': '/api/v1/im',
-            'auth': 'Bearer <admin.token> for connector write/inbound/outbox routes; paired device token allowed for read-only discovery.',
+            'auth': 'Bearer <admin.token> for connector write/inbound/outbox/proactive-run/watch-write routes; paired device token allowed for read-only discovery & status.',
             'capabilities': sorted(VALID_CAPABILITIES),
+            'outbox_kinds': ['reminder', 'routine', 'notification', 'proactive', 'watch_alert'],
             'endpoints': [
                 {'method': 'GET', 'path': '/api/v1/im/schema', 'description': 'Discovery schema for IM connectors'},
                 {'method': 'POST', 'path': '/api/v1/im/connectors/register', 'description': 'Register or update an IM connector'},
@@ -757,14 +1050,30 @@ class IMGateway:
                 {'method': 'POST', 'path': '/api/v1/im/media', 'description': 'Analyze image/video or transcribe voice audio (transcribe|extract|analyze)'},
                 {'method': 'POST', 'path': '/api/v1/im/image-turn', 'description': 'Complete a Stage-2 image + optional caption turn'},
                 {'method': 'POST', 'path': '/api/v1/im/files', 'description': 'Upload an IM document attachment into the shared Material Inbox'},
-                {'method': 'GET', 'path': '/api/v1/im/outbox', 'description': 'Poll pending proactive reminders, routines, and MOA notifications (?connector_id=<id>)'},
-                {'method': 'GET', 'path': '/api/v1/im/outbox/:delivery_id', 'description': 'Revalidate a single pending outbox delivery right before send'},
-                {'method': 'POST', 'path': '/api/v1/im/outbox/:delivery_id/ack', 'description': 'Acknowledge delivery status (sent|failed|blocked|uncertain)'},
+                {'method': 'GET', 'path': '/api/v1/im/outbox', 'description': 'Poll pending reminders, routines, MOA, proactive, and Watch deliveries (?connector_id=<id>; omitted=preview)'},
+                {'method': 'GET', 'path': '/api/v1/im/outbox/:delivery_id', 'description': 'Revalidate & authorize a single pending outbox delivery right before send (?connector_id=<id>)'},
+                {'method': 'POST', 'path': '/api/v1/im/outbox/:delivery_id/ack', 'description': 'Acknowledge delivery status (sent|failed|blocked|uncertain). Authorized proactive deliveries require the connector_id and attempt_id from revalidation.'},
                 {'method': 'POST', 'path': '/api/v1/im/connectors/:connector_id/push', 'description': 'Actively push pending outbox items to a connector webhook_url'},
                 {'method': 'GET', 'path': '/api/v1/im/moa/settings', 'description': 'Read multi-engine MOA settings (enabled, auto_route, mode, engine)'},
                 {'method': 'POST', 'path': '/api/v1/im/moa/settings', 'description': 'Atomically update MOA settings (enabled, auto_route, mode, engine)'},
                 {'method': 'GET', 'path': '/api/v1/im/moa/jobs', 'description': 'List recent MOA multi-agent jobs across all IM channels'},
                 {'method': 'GET', 'path': '/api/v1/im/moa/jobs/:job_id', 'description': 'Inspect full MOA job detail and full synthesized final_reply'},
                 {'method': 'POST', 'path': '/api/v1/im/moa/jobs/:job_id/cancel', 'description': 'Cancel a queued or running MOA job'},
+                {'method': 'GET', 'path': '/api/v1/im/proactive/settings', 'description': 'Read proactive assistant configuration (level, memory_mode, max_l2_per_day, quiet_hours)'},
+                {'method': 'POST', 'path': '/api/v1/im/proactive/settings', 'description': 'Update proactive assistant configuration'},
+                {'method': 'GET', 'path': '/api/v1/im/proactive/state', 'description': 'Inspect proactive status, quota, muted topics, and recent actions'},
+                {'method': 'POST', 'path': '/api/v1/im/proactive/actions/:action_id/confirm', 'description': 'Confirm a draft proactive action (watch_suggest requires admin)'},
+                {'method': 'POST', 'path': '/api/v1/im/proactive/actions/:action_id/dismiss', 'description': 'Dismiss a draft proactive action'},
+                {'method': 'POST', 'path': '/api/v1/im/proactive/actions/:action_id/undo', 'description': 'Undo the automatic memory associated with an action'},
+                {'method': 'POST', 'path': '/api/v1/im/proactive/undo', 'description': 'Idempotently undo an auto-inferred proactive memory'},
+                {'method': 'POST', 'path': '/api/v1/im/proactive/run', 'description': 'Trigger a manual proactive review cycle (admin-only)'},
+                {'method': 'GET', 'path': '/api/v1/im/watch/state', 'description': 'Inspect Watch Radar topics, baselines, editorial readiness, and recent events'},
+                {'method': 'GET', 'path': '/api/v1/im/watch/digest', 'description': 'Read recent Watch Radar digest events (?topic=&limit=)'},
+                {'method': 'POST', 'path': '/api/v1/im/watch/topics', 'description': 'Add a Watch Radar topic preset or custom feed (admin-only)'},
+                {'method': 'DELETE', 'path': '/api/v1/im/watch/topics/:topic_key', 'description': 'Remove a Watch Radar topic and cancel pending alerts (admin-only)'},
+                {'method': 'POST', 'path': '/api/v1/im/watch/topics/:topic_key/mute', 'description': 'Mute a Watch Radar topic for a number of days (admin-only)'},
+                {'method': 'POST', 'path': '/api/v1/im/watch/topics/:topic_key/unmute', 'description': 'Resume a muted Watch Radar topic (admin-only)'},
+                {'method': 'POST', 'path': '/api/v1/im/watch/bootstrap', 'description': 'Run silent baseline sync for Watch topics (async 202 or sync; admin-only)'},
+                {'method': 'POST', 'path': '/api/v1/im/watch/run', 'description': 'Run incremental Watch Radar scan (async 202 or sync; admin-only)'},
             ],
         }

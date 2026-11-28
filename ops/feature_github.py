@@ -22,7 +22,7 @@ class GitHubError(RuntimeError):
 
 def read_token(token_file):
     path = Path(token_file)
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         raise GitHubError(f'未配置 GitHub Fine-Grained PAT（缺少 {path}）')
     token = path.read_text(encoding='utf-8').strip()
     if not token or len(token) < 20 or any(ch.isspace() for ch in token):
@@ -41,6 +41,11 @@ def git_auth_env(token, base_env=None):
     return env
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class GitHubClient:
     def __init__(self, repo, token, *, api_base='https://api.github.com', timeout=25):
         if not isinstance(repo, str) or not REPO_RE.fullmatch(repo):
@@ -51,6 +56,7 @@ class GitHubClient:
         self.token = token.strip()
         self.api_base = api_base.rstrip('/')
         self.timeout = float(timeout)
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
     def _request(self, method, path, body=None):
         url = self.api_base + path
@@ -59,17 +65,17 @@ class GitHubClient:
             'Accept': 'application/vnd.github+json',
             'Authorization': 'Bearer ' + self.token,
             'X-GitHub-Api-Version': '2022-11-28',
-            'User-Agent': 'personal-agent-feature-runner/1.0',
+            'User-Agent': 'open-personal-agent-feature-runner/1.0',
         }
         if data is not None:
             headers['Content-Type'] = 'application/json; charset=utf-8'
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read().decode('utf-8', errors='replace')
+            with self._opener.open(req, timeout=self.timeout) as resp:
+                raw = resp.read(4 * 1024 * 1024).decode('utf-8', errors='replace')
                 return resp.status, (json.loads(raw) if raw.strip() else {})
         except urllib.error.HTTPError as exc:
-            raw = exc.read().decode('utf-8', errors='replace')[:600]
+            raw = exc.read(2400).decode('utf-8', errors='replace')[:600]
             exc.close()
             msg = raw
             try:
@@ -107,14 +113,46 @@ class GitHubClient:
 
     def get_pr(self, pr_number):
         _, doc = self._request('GET', f'/repos/{self.repo}/pulls/{int(pr_number)}')
+        head = doc.get('head') or {}
+        base = doc.get('base') or {}
+        head_repo = (head.get('repo') or {}).get('full_name') or ''
+        base_repo = (base.get('repo') or {}).get('full_name') or ''
         return {
             'number': doc.get('number'),
             'state': doc.get('state'),
             'merged': bool(doc.get('merged')),
-            'head_sha': (doc.get('head') or {}).get('sha') or '',
-            'head_ref': (doc.get('head') or {}).get('ref') or '',
+            'head_sha': head.get('sha') or '',
+            'head_ref': head.get('ref') or '',
+            'head_repo': head_repo,
+            'base_sha': base.get('sha') or '',
+            'base_ref': base.get('ref') or '',
+            'base_repo': base_repo,
+            'merge_commit_sha': doc.get('merge_commit_sha') or '',
             'url': doc.get('html_url') or '',
         }
+
+    def list_pr_files(self, pr_number, *, max_pages=5):
+        files = []
+        for page in range(1, max_pages + 1):
+            _, doc = self._request('GET', f'/repos/{self.repo}/pulls/{int(pr_number)}/files?per_page=100&page={page}')
+            if not isinstance(doc, list):
+                raise GitHubError('GitHub PR 文件列表格式无效')
+            for item in doc:
+                if not isinstance(item, dict) or not isinstance(item.get('filename'), str) or not item['filename']:
+                    raise GitHubError('GitHub PR 文件记录缺少路径')
+                if item.get('status') == 'renamed' and not item.get('previous_filename'):
+                    raise GitHubError('GitHub PR 重命名记录缺少原路径')
+                files.append({
+                    'filename': item['filename'],
+                    'previous_filename': item.get('previous_filename') or '',
+                    'status': item.get('status') or '',
+                    'patch': item.get('patch') or '',
+                })
+            if len(doc) < 100:
+                if not files:
+                    raise GitHubError('GitHub PR 文件列表为空')
+                return files
+        raise GitHubError('GitHub PR 文件列表超过检查上限')
 
     def merge_pr(self, pr_number, *, expected_sha, commit_title):
         _, doc = self._request('PUT', f'/repos/{self.repo}/pulls/{int(pr_number)}/merge', {

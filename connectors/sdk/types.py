@@ -80,7 +80,7 @@ class AgentReply:
 
 @dataclass(frozen=True)
 class OutboxMessage:
-    """Pending proactive message (reminder, routine, or MOA/feature notification)."""
+    """Pending proactive message (reminder, routine, MOA/feature notification, proactive, or Watch alert)."""
     id: str
     kind: str
     connector_id: str
@@ -89,6 +89,9 @@ class OutboxMessage:
     text: str
     scheduled_for: str
     authorized: bool = True
+    attempt_id: str = ''
+    proactive_kind: str = ''
+    action_id: str = ''
     raw: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -102,6 +105,9 @@ class OutboxMessage:
             text=str(data.get('text') or ''),
             scheduled_for=str(data.get('scheduled_for') or ''),
             authorized=bool(data.get('authorized', True)),
+            attempt_id=str(data.get('attempt_id') or ''),
+            proactive_kind=str(data.get('proactive_kind') or ''),
+            action_id=str(data.get('action_id') or ''),
             raw=dict(data),
         )
 
