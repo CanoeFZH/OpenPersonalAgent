@@ -1,0 +1,97 @@
+# Multi-Tenant Deployment Guide (Physical Isolation)
+
+OpenPersonalAgent supports **physical per-tenant isolation** so an operator can host independent personal assistants for trusted friends or family on one HTTPS domain without sharing databases, credentials, model API keys, or host capabilities.
+
+## Isolation Architecture
+
+- **One container + one SQLite database + one runtime directory + one Docker bridge network per tenant**:
+  - Data directory: `<tenants_root>/tenants/<tenant_id>/runtime` (default `~/.open-personal-agent/tenants`, strictly outside the repo and disjoint from the owner's state directory).
+  - Database binding: every tenant database is stamped with `meta.tenant_id = <tenant_id>` (schema `user_version = 4`). Strict read-only preflight checks run **before** `chmod`, token creation, WAL writes, or HTTP listeners — preventing owner/tenant or cross-tenant mount swaps.
+  - Hardened container: `pa-tenant-<tenant_id>` runs as a non-root UID/GID with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, bounded RAM/CPU/PIDs/tmpfs/logs, zero published ports, `--metrics-port 0`, and dedicated bridge `pa-tenant-net-<tenant_id>` (`172.30.<n>.0/24`).
+- **Path-prefix routing on a single domain (`https://<domain>/t/<tenant_id>/...`)**:
+  - The owner's single-tenant routes (`https://<domain>/health`, `https://<domain>/api/*`) and existing `ops/Caddyfile` remain untouched.
+  - `render` writes previews under `<tenants_root>/rendered`. `apply` validates the candidate and publishes `<tenants_root>/generated/Caddyfile` to the gateway's read-only directory mount at `/etc/caddy/generated`. After the initial gateway handover, routine tenant changes use the gateway's Unix admin socket for live reloads.
+  - Pre-normalization raw-URI guards reject `//`, `\`, `%2f`, `%5c`, `%2e`, `%00`, `;`, and dot segments before tenant or owner dispatch, and a terminal `/t(?:/|\?|$)` catch-all prevents bare, unknown, or suspended tenant paths from ever reaching the owner backend.
+- **Strict Tenant Boundary**:
+  - Host-only capabilities (`/feature`, `/moa`, `/harness`, `/feedback`, WeChat/IM gateway, remote metrics) are disabled in tenant mode both at Caddy (404) and pre-body in the tenant backend (403).
+  - Tenants bring their own model provider URL and API key (HTTPS public egress only, with pinned DNS/TLS validation and zero redirects; changing `base_url` requires re-supplying the API key).
+  - `ops/tenants.py`, `ops/https_setup.py`, `ops/compose.https.yaml`, `server/tenant_boundary.py`, and `tests/test_multi_tenant.py` are protected from automated `/feature` edits in `ops/feature_guard.py`.
+
+## Quick Start
+
+1. **Ensure the base HTTPS gateway is configured** (if not already done):
+
+   ```bash
+   python3 ops/https_setup.py configure agent.example.com
+   ```
+
+2. **Create an isolated tenant** (default MCP grant is `chat`; use `--preset assistant` or explicit `--grants` as needed):
+
+   ```bash
+   python3 ops/tenants.py \
+     --owner-state-dir ~/personal-agent-state \
+     create alice \
+     --preset assistant \
+     --image open-personal-agent:local
+   ```
+
+   On Linux, `sudo` can supply the invoking account's positive `SUDO_UID` and `SUDO_GID` as the container identity. For a direct root login, pass `--uid` and `--gid` after the tenant ID. Both values must be positive. The control root and registry belong to the operator, while the bind-mounted `runtime` directory belongs to the configured container identity and has mode `0700`. When switching between shell accounts, pass the same absolute `--tenants-dir` before the subcommand.
+
+3. **Apply tenant containers and reload Caddy**:
+
+   ```bash
+   python3 ops/tenants.py apply --https-env ~/.open-personal-agent/https/https.env
+   ```
+
+4. **Configure the tenant's own model API key** (never pass API keys in CLI arguments; use `--api-key-stdin` or a `0600` file, or let the tenant pair a device and call `POST /t/alice/api/settings/model`):
+
+   ```bash
+   # Option A: Operator sets model via stdin
+   printf '%s' "$TENANT_API_KEY" | python3 ops/tenants.py set-model alice \
+     --base-url https://api.deepseek.com/v1 \
+     --model deepseek-chat \
+     --api-key-stdin
+
+   # Option B: Self-service pairing code (10 min TTL, max 5 attempts)
+   python3 ops/tenants.py pair alice
+   ```
+
+   For a stopped container, `pair alice --offline` runs the local backend with the tenant's registered UID and GID. This requires that account to be able to traverse the host runtime path and read the backend code. For a root-private control tree, start the container with `apply` and use `pair alice`.
+
+5. **Tenant endpoints**:
+   - Health: `GET https://<domain>/t/alice/health`
+   - MCP (Streamable HTTP 2025-03-26): `POST https://<domain>/t/alice/api/v1/mcp` (`Authorization: Bearer <mcp.token>`)
+   - GrokBot / OpenAI-compatible:
+     - `GET https://<domain>/t/alice/api/v1/grokbot/models`
+     - `POST https://<domain>/t/alice/api/v1/grokbot/chat/completions`
+
+## Day-2 Operations
+
+- **Inspect tenants**: `python3 ops/tenants.py list`
+- **Adjust MCP grants**: `python3 ops/tenants.py set-policy alice --grants chat,memory:read,items:read`
+- **Rotate MCP token** (revokes old token hash and live-verifies old rejected / new accepted):
+  `python3 ops/tenants.py --owner-state-dir ~/personal-agent-state rotate-mcp-token alice`
+- **Suspend / resume** (retains all data):
+  `python3 ops/tenants.py suspend alice && python3 ops/tenants.py apply --https-env ...`
+- **Delete & explicit purge**:
+  `python3 ops/tenants.py delete alice && python3 ops/tenants.py apply --https-env ...`
+  `python3 ops/tenants.py purge alice --confirm-purge alice`
+- **Host-side egress firewall (Linux Docker host)**:
+  `python3 ops/tenants.py firewall-rules | sudo bash`
+- **Per-tenant encrypted backup & restore**:
+
+  ```bash
+  python3 ops/cloud_backup.py keygen --key-file ~/tenant-backups/alice/meta/backup.key
+  python3 ops/cloud_backup.py backup \
+    --tenant-id alice \
+    --runtime-dir ~/.open-personal-agent/tenants/tenants/alice/runtime \
+    --backup-dir ~/tenant-backups/alice/archives \
+    --meta-dir ~/tenant-backups/alice/meta \
+    --key-file ~/tenant-backups/alice/meta/backup.key
+
+  python3 ops/cloud_backup.py restore-drill \
+    --archive "$ARCHIVE" --key-file ~/tenant-backups/alice/meta/backup.key \
+    --tenant-id alice --tenant-registry ~/.open-personal-agent/tenants/registry.json
+  ```
+
+  Each archive directory and metadata directory belongs to one tenant. Start a new tenant backup history in fresh directories when the old directories predate this binding. Existing archives can still be restored. For an off-host drill or restore, supply the tenant ID and a current trusted copy of the registry with `--tenant-registry` so the restore checks token revocations. The same options apply to `restore`, which also requires a fresh `--destination`.

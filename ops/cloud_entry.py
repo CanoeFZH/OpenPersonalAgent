@@ -1,5 +1,6 @@
 """Serve a restored cloud installation, or issue a pairing code on demand."""
 import argparse
+import json
 import os
 from pathlib import Path
 import sys
@@ -8,7 +9,15 @@ import threading
 if __name__ == '__main__' and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from server.http_server import Application, MetricsServer, Server, provision_mcp_token, provision_runner_token
+from server.http_server import (
+    Application,
+    MetricsServer,
+    Server,
+    provision_mcp_token,
+    provision_runner_token,
+)
+from server.mcp_server import ALL_GRANTS
+from server.tenant_boundary import preflight_state_dir_tenant, resolve_tenant_runtime_env, validate_tenant_id
 
 
 def _env_with_fallback(primary, fallback, default):
@@ -19,23 +28,67 @@ def _env_with_fallback(primary, fallback, default):
     return default
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('serve', 'pair', 'metrics-token', 'runner-token', 'mcp-token'))
+    parser.add_argument('command', choices=('serve', 'pair', 'metrics-token', 'runner-token', 'mcp-token', 'init-tenant'))
     parser.add_argument('--state-dir', type=Path, default=Path('/data/runtime'))
+    parser.add_argument('--tenant-id', default=None, help='仅 init-tenant 使用：要初始化的租户 ID')
+    parser.add_argument('--grants', default='chat', help='仅 init-tenant 使用：逗号分隔的 MCP 授权范围（默认 chat）')
     parser.add_argument('--host', default='0.0.0.0')
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--metrics-host', default='0.0.0.0')
     parser.add_argument('--metrics-port', type=int, default=8766)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     os.umask(0o077)
+    tenant_mode, expected_tenant_id = resolve_tenant_runtime_env()
+    if args.command == 'init-tenant':
+        tid = validate_tenant_id(args.tenant_id or '')
+        if tenant_mode and expected_tenant_id != tid:
+            parser.exit(1, '待初始化的租户与容器租户身份不匹配。\n')
+        grants = sorted({g.strip() for g in (args.grants or '').split(',') if g.strip()})
+        if not grants or (set(grants) - ALL_GRANTS):
+            parser.exit(2, f'未知的 MCP 授权范围：{sorted(set(grants) - ALL_GRANTS)}\n')
+        sdir = args.state_dir
+        if sdir.is_symlink():
+            parser.exit(1, 'state-dir 不能是符号链接。\n')
+        sdir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if any(sdir.iterdir()):
+            parser.exit(1, 'init-tenant 仅用于初始化全新空租户目录。\n')
+        os.chmod(sdir, 0o700)
+        policy_path = sdir / 'mcp_policy.json'
+        policy_doc = {
+            'grants': grants,
+            'allowed_origins': [],
+            'allow_admin_access': False,
+            'external_model_target': 'default',
+            'max_concurrency': 4,
+        }
+        fd = os.open(str(policy_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(policy_doc, stream, ensure_ascii=False, indent=2)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        app = Application(
+            sdir, demo=True, tenant_id=tid, tenant_mode=True, allow_tenant_bootstrap=True,
+        )
+        try:
+            app.ensure_mcp_token()
+        finally:
+            app.close()
+        print(f'租户 {tid} 运行目录初始化完成：{sdir}', flush=True)
+        return
+    if tenant_mode and args.command in ('runner-token', 'metrics-token'):
+        parser.exit(1, '租户模式禁止签发 runner 或 metrics 令牌。\n')
+    if args.command in ('runner-token', 'mcp-token'):
+        preflight_state_dir_tenant(args.state_dir, expected_tenant_id)
     if args.command == 'runner-token':
         rpath, tok, created = provision_runner_token(args.state_dir)
         action = '已新建' if created else '已校验现有'
         print(f'隔离 runner 令牌{action}并保存在：{rpath}（0600，长度 {len(tok)}）', flush=True)
         return
     if args.command == 'mcp-token':
-        mpath, tok, created = provision_mcp_token(args.state_dir)
+        mpath, tok, created = provision_mcp_token(args.state_dir, tenant_mode=tenant_mode)
         action = '已新建' if created else '已校验现有'
         print(f'隔离 MCP / GrokBot 令牌{action}并保存在：{mpath}（0600，长度 {len(tok)}）', flush=True)
         return
@@ -43,7 +96,12 @@ def main():
         path = args.state_dir / name
         if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
             parser.exit(1, '请先恢复原后端的数据和令牌，再启动云端服务。\n')
-    app = Application(args.state_dir, media_target='deepseekharness-cloud')
+    app = Application(
+        args.state_dir,
+        media_target='deepseekharness-cloud',
+        tenant_id=expected_tenant_id,
+        tenant_mode=tenant_mode,
+    )
     metrics_server = None
     try:
         if args.command == 'pair':
@@ -53,8 +111,9 @@ def main():
             app.ensure_metrics_token()
             print('私有监控只读令牌已保存在：' + str(args.state_dir / 'metrics.token'), flush=True)
             return
-        if args.metrics_port:
-            metrics_server = MetricsServer((args.metrics_host, args.metrics_port), app)
+        effective_metrics_port = 0 if tenant_mode else args.metrics_port
+        if effective_metrics_port:
+            metrics_server = MetricsServer((args.metrics_host, effective_metrics_port), app)
             threading.Thread(target=metrics_server.serve_forever, daemon=True).start()
         with Server((args.host, args.port), app) as server:
             sched_flag = _env_with_fallback('OPA_PROACTIVE_SCHEDULER', 'PA_PROACTIVE_SCHEDULER', '0')

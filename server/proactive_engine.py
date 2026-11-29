@@ -455,16 +455,8 @@ class ProactiveEngine:
                 return None
             return None
 
-        # Only invoke a background-isolated harness target with strict short deadline and NO failover.
+        # Only invoke a background-isolated harness target (or tenant's own pinned model) with strict short deadline and NO failover.
         harnesses_ref = self.harnesses or (getattr(self.agent, 'harnesses', None) if self.agent is not None else None)
-        if harnesses_ref is None:
-            return None
-        try:
-            target, _ = harnesses_ref.active_snapshot()
-        except Exception:
-            return None
-        if not target or target == 'default':
-            return None
         msgs = [
             {
                 'role': 'system',
@@ -475,6 +467,22 @@ class ProactiveEngine:
             },
             {'role': 'user', 'content': json.dumps(public_payload, ensure_ascii=False)},
         ]
+        if harnesses_ref is None:
+            if (self.agent is not None and getattr(self.agent, 'tenant_mode', False)
+                    and self.agent.model_configured()):
+                try:
+                    plan = self.agent._default_model_request(msgs, timeout=14.0)
+                except Exception:
+                    return None
+                if isinstance(plan, dict) and isinstance(plan.get('reply'), str) and plan['reply'].strip():
+                    return plan['reply'].strip()[:500]
+            return None
+        try:
+            target, _ = harnesses_ref.active_snapshot()
+        except Exception:
+            return None
+        if not target or target == 'default':
+            return None
         try:
             plan = harnesses_ref.run(target, msgs, timeout=14.0, priority='background')
         except Exception:
@@ -686,6 +694,7 @@ class ProactiveEngine:
                         novelty=novelty,
                         actionability=actionability,
                         verified_owner_evidence=bool(cand.get('verified_owner')),
+                        l2_delivery_enabled=not getattr(self.agent, 'tenant_mode', False),
                         source_fresh=source_fresh,
                     )
                     dedupe_key = f"research:{cand['topic_key']}:{res['content_hash']}"

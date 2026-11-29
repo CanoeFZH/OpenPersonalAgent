@@ -75,11 +75,17 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def validate_model_url(value):
+def validate_model_url(value, *, allow_loopback_http=True):
     value = string(value, 'base_url', 2000).rstrip('/')
     parsed = urlparse(value)
     if parsed.username or parsed.password or parsed.query or parsed.fragment or not parsed.hostname:
         raise ValueError('模型地址不能包含账号密码、查询参数或片段')
+    if not allow_loopback_http:
+        from .net_security import OutboundNetworkError, validate_outbound_url
+        try:
+            return validate_outbound_url(value, allow_loopback_http=False, label='模型地址')
+        except OutboundNetworkError as exc:
+            raise ValueError(str(exc)) from None
     loopback = parsed.hostname == 'localhost'
     try:
         loopback = loopback or ipaddress.ip_address(parsed.hostname).is_loopback
@@ -272,8 +278,9 @@ def _parse_slash_feedback(text):
 
 
 class Agent:
-    def __init__(self, store, demo=False, now=None, metrics=None):
+    def __init__(self, store, demo=False, now=None, metrics=None, *, tenant_mode=False):
         self.store = store
+        self.tenant_mode = bool(tenant_mode)
         self.lock = threading.RLock()
         self._turn = threading.local()
         self._inflight_lock = threading.Lock()
@@ -282,9 +289,15 @@ class Agent:
         self._external_sem = threading.BoundedSemaphore(4)
         self.metrics = metrics
         self.now = now or (lambda: datetime.now(ZONE))
-        self.base = os.getenv('PA_MODEL_BASE_URL', '').strip().rstrip('/')
-        self.model = os.getenv('PA_MODEL_NAME', '').strip()
-        self.key = os.getenv('PA_MODEL_API_KEY', '').strip()
+        if self.tenant_mode:
+            # Never inherit host operator model credentials into an isolated tenant container.
+            self.base = ''
+            self.model = ''
+            self.key = ''
+        else:
+            self.base = os.getenv('PA_MODEL_BASE_URL', '').strip().rstrip('/')
+            self.model = os.getenv('PA_MODEL_NAME', '').strip()
+            self.key = os.getenv('PA_MODEL_API_KEY', '').strip()
         self.harnesses = None
         self.gemini_api = None
         self.inbox = None
@@ -533,14 +546,18 @@ class Agent:
                 ) from exc
         return self._default_model_request(messages)
 
-    def _default_model_request(self, messages, *, timeout=None, external=False):
-        with self.lock:
-            raw_base, model, key = self.base, self.model, self.key
+    def _default_model_request(self, messages, *, timeout=None, external=False, config_override=None):
+        eff_override = config_override if config_override is not None else getattr(self._turn, 'probe_config_override', None)
+        if eff_override is not None:
+            raw_base, model, key = eff_override
+        else:
+            with self.lock:
+                raw_base, model, key = self.base, self.model, self.key
         if not all([raw_base, model, key]):
             raise ModelError('模型配置不完整，请先填写服务地址、模型名称和 API Key。',
                              stage='backend', kind='proxy_config', upstream_status='none')
         try:
-            base = validate_model_url(raw_base)
+            base = validate_model_url(raw_base, allow_loopback_http=not self.tenant_mode)
         except ValueError as exc:
             raise ModelError(str(exc), stage='backend', kind='invalid_input', upstream_status='none') from exc
         body = {'model': model, 'messages': messages, 'temperature': 0.3,
@@ -551,31 +568,11 @@ class Agent:
             if '/api/v1/grokbot' in base.lower():
                 raise PermissionError('外部对话模型地址禁止回指本机 /api/v1/grokbot 接口')
             headers['X-OPA-Hop'] = '1'
-        req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+        raw_payload = json.dumps(body).encode()
         effective_timeout = 40 if timeout is None else max(1.0, min(40.0, float(timeout)))
         t0 = time.monotonic()
-        try:
-            opener = urllib.request.build_opener(NoRedirect())
-            with opener.open(req, timeout=effective_timeout) as response:
-                raw = response.read(262145)
-                if len(raw) > 262144:
-                    raise ValueError('response too large')
-            content = json.loads(raw)['choices'][0]['message']['content']
-            if not isinstance(content, str):
-                raise ValueError('content must be text')
-            content = re.sub(r'^```(?:json)?\s*|\s*```$', '', content.strip())
-            parsed = json.loads(content)
-            if self.metrics is not None:
-                self.metrics.inc('pa_upstream_attempts_total', {
-                    'provider': 'default', 'model': model, 'role': 'primary', 'status': '200', 'kind': 'ok',
-                })
-                self.metrics.observe('pa_upstream_attempt_duration_seconds', time.monotonic() - t0, {
-                    'provider': 'default', 'model': model, 'role': 'primary',
-                })
-            return parsed
-        except urllib.error.HTTPError as exc:
-            retry_after = telemetry.parse_retry_after(exc.headers.get('Retry-After') if exc.headers else None)
-            code = exc.code
+
+        def _http_status_error(code, retry_after, cause=None):
             if 300 <= code < 400:
                 message, kind = '模型地址发生重定向，已拒绝转发密钥。请填写模型的最终 API 地址。', 'provider_http'
             elif code in (401, 403):
@@ -595,8 +592,51 @@ class Agent:
                 self.metrics.observe('pa_upstream_attempt_duration_seconds', time.monotonic() - t0, {
                     'provider': 'default', 'model': model, 'role': 'primary',
                 })
-            raise ModelError(message, stage='provider', kind=kind, upstream_status=str(code),
-                             http_status=code, retry_after_seconds=retry_after) from exc
+            err = ModelError(message, stage='provider', kind=kind, upstream_status=str(code),
+                             http_status=code, retry_after_seconds=retry_after)
+            if cause is not None:
+                raise err from cause
+            raise err
+
+        try:
+            if self.tenant_mode:
+                from .net_security import OutboundNetworkError, pinned_request, resolve_and_validate_target
+                try:
+                    target_info = resolve_and_validate_target(url, allow_loopback_http=False, label='模型地址')
+                except OutboundNetworkError as exc:
+                    raise ModelError(str(exc), stage='backend', kind='invalid_input', upstream_status='none') from exc
+                status, resp_headers, raw = pinned_request(
+                    target_info, 'POST', body=raw_payload, headers=headers,
+                    timeout=effective_timeout, max_response_bytes=262144, read_body_for_status=200,
+                )
+                if status != 200:
+                    retry_after = telemetry.parse_retry_after(resp_headers.get('retry-after'))
+                    _http_status_error(status, retry_after)
+            else:
+                req = urllib.request.Request(url, data=raw_payload, headers=headers)
+                opener = urllib.request.build_opener(NoRedirect())
+                with opener.open(req, timeout=effective_timeout) as response:
+                    raw = response.read(262145)
+                    if len(raw) > 262144:
+                        raise ValueError('response too large')
+            content = json.loads(raw)['choices'][0]['message']['content']
+            if not isinstance(content, str):
+                raise ValueError('content must be text')
+            content = re.sub(r'^```(?:json)?\s*|\s*```$', '', content.strip())
+            parsed = json.loads(content)
+            if self.metrics is not None:
+                self.metrics.inc('pa_upstream_attempts_total', {
+                    'provider': 'default', 'model': model, 'role': 'primary', 'status': '200', 'kind': 'ok',
+                })
+                self.metrics.observe('pa_upstream_attempt_duration_seconds', time.monotonic() - t0, {
+                    'provider': 'default', 'model': model, 'role': 'primary',
+                })
+            return parsed
+        except ModelError:
+            raise
+        except urllib.error.HTTPError as exc:
+            retry_after = telemetry.parse_retry_after(exc.headers.get('Retry-After') if exc.headers else None)
+            _http_status_error(exc.code, retry_after, cause=exc)
         except TimeoutError as exc:
             if self.metrics is not None:
                 self.metrics.inc('pa_upstream_attempts_total', {
@@ -620,9 +660,15 @@ class Agent:
             raise ModelError('模型连接失败或返回格式不正确，请检查服务地址、网络及模型兼容性。',
                              stage='provider', kind=kind, upstream_status='none') from exc
 
-    def probe(self):
+    def probe(self, *, config_override=None):
+        prompt = [{'role': 'user', 'content': '只返回这个 JSON 对象，不添加任何说明：{"reply":"连接成功","actions":[]}'}]
         send = self._default_model_request if self.harnesses and self.harnesses.active != 'default' else self._request_model
-        result = send([{'role': 'user', 'content': '只返回这个 JSON 对象，不添加任何说明：{"reply":"连接成功","actions":[]}'}])
+        prev_override = getattr(self._turn, 'probe_config_override', None)
+        self._turn.probe_config_override = config_override
+        try:
+            result = send(prompt)
+        finally:
+            self._turn.probe_config_override = prev_override
         if not isinstance(result, dict) or result.get('reply') != '连接成功' or result.get('actions') != []:
             raise ModelError('已收到模型响应，但 JSON 测试未通过，请确认模型支持 JSON 输出。')
         return True
@@ -635,7 +681,7 @@ class Agent:
             with self.lock:
                 if self.web is None:
                     from .web_access import WebAccess
-                    self.web = WebAccess(timeout=10)
+                    self.web = WebAccess(timeout=10, strict_tenant_egress=self.tenant_mode)
                 web = self.web
             result = getattr(web, operation)(argument)
             if not isinstance(result, dict) or result.get('status') not in {'ok', 'error'}:
@@ -895,6 +941,8 @@ class Agent:
             }, True
 
         if tool in ('gemini_analyze', 'gemini_deep_research', 'gemini_generate', 'gemini_create_media'):
+            if self.tenant_mode:
+                return {'tool': tool, 'ok': False, 'error': '当前租户环境未开放 Gemini 工具'}, False
             with self.lock:
                 gapi = self.gemini_api
                 inbox_ref = self.inbox
@@ -1202,7 +1250,8 @@ class Agent:
         selected_memories = personal.select_context_memories(memories, text, max_items=36) if memories else []
         recent_rem = self.store.recent_sent_reminder(within_seconds=1800, now=now) if not item_id else None
         recent_files = self.store.list_channel_objects(channel, raw_id, kind='file', limit=10)
-        recent_cases = self.store.list_feedback(limit=10, channel=channel, cases_only=True) if direct else []
+        recent_cases = (self.store.list_feedback(limit=10, channel=channel, cases_only=True)
+                        if direct and not self.tenant_mode else [])
         ctx = {
             'now': now.isoformat(timespec='seconds'),
             'weekday': WEEKDAYS_ZH[now.weekday()],
@@ -1281,7 +1330,10 @@ class Agent:
 
     def _run_ai_loop(self, context, *, channel, raw_id, allowed_files, allow_failover=True):
         messages = [
-            {'role': 'system', 'content': SYSTEM},
+            {'role': 'system', 'content': SYSTEM + (
+                '\n当前租户环境关闭了反馈收集与 Gemini 扩展工具。请勿提出 capture_case、add_feedback 或 Gemini 工具调用。'
+                if self.tenant_mode else ''
+            )},
             {'role': 'user', 'content': json.dumps(context, ensure_ascii=False)},
         ]
         collected_sources = []
@@ -1389,6 +1441,8 @@ class Agent:
                 raise ValueError('动作格式无效')
             action = dict(raw_action)
             op = action.get('op')
+            if self.tenant_mode and op in ('capture_case', 'add_feedback'):
+                raise ValueError('当前租户环境未开放反馈收集')
             if op == 'create':
                 op = 'create_item'
             elif op == 'update':
@@ -1784,6 +1838,22 @@ class Agent:
             'reply': '你好，当前为离线演示模式。配对并连接 AI 模型后，我会自然理解你的聊天、事项、提醒、例行、记忆、联网查询与文件图片。',
             'actions': [],
         }
+
+    def _commit_control_turn(self, raw, reply, *, modality='text', control_turn='tenant_denied'):
+        mode_snapshot = self.mode
+        with self.store.transaction():
+            existing = self.store.message_result(raw['id'])
+            if existing is not None:
+                if self.metrics is not None:
+                    self.metrics.inc('pa_agent_replays_total')
+                return _public_chat_result(existing, replayed=True)
+            result = {
+                'reply': reply, 'mode': mode_snapshot, 'items': [], 'replayed': False,
+                'control_turn': control_turn, 'modality': modality,
+            }
+            self.store.mark_memory_turn(raw['id'], conversational=0)
+            self.store.finish(raw['id'], result)
+        return _public_chat_result(result)
 
     def _harness_command(self, raw, target, allowed, *, modality='text'):
         change = None
@@ -2636,26 +2706,33 @@ class Agent:
                     allow_proactive_run = allow_proactive_run and verified_owner
 
                     # Infrastructure slash commands work even when the AI model is down.
-                    if self.harnesses and direct:
+                    if direct and self.tenant_mode:
+                        if harnesses.command(text) or _parse_slash_feedback(text) or feature_commands.parse_feature_command(text) or moa_commands.parse_moa_command(text):
+                            return self._commit_control_turn(
+                                raw, '当前隔离租户环境未开放宿主机 Harness、自进化或 MOA 编排命令。',
+                                modality=modality,
+                            )
+                    if not self.tenant_mode and self.harnesses and direct:
                         target = harnesses.command(text)
                         if target:
                             return self._harness_command(raw, target, standalone_allowed, modality=modality)
                     if direct:
-                        slash_fb = _parse_slash_feedback(text)
-                        if slash_fb:
-                            return self._slash_feedback_command(raw, slash_fb, modality=modality)
-                        slash_feat = feature_commands.parse_feature_command(text)
-                        if slash_feat:
-                            return self._slash_feature_command(
-                                raw, slash_feat, channel=channel, allowed=standalone_allowed, modality=modality,
-                            )
-                        slash_moa = moa_commands.parse_moa_command(text)
-                        if slash_moa:
-                            return self._slash_moa_command(
-                                raw, slash_moa, channel=channel,
-                                allowed=(standalone_allowed and not pending_file_import),
-                                modality=modality,
-                            )
+                        if not self.tenant_mode:
+                            slash_fb = _parse_slash_feedback(text)
+                            if slash_fb:
+                                return self._slash_feedback_command(raw, slash_fb, modality=modality)
+                            slash_feat = feature_commands.parse_feature_command(text)
+                            if slash_feat:
+                                return self._slash_feature_command(
+                                    raw, slash_feat, channel=channel, allowed=standalone_allowed, modality=modality,
+                                )
+                            slash_moa = moa_commands.parse_moa_command(text)
+                            if slash_moa:
+                                return self._slash_moa_command(
+                                    raw, slash_moa, channel=channel,
+                                    allowed=(standalone_allowed and not pending_file_import),
+                                    modality=modality,
+                                )
                         slash_pro = proactive_commands.parse_proactive_command(text)
                         if slash_pro:
                             return self._slash_proactive_command(
@@ -2687,7 +2764,7 @@ class Agent:
 
                     self.store.mark_memory_turn(raw['id'], conversational=0)
                     turn_mode = self.mode
-                    if (direct and standalone_allowed and modality == 'text'
+                    if (not self.tenant_mode and direct and standalone_allowed and modality == 'text'
                             and item_id is None and not pending_file_import
                             and turn_mode != 'demo'
                             and self.store.moa_enabled() and self.store.moa_auto_route()
@@ -2835,6 +2912,8 @@ class Agent:
         if int(hop or 0) >= 1:
             raise PermissionError('检测到外部对话递归循环（X-OPA-Hop >= 1），已拒绝')
         clean_target = str(target or 'default').strip().lower()
+        if self.tenant_mode and clean_target != 'default':
+            raise PermissionError('租户外部对话仅支持默认模型')
         if clean_target.startswith('grokbot'):
             raise PermissionError('外部对话目标禁止指向 grokbot Harness，防止递归自调用')
         if clean_target != 'default' and clean_target not in harnesses.TARGETS:
@@ -2879,7 +2958,10 @@ class Agent:
             payload_msgs = [{'role': 'system', 'content': ext_system}, *sanitized]
 
             if clean_target == 'default':
-                plan = self._default_model_request(payload_msgs, timeout=eff_timeout, external=True)
+                plan = self._default_model_request(
+                    payload_msgs, timeout=eff_timeout, external=True,
+                    config_override=(raw_base, model_name, api_key),
+                )
             else:
                 if harnesses_ref is None:
                     raise ValueError('未启用 Harness 路由器')

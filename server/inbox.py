@@ -29,6 +29,9 @@ MAX_DOCX_XML = 4 * 1024 * 1024
 MAX_ZIP_TOTAL = 32 * 1024 * 1024
 PDF_TIMEOUT = 20
 PDF_MEMORY = 512 * 1024 * 1024
+TENANT_PDF_MEMORY = 192 * 1024 * 1024
+TENANT_MAX_INBOX_BYTES = 64 * 1024 * 1024
+TENANT_MAX_INBOX_FILES = 200
 PDF_CONTENT = 16 * 1024 * 1024
 PDF_TOTAL_CONTENT = 32 * 1024 * 1024
 MAX_PDF_PAGES = 100
@@ -108,9 +111,12 @@ def extract_docx(data):
 def pdf_worker(path):
     # Apply resource limits before loading a parser or reading PDF objects.
     try:
+        raw_limit = os.environ.get('PA_PDF_MEMORY', '')
+        mem_cap = int(raw_limit) if raw_limit.isdigit() else PDF_MEMORY
+        mem_cap = max(64 * 1024 * 1024, min(mem_cap, PDF_MEMORY))
         import resource
         try:
-            resource.setrlimit(resource.RLIMIT_AS, (PDF_MEMORY, PDF_MEMORY))
+            resource.setrlimit(resource.RLIMIT_AS, (mem_cap, mem_cap))
         except (ValueError, OSError):
             if sys.platform != 'darwin':
                 raise
@@ -171,12 +177,13 @@ def pdf_worker(path):
         return parse_failure('error', '无法安全读取此 PDF，可能损坏、超过资源限制或不支持；原文件已保存。')
 
 
-def extract_pdf(path):
+def extract_pdf(path, *, memory_limit=PDF_MEMORY):
     process = None
+    mem_cap = max(64 * 1024 * 1024, min(int(memory_limit), PDF_MEMORY))
     try:
         process = subprocess.Popen([sys.executable, '-I', '-B', str(Path(__file__).resolve()), '--pdf-worker', str(path)],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            close_fds=True, cwd=str(path.parent), env={'PATH': os.defpath, 'PYTHONIOENCODING': 'utf-8'})
+            close_fds=True, cwd=str(path.parent), env={'PATH': os.defpath, 'PYTHONIOENCODING': 'utf-8', 'PA_PDF_MEMORY': str(mem_cap)})
         deadline = time.monotonic() + PDF_TIMEOUT
         while True:
             remaining = deadline - time.monotonic()
@@ -193,7 +200,7 @@ def extract_pdf(path):
                         timeout=1, check=False)
                     if process.poll() is None:
                         rss = int(usage.stdout.strip()) * 1024
-                        if rss > PDF_MEMORY:
+                        if rss > mem_cap:
                             raise MemoryError('PDF RSS budget exceeded')
         if process.returncode != 0 or len(output) > 300000:
             return parse_failure('error', 'PDF 解析进程未完成或达到资源限制；原文件已保存。')
@@ -204,7 +211,7 @@ def extract_pdf(path):
     except subprocess.TimeoutExpired:
         return parse_failure('error', 'PDF 解析超过时间上限；原文件已保存，可换较小文件重试。')
     except MemoryError:
-        return parse_failure('error', 'PDF 解析超过512 MiB内存上限；原文件已保存。')
+        return parse_failure('error', f'PDF 解析超过{mem_cap // (1024 * 1024)} MiB内存上限；原文件已保存。')
     except (OSError, ValueError, TypeError):
         return parse_failure('error', '无法启动或监控受限 PDF 解析；原文件已保存。')
     finally:
@@ -212,10 +219,10 @@ def extract_pdf(path):
             process.kill(); process.communicate()
 
 
-def extract_file(path, filename):
+def extract_file(path, filename, *, pdf_memory_limit=PDF_MEMORY):
     suffix = Path(filename).suffix.lower()
     if suffix == '.pdf':
-        return extract_pdf(path)
+        return extract_pdf(path, memory_limit=pdf_memory_limit)
     if suffix == '.docx':
         return extract_docx(path.read_bytes())
     if suffix in TEXT_SUFFIXES:
@@ -276,6 +283,8 @@ class Inbox:
         self.app = app
         self.store = app.store
         self.files = app.state_dir / 'inbox-files'
+        if self.files.is_symlink():
+            raise ValueError('inbox-files 不能是符号链接')
         self.files.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.files.chmod(0o700)
         self.upload_lock = threading.Lock()
@@ -425,7 +434,8 @@ class Inbox:
     def upload(self, payload, *, role='admin'):
         from .store import string
         allowed_fields = {'request_id', 'source', 'text', 'title', 'file'}
-        if role == 'admin':
+        tenant_mode = getattr(self.app, 'tenant_mode', False)
+        if role == 'admin' and not tenant_mode:
             allowed_fields = allowed_fields | {'bridge_context'}
         if set(payload) - allowed_fields:
             raise ValueError('收集请求包含不支持的字段')
@@ -479,7 +489,10 @@ class Inbox:
 
         # Only requests for this exact upload share its receipt deadline. Other uploads and
         # interactive work may proceed while the original caller waits for the model.
-        with self.store.acquire_dispatch_lock('inbox_upload', request_id):
+        # Tenant uploads share one cross-process lock. This keeps quota admission
+        # atomic with the subsequent archive and bounds the number of lock files.
+        lock_key = 'tenant-quota' if tenant_mode else request_id
+        with self.store.acquire_dispatch_lock('inbox_upload', lock_key):
             entry_id, replayed = self._archive_upload(
                 request_id, fingerprint, title, source, filename, content_type, data, text, bridge_ctx,
             )
@@ -494,6 +507,29 @@ class Inbox:
                 if unfinished:
                     self._run_quick_summary_bounded(entry_id, bridge_ctx['wait_summary_seconds'])
             return {'entry': self.get(entry_id), 'replayed': replayed}
+
+    def _check_tenant_quota(self, incoming_bytes):
+        # An interrupted upload can leave the original or staging file on disk
+        # before SQLite commits its receipt. Charge it until it is recovered.
+        with self.store.read_connection() as conn:
+            entries = conn.execute(
+                'SELECT private_file, size FROM inbox_entries LIMIT ?', (TENANT_MAX_INBOX_FILES,),
+            ).fetchall()
+        recorded = {row['private_file']: row['size'] for row in entries}
+        count = len(entries)
+        total = incoming_bytes + sum(row['size'] for row in entries)
+        with os.scandir(self.files) as files:
+            for item in files:
+                if count >= TENANT_MAX_INBOX_FILES or total > TENANT_MAX_INBOX_BYTES:
+                    break
+                if not item.is_file(follow_symlinks=False):
+                    raise ValueError('租户收件箱包含非普通文件')
+                size = item.stat(follow_symlinks=False).st_size
+                if item.name not in recorded:
+                    count += 1
+                total += max(0, size - recorded.get(item.name, 0))
+        if count >= TENANT_MAX_INBOX_FILES or total > TENANT_MAX_INBOX_BYTES:
+            raise OverflowError('租户收件箱存储配额已满（最多 200 份文件或 64 MiB）')
 
     def _archive_upload(self, request_id, fingerprint, title, source, filename, content_type,
                         data, text, bridge_ctx):
@@ -511,6 +547,8 @@ class Inbox:
                     if old['fingerprint'] != fingerprint:
                         raise ValueError('相同 request_id 不能用于不同资料')
                     return old['id'], True
+            if getattr(self.app, 'tenant_mode', False):
+                self._check_tenant_quota(len(data))
             mode_snapshot = self.app.agent.mode
             model_ready = bool(mode_snapshot == 'model' and self.app.agent.model_configured())
             new_entry_id = uid()
@@ -523,7 +561,12 @@ class Inbox:
                 os.chmod(temporary, 0o600)
                 os.replace(temporary, target)
                 try:
-                    parsed = extracted(text, '已保存导入文本。') if filename is None else extract_file(target, filename)
+                    if filename is None:
+                        parsed = extracted(text, '已保存导入文本。')
+                    elif getattr(self.app, 'tenant_mode', False):
+                        parsed = extract_file(target, filename, pdf_memory_limit=TENANT_PDF_MEMORY)
+                    else:
+                        parsed = extract_file(target, filename)
                 except Exception:
                     # An unsupported parser edge case must not discard a received original.
                     parsed = parse_failure('error', '提取过程未完成；原文件已保存，可以稍后重试或换一种格式。')

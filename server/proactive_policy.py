@@ -280,6 +280,7 @@ def evaluate_l2_gate(
     verified_owner_evidence,
     source_fresh=True,
     allow_downgrade_to_l1=True,
+    l2_delivery_enabled=True,
 ):
     """Run all deterministic anti-annoyance gates for a candidate L2 push.
 
@@ -333,4 +334,6 @@ def evaluate_l2_gate(
         if 0 <= active_elapsed < ACTIVE_CHAT_DEFERRAL_SECONDS:
             return {'decision': 'defer_l1' if allow_downgrade_to_l1 else 'defer_later', 'reason': 'active_chat_deferral'}
 
+    if not l2_delivery_enabled:
+        return {'decision': 'defer_l1' if allow_downgrade_to_l1 else 'suppress', 'reason': 'no_delivery_route'}
     return {'decision': 'allow_l2', 'reason': 'eligible'}

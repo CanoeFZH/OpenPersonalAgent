@@ -38,6 +38,12 @@ from .im_gateway import IMGateway
 from .mcp_server import MAX_MCP_BODY, McpServer, load_mcp_policy, parse_config_json
 from .grokbot_compat import GrokBotCompatHandler, MAX_COMPAT_BODY, openai_error
 from .media_payload import MAX_MEDIA_BODY
+from .tenant_boundary import (
+    is_tenant_route_allowed,
+    preflight_state_dir_tenant,
+    resolve_tenant_runtime_env,
+    validate_tenant_id,
+)
 from .telemetry import (
     MetricsRegistry,
     normalize_route,
@@ -125,8 +131,13 @@ def _read_optional_service_config(path, limit):
         os.close(fd)
 
 
-def _referenced_service_tokens(state_dir, role_file):
+def _referenced_service_tokens(state_dir, role_file, *, tenant_mode=False):
     directory = Path(state_dir).resolve()
+    if tenant_mode:
+        for forbidden in ('harnesses.json', 'gemini_api.json'):
+            if os.path.lexists(directory / forbidden):
+                raise ValueError(f'租户模式禁止存在宿主服务配置文件 {forbidden}')
+        return set()
     harnesses = _read_optional_service_config(directory / 'harnesses.json', 256 * 1024)
     gemini = _read_optional_service_config(directory / 'gemini_api.json', 64 * 1024)
     specs = []
@@ -168,7 +179,7 @@ def _paired_device_uses_token(state_dir, token):
         return bool(db.execute('SELECT 1 FROM devices WHERE token_hash=?', (digest(token),)).fetchone())
 
 
-def _collect_other_tokens(state_dir, exclude_name):
+def _collect_other_tokens(state_dir, exclude_name, *, tenant_mode=False):
     sdir = Path(state_dir)
     others = set()
     for name in ('admin.token', 'metrics.token', 'runner.token', 'mcp.token'):
@@ -181,18 +192,32 @@ def _collect_other_tokens(state_dir, exclude_name):
             if not path.is_file():
                 raise ValueError(f'{name} 必须是普通文件')
             others.add(path.read_text(encoding='utf-8').strip())
-    others.update(_referenced_service_tokens(sdir, exclude_name))
+    others.update(_referenced_service_tokens(sdir, exclude_name, tenant_mode=tenant_mode))
     return others
 
 
-def _provision_scoped_role_token(state_dir, filename):
+def _fsync_directory(path):
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _provision_scoped_role_token(state_dir, filename, *, extra_forbidden_tokens=(), tenant_mode=False):
     sdir = Path(state_dir)
     if sdir.is_symlink() or not sdir.is_dir():
         raise ValueError('state_dir 不存在或为符号链接')
     sdir.chmod(0o700)
-    other_tokens = _collect_other_tokens(sdir, filename)
+    other_tokens = _collect_other_tokens(sdir, filename, tenant_mode=tenant_mode)
+    other_tokens.update(tok.strip() for tok in extra_forbidden_tokens if isinstance(tok, str) and tok.strip())
     tpath = sdir / filename
-    for _ in range(8):
+    for _ in range(16):
         existing = _read_strict_role_token(tpath, filename)
         if existing is not None:
             if existing in other_tokens or _paired_device_uses_token(sdir, existing):
@@ -210,41 +235,118 @@ def _provision_scoped_role_token(state_dir, filename):
                 os.link(tmp.name, tpath)
             except FileExistsError:
                 continue
+            _fsync_directory(sdir)
             return tpath, candidate, True
     raise RuntimeError(f'无法生成唯一 {filename}')
 
 
 def provision_runner_token(state_dir):
     """Provision only runtime/runner.token, without creating or migrating a database."""
+    preflight_state_dir_tenant(state_dir, None)
     return _provision_scoped_role_token(state_dir, 'runner.token')
 
 
-def provision_mcp_token(state_dir):
+def provision_mcp_token(state_dir, *, extra_forbidden_tokens=(), tenant_mode=False):
     """Provision only runtime/mcp.token, without creating or migrating a database."""
-    return _provision_scoped_role_token(state_dir, 'mcp.token')
+    return _provision_scoped_role_token(
+        state_dir, 'mcp.token', extra_forbidden_tokens=extra_forbidden_tokens, tenant_mode=tenant_mode,
+    )
+
+
+def rotate_mcp_token(state_dir, *, extra_forbidden_tokens=(), tenant_mode=False):
+    """Atomically rotate runtime/mcp.token to a brand-new credential distinct from old, role, peer, and device tokens."""
+    sdir = Path(state_dir)
+    if sdir.is_symlink() or not sdir.is_dir():
+        raise ValueError('state_dir 不存在或为符号链接')
+    sdir.chmod(0o700)
+    tpath = sdir / 'mcp.token'
+    if tpath.is_symlink():
+        raise ValueError('mcp.token 不能是符号链接')
+    forbidden = _collect_other_tokens(sdir, 'mcp.token', tenant_mode=tenant_mode)
+    forbidden.update(tok.strip() for tok in extra_forbidden_tokens if isinstance(tok, str) and tok.strip())
+    existing = _read_strict_role_token(tpath, 'mcp.token') if os.path.lexists(tpath) else None
+    if existing:
+        forbidden.add(existing)
+    for _ in range(16):
+        candidate = secrets.token_urlsafe(32)
+        if candidate in forbidden or _paired_device_uses_token(sdir, candidate):
+            continue
+        fd, temporary = tempfile.mkstemp(prefix='.mcp.token-', dir=str(sdir))
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(candidate + '\n')
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, tpath)
+            _fsync_directory(sdir)
+            return tpath, candidate, existing
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+    raise RuntimeError('无法生成新的唯一 mcp.token')
 
 
 class Application:
     def __init__(self, state_dir, demo=False, now=None, *, media_target='deepseekharness-local',
-                 metrics_token=None, runner_token=None, mcp_token=None, proxy_metrics=None):
+                 metrics_token=None, runner_token=None, mcp_token=None, proxy_metrics=None,
+                 tenant_id=None, tenant_mode=None, allow_tenant_bootstrap=False):
+        if tenant_mode is None and tenant_id is None:
+            self.tenant_mode, self.tenant_id = resolve_tenant_runtime_env()
+        else:
+            self.tenant_mode = bool(tenant_mode) or (tenant_id is not None)
+            if self.tenant_mode:
+                if not tenant_id:
+                    raise ValueError('启用租户模式时必须提供合法的 tenant_id')
+                self.tenant_id = validate_tenant_id(tenant_id)
+            else:
+                self.tenant_id = None
         self.state_dir = Path(state_dir)
+        # Strict read-only DB identity preflight BEFORE any mkdir, chmod, token creation, WAL, or migrations.
+        preflight_state_dir_tenant(
+            self.state_dir, self.tenant_id, allow_bootstrap=bool(allow_tenant_bootstrap),
+        )
+        if self.tenant_mode:
+            for name in ('admin.token', 'model.json', 'inbox-files', '.dispatch-locks'):
+                if (self.state_dir / name).is_symlink():
+                    raise ValueError(f'{name} 不能是符号链接')
+            for forbidden_file in ('harnesses.json', 'gemini_api.json', 'runner.token', 'metrics.token'):
+                if os.path.lexists(self.state_dir / forbidden_file):
+                    raise ValueError(f'租户模式禁止存在宿主配置文件或令牌：{forbidden_file}')
+            if runner_token is not None or metrics_token is not None:
+                raise ValueError('租户模式禁止启用 runner_token 或 metrics_token')
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.chmod(0o700)
         token_path = self.state_dir / 'admin.token'
-        try:
-            fd = os.open(str(token_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            pass
+        if self.tenant_mode:
+            if allow_tenant_bootstrap:
+                _, self.admin_token, _ = _provision_scoped_role_token(
+                    self.state_dir, 'admin.token', tenant_mode=True,
+                )
+            else:
+                self.admin_token = _read_strict_role_token(token_path, 'admin.token')
+                if self.admin_token is None:
+                    raise ValueError('租户缺少 admin.token')
         else:
-            with os.fdopen(fd, 'w') as stream:
-                stream.write(secrets.token_urlsafe(32))
-        token_path.chmod(0o600)
-        self.admin_token = token_path.read_text().strip()
-        if len(self.admin_token) < 32:
-            raise ValueError('admin.token 无效，请恢复安全的管理令牌')
-        self.metrics_token = self._load_metrics_token(metrics_token)
-        self.runner_token = self._load_runner_token(runner_token)
-        self.mcp_policy = load_mcp_policy(self.state_dir)
+            if token_path.is_symlink():
+                raise ValueError('admin.token 不能是符号链接')
+            try:
+                fd = os.open(str(token_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                with os.fdopen(fd, 'w') as stream:
+                    stream.write(secrets.token_urlsafe(32))
+            token_path.chmod(0o600)
+            self.admin_token = token_path.read_text().strip()
+            if len(self.admin_token) < 32:
+                raise ValueError('admin.token 无效，请恢复安全的管理令牌')
+        self.metrics_token = None if self.tenant_mode else self._load_metrics_token(metrics_token)
+        self.runner_token = None if self.tenant_mode else self._load_runner_token(runner_token)
+        self.mcp_policy = load_mcp_policy(self.state_dir, ignore_env=self.tenant_mode)
+        if self.tenant_mode and self.mcp_policy.external_model_target != 'default':
+            raise ValueError('租户模式仅支持 external_model_target=default')
         self.mcp_token = self._load_mcp_token(mcp_token)
         self.metrics = MetricsRegistry('backend')
         self._remote_metrics_lock = threading.Lock()
@@ -252,27 +354,36 @@ class Application:
         self._metrics_refresh_ttl = 5.0
         self._metrics_last_refresh = float('-inf')
         self._refresh_in_progress = False
-        self.proxy_metrics = proxy_metrics
+        self.proxy_metrics = None if self.tenant_mode else proxy_metrics
         self._status_cache_lock = threading.Lock()
         self._status_cache_ttl = 5.0
         self._status_cache = None
-        self.store = Store(self.state_dir / 'state.sqlite3', OWNER)
-        self.agent = Agent(self.store, demo=demo, now=now, metrics=self.metrics)
-        self.harnesses = Harnesses(
-            self.state_dir, self.meta_get, self.meta_set,
-            transaction=self.store.transaction,
-            read_connection=self.store.read_connection,
-            on_change=self._clear_status_cache,
+        self.store = Store(
+            self.state_dir / 'state.sqlite3', OWNER,
+            expected_tenant_id=self.tenant_id,
+            allow_tenant_bootstrap=bool(allow_tenant_bootstrap),
         )
-        self.gemini_api = GeminiAPIClient(self.state_dir)
+        self.agent = Agent(self.store, demo=demo, now=now, metrics=self.metrics, tenant_mode=self.tenant_mode)
+        if self.tenant_mode:
+            self.harnesses = None
+            self.gemini_api = None
+        else:
+            self.harnesses = Harnesses(
+                self.state_dir, self.meta_get, self.meta_set,
+                transaction=self.store.transaction,
+                read_connection=self.store.read_connection,
+                on_change=self._clear_status_cache,
+            )
+            self.gemini_api = GeminiAPIClient(self.state_dir)
         self.agent.harnesses = self.harnesses
         self.agent.gemini_api = self.gemini_api
         self.model_verified = False
+        self._model_revision = 0
         self.model_path = self.state_dir / 'model.json'
         if self.model_path.is_file():
             try:
                 saved = json.loads(self.model_path.read_text())
-                self.agent.base = validate_model_url(saved['base_url'])
+                self.agent.base = validate_model_url(saved['base_url'], allow_loopback_http=not self.tenant_mode)
                 self.agent.model = string(saved['model'], 'model', 160)
                 self.agent.key = string(saved['api_key'], 'api_key', 4096)
                 self.agent.mode = 'model'
@@ -297,18 +408,29 @@ class Application:
         self.agent.configure_external_concurrency(self.mcp_policy.max_concurrency)
         self.inbox = Inbox(self)
         self.agent.inbox = self.inbox
-        self.wechat_media = WechatMedia(
-            self.store, self.harnesses, media_target,
-            metrics=self.metrics, agent=self.agent, gemini_api=self.gemini_api,
-        )
-        self.agent.wechat_media = self.wechat_media
-        self.im_gateway = IMGateway(self)
+        if self.tenant_mode:
+            self.wechat_media = None
+            self.agent.wechat_media = None
+            self.im_gateway = None
+            tenant_web = WebAccess(timeout=10, strict_tenant_egress=True)
+            self.agent.web = tenant_web
+            shared_web = tenant_web
+            route_resolver = lambda action, delivery: None
+        else:
+            self.wechat_media = WechatMedia(
+                self.store, self.harnesses, media_target,
+                metrics=self.metrics, agent=self.agent, gemini_api=self.gemini_api,
+            )
+            self.agent.wechat_media = self.wechat_media
+            self.im_gateway = IMGateway(self)
+            shared_web = self.agent.web or WebAccess()
+            route_resolver = self.im_gateway._proactive_route_resolver
         self.mcp_server = McpServer(self, server_version=VERSION)
         self.grokbot_compat = GrokBotCompatHandler(self)
         self.proactive = ProactiveEngine(
             self.store,
             agent=self.agent,
-            web=self.agent.web or WebAccess(),
+            web=shared_web,
             harnesses=self.harnesses,
             now=self.agent.now,
             metrics=self.metrics,
@@ -320,7 +442,8 @@ class Application:
             harnesses=self.harnesses,
             now=self.agent.now,
             metrics=self.metrics,
-            route_resolver=self.im_gateway._proactive_route_resolver,
+            route_resolver=route_resolver,
+            agent=self.agent,
         )
         self.proactive.watch = self.watch
         self.agent.proactive = self.proactive
@@ -350,6 +473,8 @@ class Application:
             raise ValueError(f'{role}.token 与已配对设备令牌冲突')
 
     def ensure_metrics_token(self):
+        if self.tenant_mode:
+            raise ValueError('租户模式禁用 metrics.token')
         if self.metrics_token:
             return self.metrics_token
         path = self.state_dir / 'metrics.token'
@@ -381,6 +506,8 @@ class Application:
         return tok
 
     def ensure_runner_token(self):
+        if self.tenant_mode:
+            raise ValueError('租户模式禁用 runner.token')
         if self.runner_token:
             return self.runner_token
         _, tok, _ = provision_runner_token(self.state_dir)
@@ -391,7 +518,7 @@ class Application:
         path = self.state_dir / 'mcp.token'
         if explicit is None and not os.path.lexists(path):
             return None
-        service_tokens = _referenced_service_tokens(self.state_dir, 'mcp.token')
+        service_tokens = _referenced_service_tokens(self.state_dir, 'mcp.token', tenant_mode=self.tenant_mode)
         if explicit is not None:
             tok = _validate_role_token(str(explicit).strip(), 'mcp.token')
         else:
@@ -411,7 +538,7 @@ class Application:
     def ensure_mcp_token(self):
         if self.mcp_token:
             return self.mcp_token
-        _, tok, _ = provision_mcp_token(self.state_dir)
+        _, tok, _ = provision_mcp_token(self.state_dir, tenant_mode=self.tenant_mode)
         self.mcp_token = self._load_mcp_token(tok)
         return self.mcp_token
 
@@ -423,7 +550,10 @@ class Application:
             self._status_cache = None
 
     def health(self):
-        return {'ok': True, 'mode': self.agent.mode, 'version': VERSION}
+        data = {'ok': True, 'mode': self.agent.mode, 'version': VERSION}
+        if self.tenant_mode:
+            data['tenant_mode'] = True
+        return data
 
     def model_settings(self):
         with self.agent.lock:
@@ -432,6 +562,8 @@ class Application:
                     'verified': self.model_verified}
 
     def select_harness(self, payload):
+        if self.tenant_mode or self.harnesses is None:
+            raise ForbiddenError('当前租户环境未开放宿主 Harness 切换')
         if not isinstance(payload, dict) or set(payload) != {'target'}:
             raise ValueError('请选择一个已知 Harness。')
         target = payload['target']
@@ -464,12 +596,18 @@ class Application:
         if set(payload) - {'base_url', 'model', 'api_key'}:
             raise ValueError('模型配置字段不支持')
         with self.agent.lock:
-            base = validate_model_url(payload.get('base_url', self.agent.base))
+            base = validate_model_url(
+                payload.get('base_url', self.agent.base),
+                allow_loopback_http=not self.tenant_mode,
+            )
             model = string(payload.get('model', self.agent.model), 'model', 160)
             supplied = payload.get('api_key')
             if supplied is not None and not isinstance(supplied, str):
                 raise ValueError('api_key 必须为文本')
-            key = string(supplied, 'api_key', 4096) if supplied and supplied.strip() else self.agent.key
+            supplied_present = bool(supplied and supplied.strip())
+            if self.tenant_mode and self.agent.base and base != self.agent.base and not supplied_present:
+                raise ValueError('修改模型服务地址时必须重新提供 API Key，避免将旧密钥发送至新地址')
+            key = string(supplied, 'api_key', 4096) if supplied_present else self.agent.key
             if not key:
                 raise ValueError('请先填写 API Key')
             if any(c in key for c in '\r\n'):
@@ -480,26 +618,33 @@ class Application:
             self.agent.base, self.agent.model, self.agent.key = base, model, key
             self.agent.mode = 'model'
             self.model_verified = verified
+            if changed:
+                self._model_revision += 1
             return self.model_settings()
 
     def test_model_settings(self):
         with self.agent.lock:
+            rev = self._model_revision
             snapshot = (self.agent.base, self.agent.model, self.agent.key)
             self.model_verified = False
         try:
-            self.agent.probe()
+            self.agent.probe(config_override=snapshot)
         except ModelError:
             with self.agent.lock:
-                if (self.agent.base, self.agent.model, self.agent.key) == snapshot and all(snapshot):
+                if (self._model_revision == rev
+                        and (self.agent.base, self.agent.model, self.agent.key) == snapshot
+                        and all(snapshot)):
                     self.model_verified = False
                     self._persist_model(*snapshot, False)
             raise
         with self.agent.lock:
-            if (self.agent.base, self.agent.model, self.agent.key) == snapshot:
+            if (self._model_revision == rev
+                    and (self.agent.base, self.agent.model, self.agent.key) == snapshot):
                 self.model_verified = True
                 if all(snapshot):
                     self._persist_model(*snapshot, True)
-            return {'ok': True, 'verified': True, 'model': snapshot[1]}
+                return {'ok': True, 'verified': True, 'model': snapshot[1]}
+            return {'ok': True, 'verified': False, 'stale': True, 'model': snapshot[1]}
 
     def close(self):
         if getattr(self, 'proactive', None) is not None:
@@ -534,8 +679,15 @@ class Application:
             else:
                 state['attempts'] += 1
                 if isinstance(code, str) and hmac.compare_digest(digest(code), state['hash']):
-                    token = secrets.token_urlsafe(32)
-                    self.store.db.execute('INSERT INTO devices VALUES (?,?)', (digest(token), now_iso()))
+                    role_tokens = (self.admin_token, self.metrics_token, self.runner_token, self.mcp_token)
+                    for _ in range(16):
+                        token = secrets.token_urlsafe(32)
+                        if token not in role_tokens and self.store.db.execute(
+                            'INSERT OR IGNORE INTO devices VALUES (?,?)', (digest(token), now_iso()),
+                        ).rowcount:
+                            break
+                    else:
+                        raise RuntimeError('无法生成唯一设备令牌')
                     state['used'] = True
                 else:
                     invalid = True
@@ -545,7 +697,7 @@ class Application:
         return {'token': token, 'mode': self.agent.mode, 'timezone': 'Asia/Shanghai'}
 
     def authenticate(self, header):
-        if not header.startswith('Bearer '):
+        if not header.isascii() or not header.startswith('Bearer '):
             raise PermissionError('需要配对后访问')
         token = header[7:]
         if hmac.compare_digest(token, self.admin_token):
@@ -629,10 +781,13 @@ class Application:
                 self._refresh_in_progress = False
 
     def _collect_remote_metrics(self):
-        try:
-            configured = self.harnesses.registry()
-        except HarnessError:
-            configured = None
+        if self.harnesses is None:
+            configured = ()
+        else:
+            try:
+                configured = self.harnesses.registry()
+            except HarnessError:
+                configured = None
         jobs = [(target, lambda t=target: self.harnesses.fetch_metrics(t)) for target in (configured or ())]
         if self.proxy_metrics:
             jobs.append(('gemini_proxy', self._fetch_proxy_metrics))
@@ -692,6 +847,13 @@ class Application:
         return sources
 
     def connection(self):
+        if self.im_gateway is None:
+            return {
+                'wechat_linked': False,
+                'last_message_at': None,
+                'primary_connector': None,
+                'connectors': [],
+            }
         im_info = self.im_gateway.list_connectors()
         return {
             'wechat_linked': bool(self.meta_get('wechat_sender')),
@@ -742,6 +904,21 @@ class Application:
             return {'memories': self.public_memories(), 'memory_enabled': self.store.memory_enabled()}
 
     def state(self):
+        if self.tenant_mode:
+            return {
+                'mode': self.agent.mode,
+                'timezone': 'Asia/Shanghai',
+                'tenant_mode': True,
+                'harnesses_enabled': False,
+                'items': [public_item(i) for i in self.store.list_items()],
+                **self.memory_state(),
+                'feature_dev_enabled': False,
+                'feature_auto_log_check': False,
+                'moa_enabled': False,
+                'moa_auto_route': False,
+                'deliveries': [self.public_delivery(d) for d in self.store.list_outbox()],
+                'connection': self.connection(),
+            }
         return {'mode': self.agent.mode, 'timezone': 'Asia/Shanghai', 'items': [public_item(i) for i in self.store.list_items()],
                 **self.memory_state(), **self.store.feature_dev_config(), **self.store.moa_config(),
                 'deliveries': [self.public_delivery(d) for d in self.store.list_outbox()], 'connection': self.connection()}
@@ -1127,6 +1304,10 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(401, {'error': {'code': 'unauthorized', 'message': '不允许重复的 Authorization 请求头'}})
             return False
         auth_header = auth_headers[0] if auth_headers else ''
+        raw_path = self.requestline.split()[1].partition('?')[0]
+        if self.server.app.tenant_mode and not is_tenant_route_allowed(self.command, raw_path):
+            self.json_response(403, {'error': {'code': 'forbidden', 'message': '当前租户环境未开放该接口'}})
+            return False
         if self.command not in ('GET', 'POST', 'DELETE'):
             if self.server.app.is_runner_header(auth_header):
                 self.json_response(403, {'error': {'code': 'forbidden', 'message': 'runner 令牌无权使用该方法'}})
@@ -2112,7 +2293,10 @@ def main(argv=None):
                         help='可选独立私有观测端口（仅绑定 127.0.0.1，0 表示不启用）')
     parser.add_argument('--demo', action='store_true')
     args = parser.parse_args(argv)
-    app = Application(args.state_dir, demo=args.demo)
+    tenant_mode, tenant_id = resolve_tenant_runtime_env()
+    if tenant_mode and args.command == 'metrics-token':
+        raise SystemExit('租户模式禁用 metrics-token')
+    app = Application(args.state_dir, demo=args.demo, tenant_mode=tenant_mode, tenant_id=tenant_id)
     if args.command == 'metrics-token':
         tok = app.ensure_metrics_token()
         print('私有监控只读令牌已保存在 %s（0600，长度 %d）' % (app.state_dir / 'metrics.token', len(tok)), flush=True)
@@ -2123,10 +2307,11 @@ def main(argv=None):
         app.close(); return
     print('Personal Agent %s | mode=%s | http://%s:%s' % (VERSION, app.agent.mode, args.host, args.port), flush=True)
     metrics_server = None
-    if args.metrics_port:
-        metrics_server = MetricsServer(('127.0.0.1', args.metrics_port), app)
+    effective_metrics_port = 0 if app.tenant_mode else args.metrics_port
+    if effective_metrics_port:
+        metrics_server = MetricsServer(('127.0.0.1', effective_metrics_port), app)
         threading.Thread(target=metrics_server.serve_forever, daemon=True).start()
-        print('私有观测端点：http://127.0.0.1:%s/metrics-ui' % args.metrics_port, flush=True)
+        print('私有观测端点：http://127.0.0.1:%s/metrics-ui' % effective_metrics_port, flush=True)
     server = Server((args.host, args.port), app)
     try:
         server.serve_forever()

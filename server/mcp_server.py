@@ -117,9 +117,9 @@ def parse_config_json(raw: bytes) -> Any:
     return json.loads(raw.decode('utf-8'), parse_constant=_invalid_json_constant, object_pairs_hook=unique_fields)
 
 
-def load_mcp_policy(state_dir: Path, *, env: dict[str, str] | None = None) -> McpPolicy:
+def load_mcp_policy(state_dir: Path, *, env: dict[str, str] | None = None, ignore_env: bool = False) -> McpPolicy:
     """Load optional `runtime/mcp_policy.json` and env overrides (fail-closed on corrupt config)."""
-    src = os.environ if env is None else env
+    src = {} if ignore_env else (os.environ if env is None else env)
     file_doc: dict[str, Any] = {}
     policy_path = Path(state_dir) / 'mcp_policy.json'
     if policy_path.exists() or policy_path.is_symlink():
@@ -457,6 +457,8 @@ class McpServer:
             raise PermissionError(f'缺少必需授权：{grant}')
 
     def _has_human_notification_target(self) -> bool:
+        if getattr(self.app, 'tenant_mode', False):
+            return False
         gateway = getattr(self.app, 'im_gateway', None)
         if gateway is not None:
             return bool(gateway.resolve_primary_connector())

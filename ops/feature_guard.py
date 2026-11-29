@@ -24,13 +24,18 @@ FORBIDDEN_EXACT_FILES = frozenset({
     'ops/cloud_entry.py',
     'ops/cloud_backup.py',
     'ops/Caddyfile',
+    'ops/compose.https.yaml',
+    'ops/https_setup.py',
+    'ops/tenants.py',
     'ops/feature_guard.py',
     'ops/feature_github.py',
     'ops/feature_diag.py',
     'ops/moa_runner.py',
     'ops/pa_diag_wrapper.py',
     'ops/runner_credentials.py',
+    'server/tenant_boundary.py',
     'tests/test_security_and_backup.py',
+    'tests/test_multi_tenant.py',
 })
 
 FORBIDDEN_PREFIXES = (
@@ -75,6 +80,7 @@ APP_ROLLOUT_PREFIXES = ('server/', 'bridge/', 'connectors/', 'web/')
 APP_ROLLOUT_EXACT = frozenset({
     'Dockerfile', 'compose.yaml', 'requirements.txt', '.dockerignore',
     'ops/__init__.py', 'ops/cloud_entry.py', 'ops/cloud_backup.py', 'ops/moa_runner.py',
+    'ops/https_setup.py', 'ops/tenants.py',
     'ops/agy_cli_adapter.py', 'ops/runner_credentials.py', 'ops/feature_diag.py',
     'ops/feature_github.py', 'ops/feature_guard.py', 'ops/pa_diag_wrapper.py',
 })

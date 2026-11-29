@@ -605,6 +605,36 @@ def _verify_owner(db, owner, *, required):
         raise PermissionError('数据目录属于其他账号')
 
 
+def verify_tenant_marker(db, expected_tenant_id, *, allow_bootstrap=False):
+    """Fail-closed check binding SQLite meta.tenant_id against the expected deployment tenant."""
+    from .tenant_boundary import validate_tenant_id
+
+    if expected_tenant_id is not None:
+        expected_tenant_id = validate_tenant_id(expected_tenant_id)
+    has_meta = _table_exists(db, 'meta')
+    row = None
+    if has_meta:
+        if not {'key', 'value'} <= _table_columns(db, 'meta'):
+            raise RuntimeError('数据库架构损坏：meta 缺少 key 或 value 字段')
+        row = db.execute("SELECT value FROM meta WHERE key='tenant_id'").fetchone()
+    if row is not None:
+        try:
+            actual_tid = validate_tenant_id(row['value'])
+        except ValueError as exc:
+            raise PermissionError('数据库的 tenant_id 标识无效') from exc
+        if actual_tid != expected_tenant_id:
+            raise PermissionError('数据库租户标识与运行实例不匹配')
+        return
+
+    if expected_tenant_id is None:
+        return
+
+    cur_ver = int(db.execute('PRAGMA user_version').fetchone()[0])
+    if allow_bootstrap and cur_ver == 0 and not has_meta and not _has_populated_user_data(db):
+        return
+    raise PermissionError(f'拒绝在租户 {expected_tenant_id} 中挂载未标记租户身份的数据库')
+
+
 def verify_current_schema_integrity(db, owner):
     """Require every Store-owned table, column, and partial queue index before accepting the current version."""
     _verify_owner(db, owner, required=True)
@@ -636,13 +666,14 @@ def verify_current_schema_integrity(db, owner):
         raise RuntimeError('数据库架构损坏：缺少系统通知队列索引 system_notifications_queue')
 
 
-def preflight_check(db, owner):
+def preflight_check(db, owner, *, expected_tenant_id=None, allow_tenant_bootstrap=False):
     """Read-only fail-closed check before enabling WAL or executing any writes."""
     cur_ver = int(db.execute('PRAGMA user_version').fetchone()[0])
     if cur_ver < 0:
         raise RuntimeError(f'数据库架构损坏：无效的 user_version {cur_ver}')
     if cur_ver > SCHEMA_VERSION:
         raise RuntimeError(f'数据库架构版本 v{cur_ver} 高于当前程序支持版本 v{SCHEMA_VERSION}，拒绝降级打开')
+    verify_tenant_marker(db, expected_tenant_id, allow_bootstrap=allow_tenant_bootstrap)
     if cur_ver == SCHEMA_VERSION:
         verify_current_schema_integrity(db, owner)
     else:
@@ -651,9 +682,13 @@ def preflight_check(db, owner):
     return cur_ver
 
 
-def run_migrations(db, owner, *, before_version_stamp=None):
-    """Run all pending numbered migrations atomically, checking version & owner before any write."""
-    cur_ver = preflight_check(db, owner)
+def run_migrations(db, owner, *, before_version_stamp=None, expected_tenant_id=None, allow_tenant_bootstrap=False):
+    """Run all pending numbered migrations atomically, checking version, owner & tenant before any write."""
+    cur_ver = preflight_check(
+        db, owner,
+        expected_tenant_id=expected_tenant_id,
+        allow_tenant_bootstrap=allow_tenant_bootstrap,
+    )
 
     for target_ver, _name, fn in MIGRATIONS:
         if cur_ver >= target_ver:
@@ -661,15 +696,22 @@ def run_migrations(db, owner, *, before_version_stamp=None):
         db.execute('BEGIN IMMEDIATE')
         try:
             # A concurrent opener may have completed this step while we waited.
-            cur_ver = preflight_check(db, owner)
+            cur_ver = preflight_check(
+                db, owner,
+                expected_tenant_id=expected_tenant_id,
+                allow_tenant_bootstrap=allow_tenant_bootstrap,
+            )
             if cur_ver >= target_ver:
                 db.execute('ROLLBACK')
                 continue
             fn(db, owner)
+            if target_ver == 1 and expected_tenant_id is not None and allow_tenant_bootstrap:
+                db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('tenant_id', ?)", (expected_tenant_id,))
             if before_version_stamp is not None:
                 before_version_stamp(target_ver, db)
             if target_ver == SCHEMA_VERSION:
                 verify_current_schema_integrity(db, owner)
+                verify_tenant_marker(db, expected_tenant_id, allow_bootstrap=False)
             db.execute(f'PRAGMA user_version = {int(target_ver)}')
             db.execute('COMMIT')
             cur_ver = target_ver

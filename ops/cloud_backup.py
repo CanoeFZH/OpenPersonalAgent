@@ -1309,11 +1309,18 @@ def _compute_inbox_fingerprint(source, title, filename, content_type, data_sha25
     return hashlib.sha256(payload).hexdigest()
 
 
-def _verify_schema(db, table_counts):
-    missing_core = REQUIRED_SCHEMA_COLUMNS.keys() - table_counts.keys()
+_TENANT_OPTIONAL_TABLES = frozenset({'wechat_media_objects', 'wechat_media_receipts'})
+
+
+def _verify_schema(db, table_counts, *, tenant_mode=False):
+    expected_tables = (
+        {k: v for k, v in REQUIRED_SCHEMA_COLUMNS.items() if k not in _TENANT_OPTIONAL_TABLES or k in table_counts}
+        if tenant_mode else REQUIRED_SCHEMA_COLUMNS
+    )
+    missing_core = expected_tables.keys() - table_counts.keys()
     if missing_core:
         raise BackupError(f'SQLite 缺少预期核心表：{sorted(missing_core)[:6]}')
-    for table, required in REQUIRED_SCHEMA_COLUMNS.items():
+    for table, required in expected_tables.items():
         columns = {row['name'] for row in db.execute(f'PRAGMA table_info("{table}")')}
         missing = set(required.split()) - columns
         if missing:
@@ -1462,7 +1469,57 @@ def _verify_runtime_token(root, disk_files, rel, role_tokens):
         raise BackupError('运行配置引用的服务令牌与角色令牌冲突')
 
 
-def _validate_model_json(mcfg):
+TENANT_ID_RE = re.compile(r'^[a-z0-9](?!.*--)[a-z0-9-]{1,30}[a-z0-9]$')
+RESERVED_TENANT_IDS = frozenset({
+    'admin', 'api', 'backend', 'caddy', 'default', 'gateway', 'grafana', 'grokbot',
+    'health', 'im', 'mcp', 'metrics', 'moa', 'owner', 'proxy', 'root', 'runner',
+    'static', 'system', 't', 'tenant', 'tenants', 'v1', 'wechat',
+})
+
+
+def _validate_backup_tenant_id(value):
+    if not isinstance(value, str):
+        raise BackupError('tenant_id 必须为字符串')
+    cleaned = value.strip()
+    if cleaned != value or not TENANT_ID_RE.fullmatch(cleaned) or cleaned in RESERVED_TENANT_IDS:
+        raise BackupError(f'无效的 tenant_id：{value!r}')
+    return cleaned
+
+
+def _check_db_tenant(db, expected_tid):
+    row = db.execute("SELECT value FROM meta WHERE key='tenant_id'").fetchone()
+    db_tid = None if row is None else _validate_backup_tenant_id(row[0])
+    if db_tid != expected_tid:
+        raise BackupError(f'数据库 tenant_id 不匹配（期望 {expected_tid or "主实例"}，实际 {db_tid or "主实例"}）')
+
+
+def _restore_revocations(tenant_id, registry_path, *, required=False):
+    """Use the operator's registry, outside the archive, as the revocation authority."""
+    if tenant_id is None:
+        if registry_path is not None:
+            raise BackupError('--tenant-registry 需要同时指定 --tenant-id')
+        return ()
+    tid = _validate_backup_tenant_id(tenant_id)
+    if registry_path is None:
+        registry_path = Path.home() / '.open-personal-agent' / 'tenants' / 'registry.json'
+        if not os.path.lexists(registry_path):
+            if required:
+                raise BackupError('租户恢复需要当前注册表以核验已吊销的凭据，请提供 --tenant-registry')
+            return None
+    raw = open_strict_private_file(registry_path, max_bytes=512 * 1024, label='租户注册表')
+    try:
+        registry = json.loads(raw)
+        entry = registry['tenants'][tid]
+        revoked = entry['revoked_token_hashes']
+        if (registry['version'] != 1 or entry['id'] != tid or not isinstance(revoked, list)
+                or any(not isinstance(h, str) or not HEX64_RE.fullmatch(h) for h in revoked)):
+            raise ValueError()
+    except (ValueError, KeyError, TypeError) as exc:
+        raise BackupError('无法从租户注册表验证吊销记录') from exc
+    return revoked
+
+
+def _validate_model_json(mcfg, *, tenant_mode=False):
     if not isinstance(mcfg, dict):
         raise BackupError('runtime/model.json 结构无效')
     base = mcfg.get('base_url')
@@ -1479,6 +1536,21 @@ def _validate_model_json(mcfg):
     if (not host or parsed.username or parsed.password or parsed.query or parsed.fragment
             or parsed.scheme not in ('http', 'https')):
         raise BackupError('runtime/model.json 的 base_url 格式无效')
+    if tenant_mode:
+        url = base.strip().rstrip('/')
+        if (parsed.scheme != 'https' or not url.isascii() or not url.isprintable() or ' ' in url
+                or '\\' in url or parsed.port == 0 or host.rstrip('.') == 'localhost'
+                or '/..' in parsed.path or parsed.path.endswith('..') or len(url) > 1024
+                or not re.fullmatch(r'(?:\[[a-fA-F0-9:.]+\]|[A-Za-z0-9._-]+)(?::[0-9]+)?', parsed.netloc)):
+            raise BackupError('租户 runtime/model.json 的 base_url 不是有效的公网 HTTPS 地址')
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            pass  # Domain resolution and pinning occur on the live request, never in an offline drill.
+        else:
+            address = getattr(address, 'ipv4_mapped', None) or address
+            if not address.is_global or address.is_multicast or address.is_reserved or getattr(address, 'is_site_local', False):
+                raise BackupError('租户 runtime/model.json 的 base_url 包含非公网 IP')
     if parsed.scheme == 'http':
         try:
             loopback = ipaddress.ip_address(host).is_loopback
@@ -1586,8 +1658,17 @@ def _read_role_token(path, label):
     return tok
 
 
-def verify_staged_state(stage_dir, *, expected_created_at=None, expected_extracted_files=None):
+def verify_staged_state(
+    stage_dir,
+    *,
+    expected_created_at=None,
+    expected_extracted_files=None,
+    expected_tenant_id=None,
+    revoked_token_hashes=(),
+):
     """Verify full OpenPersonalAgent integrity (39 tables, optional WeChat reconciliation, tokens & blobs)."""
+    expected_tid = _validate_backup_tenant_id(expected_tenant_id) if expected_tenant_id is not None else None
+    revoked_hashes = {str(h).strip().lower() for h in (revoked_token_hashes or ()) if str(h).strip()}
     root = real_dir(stage_dir, '恢复暂存目录')
     manifest_raw, _ = read_regular_bytes(root / MANIFEST_NAME, max_bytes=DEFAULT_MAX_MANIFEST_BYTES)
     try:
@@ -1604,6 +1685,15 @@ def verify_staged_state(stage_dir, *, expected_created_at=None, expected_extract
         or not isinstance(manifest.get('table_counts'), dict)
     ):
         raise BackupError('backup-manifest.json 结构、应用标识或 schema_version 无效')
+    manifest_tid = manifest.get('tenant_id')
+    if manifest_tid is not None:
+        manifest_tid = _validate_backup_tenant_id(manifest_tid)
+    if expected_tid is None:
+        if manifest_tid is not None:
+            raise BackupError(f'主实例恢复/校验拒绝租户归档（manifest tenant_id={manifest_tid}）')
+    else:
+        if manifest_tid != expected_tid:
+            raise BackupError(f'归档 tenant_id 与期望不匹配（期望 {expected_tid}，manifest 为 {manifest_tid or "主实例"}）')
     wechat_present = manifest.get('wechat_present')
     if type(wechat_present) is not bool:
         raise BackupError('backup-manifest.json 缺少严格布尔字段 wechat_present')
@@ -1647,6 +1737,20 @@ def verify_staged_state(stage_dir, *, expected_created_at=None, expected_extract
         if wechat_disk_members:
             raise BackupError(f'manifest 声明 wechat_present=false 但归档包含微信文件：{wechat_disk_members[:4]}')
 
+    if expected_tid is not None:
+        if wechat_scope != 'absent':
+            raise BackupError('租户归档禁止包含微信状态或缓存文件')
+        for required in ('runtime/mcp.token', 'runtime/mcp_policy.json'):
+            if required not in disk_files:
+                raise BackupError(f'租户归档缺少 {required}')
+        forbidden_tenant_files = {
+            'runtime/harnesses.json', 'runtime/gemini_api.json',
+            'runtime/runner.token', 'runtime/metrics.token',
+        }
+        bad_tf = sorted(forbidden_tenant_files & disk_files.keys())
+        if bad_tf:
+            raise BackupError(f'租户归档包含禁止的宿主文件：{bad_tf}')
+
     # Role token checks & pairwise distinctness
     admin_token = _read_role_token(root / 'runtime/admin.token', 'runtime/admin.token')
     role_tokens = {'admin': admin_token}
@@ -1668,6 +1772,10 @@ def verify_staged_state(stage_dir, *, expected_created_at=None, expected_extract
             if hmac.compare_digest(mcp_token, rtok):
                 raise BackupError(f'runtime/mcp.token 与 runtime/{rname}.token 冲突')
         role_tokens['mcp'] = mcp_token
+    if revoked_hashes:
+        for rname, rtok in role_tokens.items():
+            if hashlib.sha256(rtok.encode('utf-8')).hexdigest() in revoked_hashes:
+                raise BackupError(f'归档中的 runtime/{rname}.token 已被吊销，拒绝直接恢复旧凭据')
 
     # Optional runtime config-to-token reference checks (including custom operator-named service tokens!)
     optional_present = sorted(f for f in disk_files if f in RUNTIME_OPTIONAL_FILES)
@@ -1676,11 +1784,14 @@ def verify_staged_state(stage_dir, *, expected_created_at=None, expected_extract
         _verify_runtime_token(root, disk_files, rel, role_tokens)
 
     if 'runtime/mcp_policy.json' in disk_files:
-        _validate_mcp_policy(_read_config_json(root / 'runtime/mcp_policy.json', 32 * 1024))
+        policy_doc = _read_config_json(root / 'runtime/mcp_policy.json', 32 * 1024)
+        _validate_mcp_policy(policy_doc)
+        if expected_tid is not None and policy_doc.get('external_model_target', 'default').strip().lower() != 'default':
+            raise BackupError('租户归档的 runtime/mcp_policy.json 禁止指向非 default 模型目标')
 
     if 'runtime/model.json' in disk_files:
         mcfg = json.loads(read_regular_bytes(root / 'runtime/model.json', max_bytes=65536)[0].decode('utf-8'))
-        _validate_model_json(mcfg)
+        _validate_model_json(mcfg, tenant_mode=expected_tid is not None)
 
     # Reject any non-standard file under runtime/ that is NOT explicitly referenced by harnesses.json/gemini_api.json!
     for rel in disk_files:
@@ -1729,9 +1840,10 @@ def verify_staged_state(stage_dir, *, expected_created_at=None, expected_extract
         owner_row = db.execute("SELECT value FROM meta WHERE key='owner'").fetchone()
         if owner_row is None or owner_row[0] != EXPECTED_OWNER:
             raise BackupError('SQLite 缺少预期属主标识 single-local-owner')
+        _check_db_tenant(db, expected_tid)
 
         table_counts = _collect_table_counts(db)
-        _verify_schema(db, table_counts)
+        _verify_schema(db, table_counts, tenant_mode=expected_tid is not None)
         if (any(type(count) is not int for count in manifest['table_counts'].values())
                 or table_counts != manifest['table_counts']):
             raise BackupError('SQLite 表集合或全表行计数与 manifest 不一致')
@@ -1811,7 +1923,7 @@ def verify_staged_state(stage_dir, *, expected_created_at=None, expected_extract
             else:
                 cdn_dependent.append(rid)
 
-    return {
+    result = {
         'ok': True,
         'created_at': manifest['created_at'],
         'wechat_present': wechat_present,
@@ -1828,6 +1940,9 @@ def verify_staged_state(stage_dir, *, expected_created_at=None, expected_extract
         'referenced_service_tokens': sorted(referenced_tokens),
         'env_secrets_to_reprovision': env_secrets_needed,
     }
+    if expected_tid is not None:
+        result['tenant_id'] = expected_tid
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1934,6 +2049,7 @@ def capture_hot_consistent_stage(
     *,
     wechat_explicit=False,
     allow_remote_wechat=False,
+    tenant_id=None,
     created_at=None,
     timeout_s=DEFAULT_CAPTURE_TIMEOUT_S,
     max_retries=DEFAULT_CONSISTENCY_RETRIES,
@@ -1944,7 +2060,10 @@ def capture_hot_consistent_stage(
     _on_after_pin_hook=None,
 ):
     """Capture a consistent hot WAL SQLite + optional WeChat state + attachments snapshot."""
+    expected_tid = _validate_backup_tenant_id(tenant_id) if tenant_id is not None else None
     runtime = real_dir(runtime_dir, 'runtime 目录')
+    if expected_tid is not None and (wechat_explicit or wechat_dir is not None or allow_remote_wechat):
+        raise BackupError('租户模式备份不支持微信状态目录')
     wechat = _resolve_wechat_capture_dir(wechat_dir, explicit=wechat_explicit)
     forbidden = tuple(p for p in (runtime, wechat, REPO_ROOT) if p is not None)
     _check_not_overlapping(stage_parent, forbidden, '备份暂存目录')
@@ -2047,7 +2166,7 @@ def capture_hot_consistent_stage(
                     remaining_s = max(0.2, deadline - time.monotonic())
                     with closing(sqlite3.connect(db_uri, uri=True, timeout=min(5.0, remaining_s), isolation_level=None)) as src_db:
                         src_db.execute('BEGIN DEFERRED')
-                        src_db.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+                        _check_db_tenant(src_db, expected_tid)
                         if _on_after_pin_hook is not None:
                             _on_after_pin_hook(attempt)
 
@@ -2096,7 +2215,7 @@ def capture_hot_consistent_stage(
                     except FileNotFoundError as exc:
                         raise BackupError(f'运行配置引用的服务令牌文件不存在：{rel}') from exc
 
-                # Inspect staged DB: table counts, inbox blobs, and WeChat scope reconciliation!
+                # Inspect staged DB: table counts, tenant identity, inbox blobs, and WeChat scope reconciliation!
                 with closing(sqlite3.connect(dst_db_path.as_uri() + '?mode=ro&immutable=1', uri=True)) as staged_ro:
                     table_counts = _collect_table_counts(staged_ro)
                     wx_bindings = _db_wechat_bindings(staged_ro)
@@ -2144,11 +2263,17 @@ def capture_hot_consistent_stage(
                     'referenced_service_tokens': referenced_service_tokens,
                     'env_secrets_to_reprovision': env_secrets_needed,
                 }
+                if expected_tid is not None:
+                    manifest['tenant_id'] = expected_tid
                 manifest_bytes = json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode('utf-8')
                 atomic_write_private(attempt_dir / MANIFEST_NAME, manifest_bytes, mode=0o600)
 
                 # Step G: Verify full staged state INCLUDING 39-table schema, tokens, inbox fingerprints & receipts!
-                verify_report = verify_staged_state(attempt_dir, expected_created_at=manifest['created_at'])
+                verify_report = verify_staged_state(
+                    attempt_dir,
+                    expected_created_at=manifest['created_at'],
+                    expected_tenant_id=expected_tid,
+                )
                 return attempt_dir, capture_dt, manifest, verify_report
             except ConsistencyError as exc:
                 last_err = exc
@@ -2974,6 +3099,8 @@ def restore_drill(
     stage_prefix='.pa-drill-',
     limits=ArchiveLimits(),
     forbidden_roots=(),
+    expected_tenant_id=None,
+    revoked_token_hashes=(),
 ):
     """Offline restore drill into a fresh private directory; always cleans up staging."""
     if stage_prefix not in ('.pa-drill-', '.pa-backup-drill-', '.pa-pull-drill-'):
@@ -2992,6 +3119,8 @@ def restore_drill(
             drill_dir,
             expected_created_at=dec['header']['created_at'],
             expected_extracted_files=dec['extracted_files'],
+            expected_tenant_id=expected_tenant_id,
+            revoked_token_hashes=revoked_token_hashes,
         )
         return {
             **verify_res,
@@ -3034,6 +3163,8 @@ def restore_archive(
     limits=ArchiveLimits(),
     active_state_dir=DEFAULT_STATE_DIR,
     forbidden_roots=(),
+    expected_tenant_id=None,
+    revoked_token_hashes=(),
 ):
     """Decrypt, fully verify, and atomically publish restored state into a new private directory."""
     dest = Path(destination).expanduser().absolute()
@@ -3053,6 +3184,8 @@ def restore_archive(
             stage_state,
             expected_created_at=dec['header']['created_at'],
             expected_extracted_files=dec['extracted_files'],
+            expected_tenant_id=expected_tenant_id,
+            revoked_token_hashes=revoked_token_hashes,
         )
         _publish_restored_directory(stage_state, target)
         _fsync_dir(parent)
@@ -3067,7 +3200,7 @@ def restore_archive(
         shutil.rmtree(stage_root, ignore_errors=True)
 
 
-def _recover_local_publication(bdir, ledger_path, pending_path, key_ring, clock):
+def _recover_local_publication(bdir, ledger_path, pending_path, key_ring, clock, *, expected_tenant_id=None):
     """Recover only a previously journaled publication, never adopt unknown archives by scanning."""
     try:
         raw = open_strict_private_file(pending_path, max_bytes=2048, label='待记账归档记录')
@@ -3090,7 +3223,10 @@ def _recover_local_publication(bdir, ledger_path, pending_path, key_ring, clock)
     if path.is_symlink():
         raise BackupError('待记账归档不能是符号链接')
     if path.exists():
-        report = restore_drill(path, key_ring, stage_parent=ledger_path.parent, stage_prefix='.pa-backup-drill-')
+        report = restore_drill(
+            path, key_ring, stage_parent=ledger_path.parent, stage_prefix='.pa-backup-drill-',
+            expected_tenant_id=expected_tenant_id,
+        )
         if ((report['archive_sha256'], report['archive_bytes']) != (digest, size)
                 or archive_basename(parse_utc(report['created_at']), digest) != name):
             raise BackupError('待记账归档与演练结果不一致')
@@ -3112,12 +3248,31 @@ def _cleanup_partial_backups(bdir):
                 entry.unlink()
 
 
+def _check_backup_scope(directory, tenant_id):
+    """Called under both destination locks, before recovery, status writes or pruning."""
+    marker = directory / '.pa-backup-tenant'
+    try:
+        saved = open_strict_private_file(marker, max_bytes=64, label='备份租户标识')
+    except FileNotFoundError:
+        if tenant_id is not None and any(
+            ARCHIVE_NAME_RE.fullmatch(p.name) or p.name in (
+                'verified_generations.json', 's3_verified_generations.json', 'backup_status.json',
+            ) or p.name.startswith('.pa-local-publication-') for p in directory.iterdir()
+        ):
+            raise BackupError(f'既有备份目录缺少租户绑定，请为 {tenant_id} 指定新的独立目录：{directory}')
+        return False
+    if tenant_id is None or saved != (tenant_id + '\n').encode('ascii'):
+        raise BackupError(f'备份目录已绑定到其他租户：{directory}')
+    return True
+
+
 def run_backup(
     *,
     state_dir=DEFAULT_STATE_DIR,
     runtime_dir=None,
     wechat_dir=None,
     allow_remote_wechat=False,
+    tenant_id=None,
     backup_dir=DEFAULT_BACKUP_DIR,
     meta_dir=DEFAULT_META_DIR,
     key_file=None,
@@ -3139,6 +3294,16 @@ def run_backup(
     _on_before_publish_hook=None,
 ):
     """Run hot capture -> encrypt -> offline drill on ciphertext -> publish -> ledger -> S3 -> prune."""
+    expected_tid = _validate_backup_tenant_id(tenant_id) if tenant_id is not None else None
+    if expected_tid is not None:
+        owner_roots = (DEFAULT_BACKUP_DIR, DEFAULT_META_DIR, DEFAULT_STATE_DIR)
+        _check_not_overlapping(backup_dir, owner_roots, '租户归档目录')
+        _check_not_overlapping(meta_dir, owner_roots, '租户备份元数据目录')
+        if key_file is None:
+            raise BackupError('租户备份必须显式指定租户专属 --key-file，不得隐式复用主实例密钥')
+        _check_not_inside(key_file, owner_roots, '租户备份密钥')
+        if wechat_dir is not None or allow_remote_wechat:
+            raise BackupError('租户备份不支持微信参数')
     if runtime_dir is not None:
         state_root = None
         rt_dir = real_dir(runtime_dir, 'runtime 目录')
@@ -3147,9 +3312,9 @@ def run_backup(
     else:
         state_root = real_dir(state_dir, '状态目录')
         rt_dir = real_dir(state_root / 'runtime', 'runtime 目录')
-        wx_candidate = Path(wechat_dir).expanduser() if wechat_dir is not None else (state_root / 'wechat')
+        wx_candidate = None if expected_tid is not None else (Path(wechat_dir).expanduser() if wechat_dir is not None else (state_root / 'wechat'))
         wx_explicit = wechat_dir is not None
-    wx_resolved = _resolve_wechat_capture_dir(wx_candidate, explicit=wx_explicit)
+    wx_resolved = None if expected_tid is not None else _resolve_wechat_capture_dir(wx_candidate, explicit=wx_explicit)
     forbidden = tuple(p for p in (state_root, rt_dir, wx_resolved, REPO_ROOT) if p is not None)
     _check_not_overlapping(backup_dir, forbidden, '备份输出目录')
     _check_not_overlapping(meta_dir, forbidden, '备份元数据目录')
@@ -3170,6 +3335,15 @@ def run_backup(
     with exclusive_lock(bdir / '.pa-pull.lock', label='归档目录互斥锁'), exclusive_lock(
         mdir / '.pa-backup.lock', label='备份互斥锁'
     ):
+        unbound = [d for d in {bdir, mdir} if not _check_backup_scope(d, expected_tid)]
+        if expected_tid is not None and unbound:
+            db_path = rt_dir / 'state.sqlite3'
+            if db_path.is_symlink() or not db_path.is_file():
+                raise BackupError('无法验证租户源数据库')
+            with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True)) as db:
+                _check_db_tenant(db, expected_tid)
+            for directory in unbound:
+                atomic_write_private(directory / '.pa-backup-tenant', expected_tid + '\n', mode=0o600)
         cleanup_owned_temp_dirs(mdir, prefixes=('.pa-backup-stage-', '.pa-backup-drill-'))
         stage_dir = None
         tmp_cipher = None
@@ -3177,7 +3351,9 @@ def run_backup(
             key_ring = load_key_ring(key_path, old_key_files=old_key_files, key_dir=key_dir, forbidden_roots=forbidden)
             primary_kid, primary_key = key_ring[0]
             recoverable_kids = {kid for kid, _ in key_ring}
-            _recover_local_publication(bdir, local_ledger_path, pending_path, key_ring, clock)
+            _recover_local_publication(
+                bdir, local_ledger_path, pending_path, key_ring, clock, expected_tenant_id=expected_tid,
+            )
             _cleanup_partial_backups(bdir)
             # 1. Hot consistent capture (update lock acquired & released strictly around capture!)
             stage_dir, capture_dt, manifest, _stage_report = capture_hot_consistent_stage(
@@ -3186,6 +3362,7 @@ def run_backup(
                 mdir,
                 wechat_explicit=wx_explicit,
                 allow_remote_wechat=allow_remote_wechat,
+                tenant_id=expected_tid,
                 created_at=clock(),
                 timeout_s=timeout_s,
                 min_free_bytes=min_free_bytes,
@@ -3214,6 +3391,7 @@ def run_backup(
                 stage_parent=mdir,
                 forbidden_roots=forbidden,
                 stage_prefix='.pa-backup-drill-',
+                expected_tenant_id=expected_tid,
             )
             if drill_report['archive_sha256'] != enc_info['sha256'] or drill_report['archive_bytes'] != enc_info['size']:
                 raise BackupError('演练校验摘要与加密输出不一致')
@@ -3446,6 +3624,8 @@ def pull_from_ssh(
     with exclusive_lock(ldir / '.pa-pull.lock', label='Mac 拉取锁'), exclusive_lock(
         mdir / '.pa-backup.lock', label='备份互斥锁'
     ):
+        for directory in (ldir, mdir):
+            _check_backup_scope(directory, None)
         try:
             key_ring = load_key_ring(key_path, old_key_files=old_key_files, key_dir=key_dir, forbidden_roots=all_forbidden)
             recoverable_kids = {kid for kid, _ in key_ring}
@@ -3899,6 +4079,7 @@ def main(argv=None):
     p_bk.add_argument('--runtime-dir', type=Path)
     p_bk.add_argument('--wechat-dir', type=Path)
     p_bk.add_argument('--allow-remote-wechat', action='store_true')
+    p_bk.add_argument('--tenant-id', help='租户模式备份：显式绑定 tenant_id（要求独立目录与密钥）')
     p_bk.add_argument('--backup-dir', type=Path, default=DEFAULT_BACKUP_DIR)
     p_bk.add_argument('--meta-dir', type=Path, default=DEFAULT_META_DIR)
     p_bk.add_argument('--key-file', type=Path)
@@ -3918,6 +4099,8 @@ def main(argv=None):
     p_dr.add_argument('--key-file', type=Path, required=True)
     p_dr.add_argument('--old-key-file', type=Path, action='append', default=[])
     p_dr.add_argument('--key-dir', type=Path)
+    p_dr.add_argument('--tenant-id', help='租户归档演练：显式校验归档与数据库绑定到该 tenant_id')
+    p_dr.add_argument('--tenant-registry', type=Path, help='当前租户注册表，用于核验已吊销的凭据')
     p_dr.add_argument('--json', action='store_true')
 
     p_rs = sub.add_parser('restore', help='离线解密并原子恢复到新的私有目标目录')
@@ -3926,6 +4109,8 @@ def main(argv=None):
     p_rs.add_argument('--key-file', type=Path, required=True)
     p_rs.add_argument('--old-key-file', type=Path, action='append', default=[])
     p_rs.add_argument('--key-dir', type=Path)
+    p_rs.add_argument('--tenant-id', help='租户归档恢复：显式校验归档与数据库绑定到该 tenant_id')
+    p_rs.add_argument('--tenant-registry', type=Path, help='当前租户注册表，用于核验已吊销的凭据')
     p_rs.add_argument('--active-state-dir', type=Path, default=DEFAULT_STATE_DIR)
     p_rs.add_argument('--json', action='store_true')
 
@@ -3980,6 +4165,7 @@ def main(argv=None):
             runtime_dir=args.runtime_dir,
             wechat_dir=args.wechat_dir,
             allow_remote_wechat=args.allow_remote_wechat,
+            tenant_id=args.tenant_id,
             backup_dir=args.backup_dir,
             meta_dir=args.meta_dir,
             key_file=args.key_file,
@@ -3995,11 +4181,22 @@ def main(argv=None):
         )
     elif args.command == 'restore-drill':
         ring = load_key_ring(args.key_file, old_key_files=args.old_key_file, key_dir=args.key_dir, forbidden_roots=(REPO_ROOT,))
-        res = restore_drill(args.archive, ring, forbidden_roots=(REPO_ROOT,))
+        revocations = _restore_revocations(args.tenant_id, args.tenant_registry)
+        res = restore_drill(
+            args.archive, ring, forbidden_roots=(REPO_ROOT,), expected_tenant_id=args.tenant_id,
+            revoked_token_hashes=revocations,
+        )
+        if args.tenant_id is not None:
+            res['registry_revocations_checked'] = revocations is not None
     elif args.command == 'restore':
         forbidden = (args.active_state_dir, REPO_ROOT)
         ring = load_key_ring(args.key_file, old_key_files=args.old_key_file, key_dir=args.key_dir, forbidden_roots=forbidden)
-        res = restore_archive(args.archive, args.destination, ring, active_state_dir=args.active_state_dir)
+        res = restore_archive(
+            args.archive, args.destination, ring,
+            active_state_dir=args.active_state_dir,
+            expected_tenant_id=args.tenant_id,
+            revoked_token_hashes=_restore_revocations(args.tenant_id, args.tenant_registry, required=True),
+        )
     elif args.command == 'pull':
         res = pull_from_ssh(
             ssh_host=args.ssh,

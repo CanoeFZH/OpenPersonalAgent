@@ -122,17 +122,19 @@ def public_ip(value):
     return str(address)
 
 
-def normalize_url(value, *, keep_fragment=False):
+def normalize_url(value, *, keep_fragment=False, https_only=False):
     if not isinstance(value, str) or not value or len(value) > 4000 or re.search(r'[\x00-\x20\x7f]', value):
         raise WebError('请提供有效的公开 HTTP 或 HTTPS 链接。')
     try:
         parsed = urlsplit(value)
-        if parsed.scheme not in {'http', 'https'} or parsed.username is not None or parsed.password is not None:
-            raise WebError('只读取不含登录凭据的公开 HTTP 或 HTTPS 链接。')
+        allowed_schemes = {'https'} if https_only else {'http', 'https'}
+        if parsed.scheme not in allowed_schemes or parsed.username is not None or parsed.password is not None:
+            raise WebError('只读取不含登录凭据的公开 HTTPS 链接。' if https_only else '只读取不含登录凭据的公开 HTTP 或 HTTPS 链接。')
         host = (parsed.hostname or '').rstrip('.').lower()
-        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
-        if not host or '%' in host or '\\' in value or port not in {80, 443}:
-            raise WebError('网页地址或端口不支持，仅允许公开网站的80／443端口。')
+        port = parsed.port if parsed.port is not None else (443 if parsed.scheme == 'https' else 80)
+        allowed_ports = {443} if https_only else {80, 443}
+        if not host or '%' in host or '\\' in value or port not in allowed_ports:
+            raise WebError('网页地址或端口不支持，仅允许公开网站的443端口。' if https_only else '网页地址或端口不支持，仅允许公开网站的80／443端口。')
         if host in {'localhost', 'metadata.google.internal'} or host.endswith(('.localhost', '.local', '.internal', '.test', '.invalid')):
             raise WebError('只读取公开网页，不访问本机、内网或云元数据地址。')
         try:
@@ -193,7 +195,7 @@ def trusted_public_dns(host, timeout):
     return addresses
 
 
-def resolve_public(host, port, timeout):
+def resolve_public(host, port, timeout, *, allow_fake_ip_fallback=True):
     deadline = time.monotonic() + timeout
     try:
         return [public_ip(str(ipaddress.ip_address(host)))]
@@ -223,7 +225,7 @@ def resolve_public(host, port, timeout):
     values = [ipaddress.ip_address(record[4][0]) for record in records]
     fake_v4 = ipaddress.ip_network('198.18.0.0/15')
     fake_v6 = ipaddress.ip_network('2001:2::/48')
-    if all(value in (fake_v4 if value.version == 4 else fake_v6) for value in values):
+    if allow_fake_ip_fallback and all(value in (fake_v4 if value.version == 4 else fake_v6) for value in values):
         return trusted_public_dns(host, remaining(deadline))
     # Reject mixed public/private answers rather than choosing the convenient one.
     addresses = {public_ip(record[4][0]) for record in records}
@@ -247,9 +249,9 @@ def local_proxy(scheme):
         return None
 
 
-def open_socket(address, port, scheme, timeout):
+def open_socket(address, port, scheme, timeout, *, allow_proxy=True):
     public_ip(address)
-    proxy = local_proxy(scheme)
+    proxy = local_proxy(scheme) if allow_proxy else None
     if proxy:
         tunnel = http.client.HTTPConnection(proxy[0], proxy[1], timeout=timeout)
         try:
@@ -288,9 +290,9 @@ def _sanitize_validator(value):
     return s
 
 
-def validate_public_url(value, *, reject_secret_query=True, keep_fragment=False):
+def validate_public_url(value, *, reject_secret_query=True, keep_fragment=False, https_only=False):
     """Offline public URL validation used by explicit /watch add https://... (strictly before any network I/O)."""
-    normalized = normalize_url(value, keep_fragment=keep_fragment)
+    normalized = normalize_url(value, keep_fragment=keep_fragment, https_only=https_only)
     if reject_secret_query:
         parsed = urlsplit(value)
         params = parse_qs(parsed.query, keep_blank_values=True)
@@ -475,7 +477,7 @@ class _HtmlUpdatesParser(HTMLParser):
             self._block_buf.append(data)
 
 
-def transport(url, address, timeout, max_bytes, *, extra_headers=None):
+def transport(url, address, timeout, max_bytes, *, extra_headers=None, allow_proxy=True):
     parsed = urlsplit(url)
     host = parsed.hostname
     port = parsed.port or (443 if parsed.scheme == 'https' else 80)
@@ -485,7 +487,7 @@ def transport(url, address, timeout, max_bytes, *, extra_headers=None):
     deadline = time.monotonic() + timeout
     try:
         # No further hostname resolution; the numeric address was already validated.
-        raw = open_socket(address, port, parsed.scheme, min(remaining(deadline), 6))
+        raw = open_socket(address, port, parsed.scheme, min(remaining(deadline), 6), allow_proxy=allow_proxy)
         if parsed.scheme == 'https':
             raw.settimeout(min(remaining(deadline), 6))
             context = ssl.create_default_context()
@@ -802,10 +804,23 @@ class DuckResults(HTMLParser):
 
 
 class WebAccess:
-    def __init__(self, timeout=DEFAULT_TIMEOUT, resolver=None, requester=None):
+    def __init__(self, timeout=DEFAULT_TIMEOUT, resolver=None, requester=None, *, strict_tenant_egress=False):
         self.timeout = max(1, min(float(timeout), 30))
-        self.resolver = resolver or resolve_public
-        self.requester = requester or transport
+        self.strict_tenant_egress = bool(strict_tenant_egress)
+        if resolver is not None:
+            self.resolver = resolver
+        elif self.strict_tenant_egress:
+            self.resolver = lambda host, port, t: resolve_public(host, port, t, allow_fake_ip_fallback=False)
+        else:
+            self.resolver = resolve_public
+        if requester is not None:
+            self.requester = requester
+        elif self.strict_tenant_egress:
+            self.requester = lambda u, a, t, mb, extra_headers=None: transport(
+                u, a, t, mb, extra_headers=extra_headers, allow_proxy=False,
+            )
+        else:
+            self.requester = transport
 
     def _invoke_requester(self, url, address, timeout, max_bytes, extra_headers=None):
         if extra_headers:
@@ -817,9 +832,11 @@ class WebAccess:
         return self.requester(url, address, timeout, max_bytes)
 
     def _download(self, url, deadline, *, extra_headers=None, allow_304=False, reject_secret_query=False):
-        current = validate_public_url(url, reject_secret_query=reject_secret_query)
+        https_only = self.strict_tenant_egress
+        max_redirects = 0 if self.strict_tenant_egress else MAX_REDIRECTS
+        current = validate_public_url(url, reject_secret_query=reject_secret_query, https_only=https_only)
         original = urlsplit(current)
-        for hop in range(MAX_REDIRECTS + 1):
+        for hop in range(max_redirects + 1):
             parsed = urlsplit(current)
             same_origin = (parsed.scheme, parsed.netloc) == (original.scheme, original.netloc)
             hop_headers = extra_headers if same_origin else None
@@ -843,10 +860,13 @@ class WebAccess:
                 limit_mib = max(1, max_bytes // (1024 * 1024))
                 raise WebError(f'网页内容超过{limit_mib} MiB读取上限，未读取正文。')
             if response['status'] in {301, 302, 303, 307, 308}:
-                if hop >= MAX_REDIRECTS or not headers.get('location'):
-                    raise WebError('网页跳转次数过多或目标无效，未继续读取。')
-                current = validate_public_url(urljoin(current, headers['location']),
-                                              reject_secret_query=reject_secret_query)
+                if hop >= max_redirects or not headers.get('location'):
+                    raise WebError('租户模式禁止跟随 HTTP 重定向。' if self.strict_tenant_egress else '网页跳转次数过多或目标无效，未继续读取。')
+                current = validate_public_url(
+                    urljoin(current, headers['location']),
+                    reject_secret_query=reject_secret_query,
+                    https_only=https_only,
+                )
                 continue
             if allow_304 and not same_origin:
                 # Persisted validators will be sent to the original source on its next poll.
@@ -877,7 +897,7 @@ class WebAccess:
         }
         eff_timeout = self.timeout if timeout is None else max(0.5, min(float(timeout), 30.0))
         try:
-            clean_url = validate_public_url(url, reject_secret_query=True)
+            clean_url = validate_public_url(url, reject_secret_query=True, https_only=self.strict_tenant_egress)
             res['url'] = clean_url
             final_url, headers, body, code = self._download(
                 clean_url, time.monotonic() + eff_timeout,
@@ -970,7 +990,7 @@ class WebAccess:
         }
         eff_timeout = self.timeout if timeout is None else max(0.5, min(float(timeout), 30.0))
         try:
-            clean_url = validate_public_url(url, reject_secret_query=True)
+            clean_url = validate_public_url(url, reject_secret_query=True, https_only=self.strict_tenant_egress)
             res['url'] = clean_url
             final_url, headers, body, code = self._download(
                 clean_url, time.monotonic() + eff_timeout,
@@ -1002,7 +1022,7 @@ class WebAccess:
         }
         eff_timeout = self.timeout if timeout is None else max(0.5, min(float(timeout), 30.0))
         try:
-            clean_url = validate_public_url(url, reject_secret_query=True)
+            clean_url = validate_public_url(url, reject_secret_query=True, https_only=self.strict_tenant_egress)
             res['url'] = clean_url
             final_url, headers, body, code = self._download(
                 clean_url, time.monotonic() + eff_timeout,
@@ -1069,7 +1089,7 @@ class WebAccess:
         result = {'status': 'error', 'url': '', 'title': '', 'text': '', 'content_type': '',
                   'truncated': False, 'retrieved_at': timestamp()}
         try:
-            result['url'] = normalize_url(url)
+            result['url'] = normalize_url(url, https_only=self.strict_tenant_egress)
             final, headers, body = self._download(result['url'], time.monotonic() + self.timeout)
             result['url'] = final; result['content_type'] = headers.get('content-type', '')
             title, text = parsed_page(body, result['content_type'], url=final)

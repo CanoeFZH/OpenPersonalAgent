@@ -1,0 +1,1722 @@
+"""Multi-tenant physical isolation, boundary enforcement, egress containment, and backup tests."""
+import ast
+import base64
+from contextlib import closing
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+from ops import cloud_backup, feature_guard, https_setup, tenants
+from server.agent import ModelError, validate_model_url
+from server.http_server import Application, Server
+from server.net_security import OutboundNetworkError
+from server.tenant_boundary import (
+    is_tenant_route_allowed,
+    preflight_state_dir_tenant,
+    resolve_tenant_runtime_env,
+    validate_tenant_id,
+)
+from server.web_access import WebAccess, WebError, normalize_url
+
+
+def _http_json(port, method, path, body=None, headers=None):
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    hdrs = dict(headers or {})
+    raw = None
+    if body is not None:
+        if isinstance(body, (bytes, bytearray)):
+            raw = bytes(body)
+        else:
+            raw = json.dumps(body, ensure_ascii=False).encode('utf-8')
+            hdrs.setdefault('Content-Type', 'application/json')
+    try:
+        conn.request(method, path, body=raw, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        return resp.status, dict(resp.getheaders()), data
+    finally:
+        conn.close()
+
+
+def _bootstrap_tenant(root: Path, tid: str, *, grants=None, owner_state_dir=None):
+    return tenants.create_tenant(
+        root, tid,
+        grants=grants or ['chat', 'memory:read', 'memory:write', 'items:read', 'items:write', 'inbox:read'],
+        image='open-personal-agent:test',
+        owner_state_dir=owner_state_dir,
+        uid=os.geteuid() or 10001, gid=os.getegid() or 10001,
+        offline_bootstrap=True,
+    )
+
+
+class TestTenantBoundaryStaticAndBootstrap(unittest.TestCase):
+    def test_ops_tenants_has_zero_server_imports_and_feature_guard_protects_files(self):
+        src = (Path(__file__).resolve().parents[1] / 'ops' / 'tenants.py').read_text(encoding='utf-8')
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertFalse(alias.name == 'server' or alias.name.startswith('server.'),
+                                     f'ops/tenants.py must not import {alias.name}')
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertFalse(node.module == 'server' or node.module.startswith('server.'),
+                                 f'ops/tenants.py must not import from {node.module}')
+        for protected in (
+            'ops/tenants.py',
+            'ops/https_setup.py',
+            'ops/compose.https.yaml',
+            'server/tenant_boundary.py',
+            'tests/test_multi_tenant.py',
+        ):
+            self.assertIn(protected, feature_guard.FORBIDDEN_EXACT_FILES)
+
+    def test_tenant_id_and_env_resolution_fail_closed(self):
+        self.assertEqual(validate_tenant_id('alice'), 'alice')
+        self.assertEqual(validate_tenant_id('friend-01'), 'friend-01')
+        for bad in ('', 'ab', 'a' * 33, 'Alice', 'al--ice', '-alice', 'alice-', 'admin', 'owner', 't', '../a', 'a/b'):
+            with self.assertRaises(ValueError, msg=f'expected reject {bad!r}'):
+                validate_tenant_id(bad)
+        self.assertEqual(resolve_tenant_runtime_env({}), (False, None))
+        self.assertEqual(resolve_tenant_runtime_env({'PA_TENANT_MODE': '1', 'PA_TENANT_ID': 'alice'}), (True, 'alice'))
+        with self.assertRaises(ValueError):
+            resolve_tenant_runtime_env({'PA_TENANT_MODE': '1'})
+        with self.assertRaises(ValueError):
+            resolve_tenant_runtime_env({'PA_TENANT_MODE': 'yes', 'PA_TENANT_ID': 'alice'})
+
+    def test_alias_conflicts_and_raw_route_boundaries(self):
+        for env in (
+            {'PA_TENANT_MODE': '1', 'OPA_TENANT_MODE': '0'},
+            {'PA_TENANT_ID': 'alice', 'OPA_TENANT_ID': 'bob'},
+            {'PA_TENANT_ID': ' alice '},
+        ):
+            with self.subTest(env=env), self.assertRaises(ValueError):
+                resolve_tenant_runtime_env(env)
+        for segment in ('%2e', '%25', '%0d', '%3b', '%ab%', '%zz'):
+            self.assertFalse(is_tenant_route_allowed('POST', '/api/watch/topics/' + segment + '/mute'))
+        self.assertTrue(is_tenant_route_allowed('POST', '/api/watch/topics/%E7%BE%8E%E8%82%A1/mute'))
+        for method in ('PUT', 'HEAD', 'OPTIONS', 'PATCH', 'TRACE'):
+            self.assertFalse(is_tenant_route_allowed(method, '/health'))
+
+    def test_preflight_rejects_wrong_or_damaged_identity_without_side_effects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            rt = base / 'runtime'
+            rt.mkdir()
+            db_file = rt / 'state.sqlite3'
+            def check_denied(expected, **kwargs):
+                before = {p.name: p.read_bytes() for p in rt.iterdir()}
+                with self.assertRaises(ValueError):
+                    Application(rt, tenant_id=expected, tenant_mode=expected is not None, **kwargs)
+                self.assertEqual({p.name: p.read_bytes() for p in rt.iterdir()}, before)
+
+            with closing(sqlite3.connect(db_file)) as db:
+                db.execute('PRAGMA journal_mode=WAL')
+                db.execute('CREATE TABLE records (value TEXT)')
+                db.execute("INSERT INTO records VALUES ('existing')")
+                db.commit()
+            check_denied('alice', allow_tenant_bootstrap=True)
+            with closing(sqlite3.connect(db_file)) as db:
+                db.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)')
+                db.execute("INSERT INTO meta VALUES ('tenant_id', '')")
+                db.commit()
+            check_denied(None)
+            with closing(sqlite3.connect(db_file)) as db:
+                db.execute("UPDATE meta SET value='alice'")
+                db.commit()
+            check_denied('bob')
+            self.assertEqual([p.name for p in rt.iterdir()], ['state.sqlite3'])
+
+    def test_preflight_reads_committed_identity_from_recovery_wal(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            db_file = base / 'state.sqlite3'
+            snapshot = base / 'snapshot'
+            snapshot.mkdir()
+            with closing(sqlite3.connect(db_file)) as db:
+                db.execute('PRAGMA journal_mode=WAL')
+                db.execute('CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)')
+                db.execute("INSERT INTO meta VALUES ('tenant_id', 'alice')")
+                db.commit()
+                for name in ('state.sqlite3', 'state.sqlite3-wal'):
+                    shutil.copyfile(base / name, snapshot / name)
+                preflight_state_dir_tenant(base, 'alice')
+            with self.assertRaises(ValueError):
+                preflight_state_dir_tenant(snapshot, 'bob')
+            preflight_state_dir_tenant(snapshot, 'alice')
+            self.assertFalse((snapshot / 'state.sqlite3-shm').exists())
+
+    def test_bootstrap_permissions_wrong_mount_and_overlap_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            owner_rt = base / 'owner' / 'runtime'
+            owner_app = Application(owner_rt, demo=True)
+            owner_app.ensure_mcp_token()
+            owner_app.close()
+
+            troot = base / 'tenants-root'
+            res_a = _bootstrap_tenant(troot, 'alice', owner_state_dir=base / 'owner')
+            res_b = _bootstrap_tenant(troot, 'bob', owner_state_dir=base / 'owner')
+            self.assertTrue(res_a['owner_collision_checked'])
+            self.assertEqual(res_a['db_verified'], {'user_version': 4, 'tenant_id': 'alice'})
+            self.assertNotEqual(res_a['subnet'], res_b['subnet'])
+
+            rt_a = Path(res_a['runtime_dir'])
+            rt_b = Path(res_b['runtime_dir'])
+            self.assertEqual(stat.S_IMODE(rt_a.stat().st_mode), 0o700)
+            for secret_name in ('admin.token', 'mcp.token', 'mcp_policy.json', 'state.sqlite3'):
+                self.assertEqual(stat.S_IMODE((rt_a / secret_name).stat().st_mode), 0o600)
+
+            # All tokens pairwise distinct across owner, alice, bob
+            tokens = {
+                (owner_rt / 'admin.token').read_text().strip(),
+                (owner_rt / 'mcp.token').read_text().strip(),
+                (rt_a / 'admin.token').read_text().strip(),
+                (rt_a / 'mcp.token').read_text().strip(),
+                (rt_b / 'admin.token').read_text().strip(),
+                (rt_b / 'mcp.token').read_text().strip(),
+            }
+            self.assertEqual(len(tokens), 6)
+
+            # Wrong mount 1: owner opening tenant DB must fail closed BEFORE mutating tenant dir
+            before_files = sorted(p.name for p in rt_a.iterdir())
+            with self.assertRaises(ValueError):
+                Application(rt_a, demo=True)
+            self.assertEqual(sorted(p.name for p in rt_a.iterdir()), before_files)
+
+            # Wrong mount 2: tenant opening unmarked owner DB must fail closed BEFORE mutating owner dir
+            owner_mtime = (owner_rt / 'state.sqlite3').stat().st_mtime_ns
+            with self.assertRaises(ValueError):
+                Application(owner_rt, demo=True, tenant_id='alice', tenant_mode=True)
+            self.assertEqual((owner_rt / 'state.sqlite3').stat().st_mtime_ns, owner_mtime)
+
+            # Wrong mount 3: tenant Alice opening Bob's DB must fail closed
+            with self.assertRaises(ValueError):
+                Application(rt_b, demo=True, tenant_id='alice', tenant_mode=True)
+
+            # Missing DB without allow_tenant_bootstrap must fail closed
+            empty_rt = base / 'empty-rt'
+            empty_rt.mkdir(mode=0o700)
+            with self.assertRaises(ValueError):
+                preflight_state_dir_tenant(empty_rt, 'charlie', allow_bootstrap=False)
+
+            # Reject repo overlap & owner overlap
+            with self.assertRaises(tenants.TenantError):
+                tenants.validate_roots_disjoint(tenants.REPO_ROOT / 'tenants-inside')
+            with self.assertRaises(tenants.TenantError):
+                tenants.validate_roots_disjoint(base / 'owner', owner_state_dir=base / 'owner')
+
+    def test_tenant_rejects_host_service_files_and_env_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp) / 'tenants-root'
+            res = _bootstrap_tenant(troot, 'alice', grants=['chat'])
+            rt = Path(res['runtime_dir'])
+
+            # Ambient PA_MODEL_* and PA_MCP_SCOPES env must be completely ignored in tenant mode!
+            with mock.patch.dict(os.environ, {
+                'PA_MODEL_BASE_URL': 'https://leaked-owner.example/v1',
+                'PA_MODEL_NAME': 'owner-secret-model',
+                'PA_MODEL_API_KEY': 'fixture-key-owner-secret-value-123456',
+                'PA_MCP_SCOPES': 'chat,memory:read,memory:write,items:write_all',
+                'OPA_MCP_SCOPES': 'chat,notify:send',
+            }):
+                app = Application(rt, demo=True, tenant_id='alice', tenant_mode=True)
+                try:
+                    self.assertEqual(app.agent.base, '')
+                    self.assertEqual(app.agent.key, '')
+                    self.assertEqual(app.mcp_policy.grants, frozenset({'chat'}))
+                    self.assertIsNone(app.harnesses)
+                    self.assertIsNone(app.gemini_api)
+                    self.assertIsNone(app.im_gateway)
+                    self.assertIsNone(app.wechat_media)
+                finally:
+                    app.close()
+
+            # Dropping harnesses.json, gemini_api.json, runner.token, or metrics.token in tenant dir fails closed
+            for forbidden in ('harnesses.json', 'gemini_api.json', 'runner.token', 'metrics.token'):
+                p = rt / forbidden
+                p.write_text('{}', encoding='utf-8')
+                os.chmod(p, 0o600)
+                with self.assertRaises(ValueError, msg=f'should reject {forbidden}'):
+                    Application(rt, demo=True, tenant_id='alice', tenant_mode=True)
+                p.unlink()
+            original = rt / 'admin.token'
+            saved = Path(tmp) / 'saved.token'
+            original.rename(saved)
+            original.symlink_to(saved)
+            saved.chmod(0o400)
+            with self.assertRaises(ValueError):
+                Application(rt, tenant_id='alice')
+            self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o400)
+
+
+class TestMultiTenantRuntimeIsolationAndRoles(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name)
+        self.owner_rt = base / 'owner' / 'runtime'
+        self.owner_app = Application(self.owner_rt, demo=True)
+        self.owner_app.ensure_mcp_token()
+
+        self.troot = base / 'tenants-root'
+        res_a = _bootstrap_tenant(
+            self.troot, 'alice',
+            grants=['chat', 'memory:read', 'memory:write', 'items:read', 'items:write', 'inbox:read', 'notify:send'],
+            owner_state_dir=base / 'owner',
+        )
+        res_b = _bootstrap_tenant(
+            self.troot, 'bob',
+            grants=['chat', 'memory:read'],
+            owner_state_dir=base / 'owner',
+        )
+        self.rt_a = Path(res_a['runtime_dir'])
+        self.rt_b = Path(res_b['runtime_dir'])
+        self.app_a = Application(self.rt_a, demo=True, tenant_id='alice', tenant_mode=True)
+        self.app_b = Application(self.rt_b, demo=True, tenant_id='bob', tenant_mode=True)
+
+        self.servers = []
+        self.ports = {}
+        for name, app in (('owner', self.owner_app), ('alice', self.app_a), ('bob', self.app_b)):
+            srv = Server(('127.0.0.1', 0), app)
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            self.servers.append(srv)
+            self.ports[name] = srv.server_address[1]
+
+    def tearDown(self):
+        for srv in self.servers:
+            srv.shutdown()
+            srv.server_close()
+        for app in (self.owner_app, self.app_a, self.app_b):
+            app.close()
+        self._tmp.cleanup()
+
+    def test_cross_tenant_data_and_credential_isolation(self):
+        # Pair a device independently on Alice
+        code_a = self.app_a.issue_pair()
+        st, _, raw = _http_json(self.ports['alice'], 'POST', '/api/pair', {'code': code_a})
+        self.assertEqual(st, 200)
+        dev_a = json.loads(raw)['token']
+
+        # Alice creates an item, memory, routine, inbox upload, and watch topic
+        hdr_dev_a = {'Authorization': 'Bearer ' + dev_a}
+        hdr_admin_a = {'Authorization': 'Bearer ' + self.app_a.admin_token}
+        hdr_mcp_a = {'Authorization': 'Bearer ' + self.app_a.mcp_token, 'Accept': 'application/json'}
+        hdr_admin_b = {'Authorization': 'Bearer ' + self.app_b.admin_token}
+        hdr_admin_o = {'Authorization': 'Bearer ' + self.owner_app.admin_token}
+
+        st, _, raw = _http_json(self.ports['alice'], 'GET', '/health')
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(raw).get('tenant_mode'))
+
+        st, _, raw = _http_json(self.ports['alice'], 'GET', '/api/state', headers=hdr_dev_a)
+        self.assertEqual(st, 200)
+        state_a = json.loads(raw)
+        self.assertTrue(state_a['tenant_mode'])
+        self.assertFalse(state_a['harnesses_enabled'])
+        self.assertFalse(state_a['feature_dev_enabled'])
+        self.assertFalse(state_a['moa_enabled'])
+
+        st, _, raw = _http_json(self.ports['alice'], 'POST', '/api/items', {'title': 'Alice Private Task'}, headers=hdr_dev_a)
+        self.assertEqual(st, 200)
+        st, _, raw = _http_json(self.ports['alice'], 'POST', '/api/memories', {'text': 'Alice likes oolong tea'}, headers=hdr_dev_a)
+        self.assertEqual(st, 200)
+        st, _, raw = _http_json(self.ports['alice'], 'POST', '/api/routines', {'title': 'Morning check', 'schedule': 'daily', 'time_hm': '08:30'}, headers=hdr_dev_a)
+        self.assertEqual(st, 200)
+        st, _, raw = _http_json(
+            self.ports['alice'], 'POST', '/api/inbox',
+            {
+                'request_id': 'req-a-1', 'source': 'manual', 'title': 'Note',
+                'file': {
+                    'name': 'note.txt', 'content_type': 'text/plain',
+                    'data_base64': base64.b64encode(b'hello alice inbox').decode(),
+                },
+            },
+            headers=hdr_dev_a,
+        )
+        self.assertEqual(st, 200)
+        st, _, _ = _http_json(self.ports['alice'], 'POST', '/api/watch/topics', {'topic': 'AI'}, headers=hdr_admin_a)
+        self.assertEqual(st, 200)
+
+        # Bob and Owner have ZERO Alice records
+        st_b, _, raw_b = _http_json(self.ports['bob'], 'GET', '/api/state', headers=hdr_admin_b)
+        self.assertEqual(st_b, 200)
+        self.assertEqual(json.loads(raw_b)['items'], [])
+        self.assertEqual(json.loads(raw_b)['memories'], [])
+
+        st_o, _, raw_o = _http_json(self.ports['owner'], 'GET', '/api/state', headers=hdr_admin_o)
+        self.assertEqual(st_o, 200)
+        self.assertEqual(json.loads(raw_o)['items'], [])
+
+        # Cross-tenant credentials rejected everywhere
+        for bad_hdr in (hdr_dev_a, hdr_admin_a, hdr_mcp_a):
+            st_x, _, _ = _http_json(self.ports['bob'], 'GET', '/api/state', headers=bad_hdr)
+            self.assertIn(st_x, (401, 403))
+            st_y, _, _ = _http_json(self.ports['owner'], 'GET', '/api/state', headers=bad_hdr)
+            self.assertIn(st_y, (401, 403))
+        st_z, _, _ = _http_json(self.ports['alice'], 'GET', '/api/state', headers=hdr_admin_o)
+        self.assertEqual(st_z, 401)
+
+        # MCP 2025-03-26 & GrokBot JSON + SSE on Alice
+        st_m, _, raw_m = _http_json(
+            self.ports['alice'], 'POST', '/api/v1/mcp',
+            {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list', 'params': {}},
+            headers=hdr_mcp_a,
+        )
+        self.assertEqual(st_m, 200)
+        tool_names = {t['name'] for t in json.loads(raw_m)['result']['tools']}
+        self.assertIn('add_memory', tool_names)
+        self.assertIn('create_item', tool_names)
+
+        # API-only tenant refuses notify_owner even if grant present (no IM target!)
+        st_n, _, raw_n = _http_json(
+            self.ports['alice'], 'POST', '/api/v1/mcp',
+            {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
+             'params': {'name': 'notify_owner', 'arguments': {'text': 'ping', 'dedupe_key': 'k1'}}},
+            headers=hdr_mcp_a,
+        )
+        self.assertEqual(st_n, 200)
+        self.assertIn('error', json.loads(raw_n))
+
+        # GrokBot models & SSE stream
+        st_gm, _, raw_gm = _http_json(self.ports['alice'], 'GET', '/api/v1/grokbot/models', headers=hdr_mcp_a)
+        self.assertEqual(st_gm, 200)
+        self.assertEqual(json.loads(raw_gm)['data'][0]['id'], 'open-personal-agent')
+
+        st_gc, hdrs_gc, raw_gc = _http_json(
+            self.ports['alice'], 'POST', '/api/v1/grokbot/chat/completions',
+            {'model': 'open-personal-agent', 'stream': True, 'messages': [{'role': 'user', 'content': '你好'}]},
+            headers=hdr_mcp_a,
+        )
+        self.assertEqual(st_gc, 200)
+        self.assertIn('text/event-stream', hdrs_gc.get('Content-Type', ''))
+        self.assertIn(b'data: [DONE]\n\n', raw_gc)
+
+    def test_host_operations_and_chat_commands_blocked_pre_body_in_tenant_mode(self):
+        hdr_admin_a = {'Authorization': 'Bearer ' + self.app_a.admin_token}
+        hdr_mcp_a = {'Authorization': 'Bearer ' + self.app_a.mcp_token}
+
+        # Every host/WeChat/IM/feature/MOA/harness/feedback/UI route returns 403 directly on tenant backend
+        denied = [
+            ('GET', '/'),
+            ('GET', '/app.js'),
+            ('GET', '/api/harnesses'),
+            ('POST', '/api/harnesses'),
+            ('GET', '/api/feedback'),
+            ('POST', '/api/feedback'),
+            ('GET', '/api/settings/feature-dev'),
+            ('POST', '/api/settings/feature-dev'),
+            ('GET', '/api/feature-jobs'),
+            ('POST', '/api/feature-jobs/F-001/deploy'),
+            ('POST', '/api/feature-jobs/F-001/cancel'),
+            ('POST', '/api/feature-diag/request'),
+            ('POST', '/api/feature-runner/claim'),
+            ('POST', '/api/feature-coordinator/prepare-deploy'),
+            ('GET', '/api/settings/moa'),
+            ('POST', '/api/settings/moa'),
+            ('GET', '/api/moa-jobs'),
+            ('POST', '/api/moa-runner/claim'),
+            ('POST', '/api/messages'),
+            ('POST', '/api/wechat/media'),
+            ('POST', '/api/wechat/image-turn'),
+            ('GET', '/api/outbox'),
+            ('GET', '/api/v1/im/connectors'),
+            ('POST', '/api/v1/im/connectors/register'),
+            ('PUT', '/api/chat'),
+        ]
+        for method, path in denied:
+            st, _, _ = _http_json(self.ports['alice'], method, path, body={'bad': 'x'} if method == 'POST' else None, headers=hdr_admin_a)
+            self.assertEqual(st, 403, f'{method} {path} expected 403, got {st}')
+
+        # MCP token still rejected pre-body on tenant settings route
+        st, _, _ = _http_json(self.ports['alice'], 'POST', '/api/settings/model', {'base_url': 'https://a.example/v1'}, headers=hdr_mcp_a)
+        self.assertEqual(st, 403)
+
+        # Ordinary chat refuses /feature, /moa, /harness, /feedback with zero DB jobs/feedback created
+        for idx, cmd in enumerate(('/feature 加个功能', '/moa 分析一下', '/harness', '/feedback 提个意见')):
+            st, _, raw = _http_json(
+                self.ports['alice'], 'POST', '/api/chat',
+                {'message_id': f'cmd-{idx}', 'text': cmd},
+                headers=hdr_admin_a,
+            )
+            self.assertEqual(st, 200)
+            self.assertIn('未开放', json.loads(raw)['reply'])
+        self.assertEqual(self.app_a.store.list_feature_jobs(), [])
+        self.assertEqual(self.app_a.store.list_moa_jobs(), [])
+        self.assertEqual(self.app_a.store.list_feedback(), [])
+
+
+class TestTenantEgressAndModelKeySecurity(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.troot = Path(self._tmp.name) / 'tenants-root'
+        res = _bootstrap_tenant(self.troot, 'alice')
+        self.rt = Path(res['runtime_dir'])
+        self.app = Application(self.rt, demo=True, tenant_id='alice', tenant_mode=True)
+
+    def tearDown(self):
+        self.app.close()
+        self._tmp.cleanup()
+
+    def test_provider_change_requires_explicit_key_and_preserves_old_config(self):
+        # Initial save succeeds
+        self.app.save_model_settings({
+            'base_url': 'https://provider-a.example/v1',
+            'model': 'model-a',
+            'api_key': 'fixture-key-tenant-secret-alpha-1234567890',
+        })
+        # Changing model on SAME canonical base without api_key is allowed
+        self.app.save_model_settings({
+            'base_url': 'https://provider-a.example/v1/',
+            'model': 'model-a2',
+        })
+        self.assertEqual(self.app.agent.model, 'model-a2')
+        self.assertEqual(self.app.agent.key, 'fixture-key-tenant-secret-alpha-1234567890')
+
+        # Changing host OR path with omitted or blank api_key MUST FAIL and preserve old config!
+        for bad_base in ('https://evil-b.example/v1', 'https://provider-a.example/v2'):
+            for key_payload in ({}, {'api_key': ''}, {'api_key': '   '}):
+                payload = {'base_url': bad_base, 'model': 'model-x', **key_payload}
+                with self.assertRaises(ValueError):
+                    self.app.save_model_settings(payload)
+                self.assertEqual(self.app.agent.base, 'https://provider-a.example/v1')
+                self.assertEqual(self.app.agent.model, 'model-a2')
+                self.assertEqual(self.app.agent.key, 'fixture-key-tenant-secret-alpha-1234567890')
+
+        # Loopback HTTP rejected in tenant mode, still allowed in owner mode
+        with self.assertRaises(ValueError):
+            self.app.save_model_settings({
+                'base_url': 'http://127.0.0.1:8080/v1',
+                'model': 'local',
+                'api_key': 'fixture-key-local-1234567890',
+            })
+        self.assertEqual(validate_model_url('http://127.0.0.1:8080/v1', allow_loopback_http=True), 'http://127.0.0.1:8080/v1')
+        with self.assertRaises(ValueError):
+            validate_model_url('http://127.0.0.1:8080/v1', allow_loopback_http=False)
+
+    def test_concurrent_edit_during_probe_never_marks_new_revision_verified(self):
+        self.app.save_model_settings({
+            'base_url': 'https://provider-a.example/v1',
+            'model': 'model-a',
+            'api_key': 'fixture-key-key-a-1234567890',
+        })
+        entered = threading.Event()
+        release = threading.Event()
+        seen_override = []
+
+        def fake_probe(*, config_override=None):
+            seen_override.append(config_override)
+            entered.set()
+            release.wait(timeout=5)
+            return True
+
+        with mock.patch.object(self.app.agent, 'probe', side_effect=fake_probe):
+            res_box = {}
+
+            def run_probe():
+                res_box['result'] = self.app.test_model_settings()
+
+            th = threading.Thread(target=run_probe)
+            th.start()
+            self.assertTrue(entered.wait(timeout=5))
+
+            # Concurrent save updates to Provider B while Probe A is in flight!
+            self.app.save_model_settings({
+                'base_url': 'https://provider-b.example/v1',
+                'model': 'model-b',
+                'api_key': 'fixture-key-key-b-1234567890',
+            })
+            release.set()
+            th.join(timeout=5)
+
+        self.assertEqual(seen_override[0], ('https://provider-a.example/v1', 'model-a', 'fixture-key-key-a-1234567890'))
+        self.assertFalse(res_box['result']['verified'])
+        self.assertTrue(res_box['result'].get('stale'))
+        self.assertFalse(self.app.model_settings()['verified'])
+        saved = json.loads((self.rt / 'model.json').read_text(encoding='utf-8'))
+        self.assertEqual(saved['base_url'], 'https://provider-b.example/v1')
+        self.assertFalse(saved['verified'])
+
+    def test_tenant_model_request_uses_pinned_transport_and_blocks_private_targets(self):
+        self.app.save_model_settings({
+            'base_url': 'https://api.llm.example.org/v1',
+            'model': 'test-model',
+            'api_key': 'fixture-key-tenant-only-key-1234567890',
+        })
+        # Reject private/metadata IP resolution via net_security
+        with mock.patch('server.net_security.resolve_and_validate_target', side_effect=OutboundNetworkError('blocked private IP')):
+            with self.assertRaises(ModelError):
+                self.app.agent._default_model_request([{'role': 'user', 'content': 'hi'}])
+
+        # Verify pinned_request receives validated numeric peer & original TLS hostname + zero redirects
+        fake_target = ('https', 'api.llm.example.org', 443, '93.184.216.34', 'api.llm.example.org', '/v1/chat/completions')
+        calls = []
+
+        def fake_pinned(target, method, **kwargs):
+            calls.append((target, method, kwargs))
+            prompt = json.loads(kwargs['body'])['messages']
+            answer = {'reply': 'ok', 'actions': []}
+            if prompt[0]['role'] == 'system' and 'candidates' in json.loads(prompt[-1]['content']):
+                answer = {'decisions': [{'action': 'hold_l0', 'event_ids': ['event-1']}]}
+            body = json.dumps({'choices': [{'message': {'content': json.dumps(answer)}}]}).encode('utf-8')
+            return 200, {'content-type': 'application/json'}, body
+
+        with mock.patch('server.net_security.resolve_and_validate_target', return_value=fake_target), \
+             mock.patch('server.net_security.pinned_request', side_effect=fake_pinned):
+            out = self.app.agent._default_model_request([{'role': 'user', 'content': 'hi'}])
+            self.assertEqual(out['reply'], 'ok')
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0][3], '93.184.216.34')
+            self.assertEqual(calls[0][0][1], 'api.llm.example.org')
+
+            # Tenant proactive polish & watch editorial also use tenant's pinned model (not host harness!)
+            self.assertTrue(self.app.watch.editorial_available())
+            polished = self.app.proactive._maybe_polish_public_research(
+                'AI', [{'title': 'News', 'url': 'https://example.org', 'retrieved_at': '2026-01-01T00:00:00Z'}], 'raw'
+            )
+            self.assertEqual(polished, 'ok')
+            candidate = {'id': 'event-1', 'entity_name': 'AI', 'event_kind': 'release', 'tier': 2,
+                         'materiality_score': 70, 'title': 'Example', 'summary': 'Public excerpt'}
+            editorial = self.app.watch._run_editorial_gate([candidate], remaining_daily_budget=1)
+            self.assertEqual(editorial['mode'], 'editorial')
+            self.assertEqual(editorial['groups'][0]['action'], 'hold_l0')
+            self.assertEqual(len(calls), 3)
+            for target, method, kwargs in calls:
+                self.assertEqual((target, method), (fake_target, 'POST'))
+                self.assertEqual(kwargs['headers']['Authorization'], 'Bearer ' + self.app.agent.key)
+            sent = json.loads(calls[-1][2]['body'])
+            self.assertEqual(json.loads(sent['messages'][-1]['content'])['candidates'][0]['event_id'], 'event-1')
+            self.assertIs(self.app.watch.web, self.app.agent.web)
+            self.assertIs(self.app.proactive.web, self.app.agent.web)
+            self.assertTrue(self.app.watch.web.strict_tenant_egress)
+
+    def test_external_chat_uses_admitted_provider_and_refuses_host_targets(self):
+        agent = self.app.agent
+        old = ('https://first.example.org/v1', 'first', 'first-example-key')
+        new = ('https://next.example.org/v1', 'next', 'next-example-key')
+        def configure(values):
+            self.app.save_model_settings(dict(zip(('base_url', 'model', 'api_key'), values)))
+
+        configure(old)
+        messages = [{'role': 'user', 'content': 'hello'}]
+        with mock.patch.object(agent, '_external_sem') as sem, mock.patch.object(
+            agent, '_default_model_request', return_value={'reply': 'ok'},
+        ) as provider:
+            with self.assertRaises(PermissionError):
+                agent.external_chat(messages, target='deepseekharness-cloud')
+            sem.acquire.assert_not_called()
+            provider.assert_not_called()
+            def admit(timeout):
+                configure(new)
+                return True
+            sem.acquire.side_effect = admit
+            self.assertEqual(agent.external_chat(messages)['reply'], 'ok')
+            self.assertEqual(provider.call_args.kwargs['config_override'], old)
+            sem.release.assert_called_once_with()
+
+    def test_device_pairing_retries_conflicting_role_and_device_credentials(self):
+        old = self.app.pair(self.app.issue_pair())['token']
+        code = self.app.issue_pair()
+        with mock.patch('server.http_server.secrets.token_urlsafe',
+                        side_effect=[self.app.admin_token, self.app.mcp_token, old, 'fresh-example-' * 3]):
+            new = self.app.pair(code)['token']
+        self.assertEqual(self.app.authenticate('Bearer ' + new), 'device')
+        self.assertNotEqual(new, old)
+        with self.assertRaises(PermissionError):
+            self.app.pair(code)
+
+    def test_tenant_chat_refuses_model_feedback_and_host_tools(self):
+        agent = self.app.agent
+        for op in ('capture_case', 'add_feedback'):
+            with self.subTest(op=op), self.assertRaisesRegex(ValueError, '未开放'):
+                agent._validate_plan({'reply': 'ok', 'actions': [{'op': op, 'note': 'fixture'}]})
+        with mock.patch.object(agent, '_web_call') as web:
+            for tool in ('gemini_generate', 'gemini_deep_research', 'gemini_create_media', 'gemini_analyze'):
+                result, _ = agent._execute_tool({'tool': tool}, channel='debug', before_message_id=None,
+                                                allowed_files=set(), collected_sources=[])
+                self.assertFalse(result['ok'])
+                self.assertIn('未开放', result['error'])
+            web.assert_not_called()
+        self.assertEqual(self.app.store.list_feedback(), [])
+
+    def test_tenant_quota_serializes_instances_charges_orphans_and_allows_replay(self):
+        from concurrent.futures import ThreadPoolExecutor
+        inbox = self.app.inbox
+        peer = Application(self.rt, tenant_id='alice')
+        self.addCleanup(peer.close)
+        barrier = threading.Barrier(2)
+        def upload(instance, request_id):
+            payload = {'source': 'manual', 'request_id': request_id, 'text': 'abc'}
+            barrier.wait(timeout=5)
+            try:
+                return payload if not instance.upload(payload)['replayed'] else None
+            except OverflowError:
+                return None
+
+        with mock.patch('server.inbox.TENANT_MAX_INBOX_FILES', 1), ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(upload, inbox, 'first')
+            second = pool.submit(upload, peer.inbox, 'second')
+            accepted = [p for p in (first.result(), second.result()) if p]
+            self.assertEqual(len(accepted), 1)
+            self.assertTrue(inbox.upload(accepted[0])['replayed'])
+            with self.assertRaises(OverflowError):
+                peer.inbox.upload({'source': 'manual', 'request_id': 'third', 'text': 'abc'})
+            self.assertEqual(len(list(inbox.files.iterdir())), 1)
+            self.assertEqual(len(list((self.rt / '.dispatch-locks').glob('*.lock'))), 1)
+        (inbox.files / '.upload-incomplete').write_bytes(b'12345')
+        with mock.patch('server.inbox.TENANT_MAX_INBOX_BYTES', 9):
+            with self.assertRaises(OverflowError):
+                inbox.upload({'source': 'shortcut', 'request_id': 'over', 'text': 'ab'})
+            self.assertFalse(inbox.upload({'source': 'shortcut', 'request_id': 'exact', 'text': 'a'})['replayed'])
+        with self.assertRaises(ValueError):
+            inbox.upload({'source': 'manual', 'request_id': 'bridge', 'text': 'x', 'bridge_context': {}})
+        self.assertEqual(len(inbox.list()['items']), 2)
+
+    def test_watch_pending_delivery_does_not_consume_unroutable_quota(self):
+        store = self.app.store
+        now = self.app.agent.utc_now_iso()
+        action = store.create_proactive_action(topic_key='ai', kind='watch_alert', tier='L2',
+                                              status='pending_delivery', title='AI', result_text='example',
+                                              dedupe_key='watch-test', now_iso=now)
+        store.create_proactive_delivery(action_id=action['id'], topic_key='ai', text='example', now_iso=now)
+        state = store.proactive_quota_state(now, include_pending=True, route_resolver=self.app.watch.route_resolver)
+        self.assertEqual((state['day_used'], state['week_used']), (0, 0))
+
+    def test_eligible_tenant_research_surfaces_in_relevant_chat(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 4, 20, 6, tzinfo=timezone.utc)
+        store = self.app.store
+        research = self.app.proactive
+        research.now = lambda: now
+        with mock.patch('server.store_items.now_iso', return_value=now.isoformat()):
+            message, _ = store.ingest('api', 'travel', '上海旅行的天气如何？')
+        store.record_message_provenance(message['id'], 'api', verified_owner=True)
+        weather = {'status': 'ok', 'text': '上海晴天', 'title': '上海天气', 'url': 'https://example.org/weather'}
+        with mock.patch.object(research.web, 'weather', return_value=weather):
+            result = research.run_cycle()
+        action, = [a for a in result['actions'] if a['kind'] == 'research']
+        self.assertEqual((action['tier'], action['status'], action['payload']['gate_reason']),
+                         ('L1', 'ready', 'no_delivery_route'))
+        context = store.lookup_proactive_chat_context('上海天气', 'api', now=now)
+        self.assertEqual(context['nudge']['id'], action['id'])
+        self.assertEqual(store.db.execute('SELECT COUNT(*) FROM proactive_deliveries').fetchone()[0], 0)
+
+    def test_eligible_tenant_watch_uses_chat_despite_legacy_pending_delivery(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 4, 20, 6, tzinfo=timezone.utc)
+        when = now.isoformat()
+        store = self.app.store
+        store.update_proactive_config(level='balanced', max_l2_per_day=1)
+        old = store.create_proactive_action(topic_key='old', kind='research', tier='L2', status='pending_delivery',
+                                           title='Old alert', result_text='old', dedupe_key='old', now_iso=when)
+        store.create_proactive_delivery(action_id=old['id'], topic_key='old', text='old', now_iso=when)
+        store.add_watch_topic('deepseek', now_iso=when)
+        source = store.select_due_watch_sources(now=now)[0]
+        item = {'title': 'DeepSeek V4 official model release', 'url': 'https://example.org/news', 'published_at': when}
+        event, = store.record_watch_source_items_and_events(source=source, items=[item], effective_tier=1, now_dt=now)
+        watch = self.app.watch
+        watch.now = lambda: now
+        editor = mock.Mock(return_value={'decisions': [{'action': 'push_now', 'event_ids': [event['id']]}]})
+        with mock.patch.object(watch, '_editor', editor), mock.patch.object(store, 'select_due_watch_sources', return_value=[]):
+            result = watch.run_cycle()
+        editor.assert_called_once()
+        action, = result['actions']
+        self.assertEqual((action['tier'], action['status'], action['payload']['gate_reason']),
+                         ('L1', 'ready', 'no_delivery_route'))
+        self.assertEqual(store.lookup_proactive_chat_context('DeepSeek', 'api', now=now)['nudge']['id'], action['id'])
+        self.assertEqual([r[0] for r in store.db.execute('SELECT action_id FROM proactive_deliveries')], [old['id']])
+
+    def test_tenant_web_access_strict_https_no_proxy_no_redirect_no_fakeip(self):
+        import time
+        from server import web_access
+
+        # HTTP rejected in strict tenant mode
+        with self.assertRaises(WebError):
+            normalize_url('http://example.com/news', https_only=True)
+        with self.assertRaises(WebError):
+            normalize_url('https://example.com:0/news', https_only=True)
+
+        # Fake-IP fallback disabled in strict tenant mode (198.18.x.x fails closed!)
+        fake_records = [(2, 1, 6, '', ('198.18.0.10', 443))]
+        with mock.patch('server.web_access.socket.getaddrinfo', return_value=fake_records):
+            with self.assertRaises(WebError):
+                web_access.resolve_public('example.com', 443, 2, allow_fake_ip_fallback=False)
+
+        # Loopback proxy completely bypassed when allow_proxy=False
+        with mock.patch.dict(os.environ, {'HTTPS_PROXY': 'http://127.0.0.1:7890'}), \
+             mock.patch('server.web_access.socket.create_connection', return_value='direct-sock') as mk_conn, \
+             mock.patch('server.web_access.http.client.HTTPConnection') as mk_proxy:
+            sock = web_access.open_socket('93.184.216.34', 443, 'https', 5, allow_proxy=False)
+            self.assertEqual(sock, 'direct-sock')
+            mk_conn.assert_called_once()
+            mk_proxy.assert_not_called()
+
+        # Redirect (302) rejected with zero follow-ups in strict tenant mode
+        calls = []
+
+        def fake_requester(url, address, timeout, max_bytes, extra_headers=None):
+            calls.append((url, address))
+            return {'status': 302, 'headers': {'location': 'https://other.example.com/next'}, 'body': b''}
+
+        web = WebAccess(timeout=5, resolver=lambda h, p, t: ['93.184.216.34'], requester=fake_requester, strict_tenant_egress=True)
+        with self.assertRaises(WebError):
+            web._download('https://example.com/feed.xml', time.monotonic() + 5)
+        self.assertEqual(len(calls), 1)
+        # HTTP directly rejected at _download entrypoint too
+        with self.assertRaises(WebError):
+            web._download('http://example.com/feed.xml', time.monotonic() + 5)
+        self.assertEqual(len(calls), 1)
+
+
+class TestCaddyComposeFirewallLifecycleAndBackup(unittest.TestCase):
+    def test_caddyfile_raw_uri_and_namespace_isolation_rules(self):
+        raw_bad = re.compile(tenants.RAW_URI_BAD_REGEX)
+        unknown_t = re.compile(tenants.UNKNOWN_TENANT_REGEX)
+
+        # Ambiguous / traversal / encoded / double-slash raw paths rejected BEFORE dispatch
+        for bad_uri in (
+            '/t//alice/health',
+            '/t/alice//health',
+            '/t/alice/../api/state',
+            '/t/alice/./health',
+            '/t/alice/%2e%2e/api/state',
+            '/t%2falice/health',
+            '/t/alice%2Fhealth',
+            '/t/alice%5chealth',
+            '/t/alice\\health',
+            '/t/alice%00/health',
+            '/t/alice;/health',
+        ):
+            self.assertIsNotNone(raw_bad.search(bad_uri), f'bad_uri must catch {bad_uri!r}')
+
+        # Legitimate paths & queries (including URL in query string!) MUST NOT be falsely blocked
+        for ok_uri in (
+            '/health',
+            '/api/watch/digest?topic=https://example.com/a//b&limit=5',
+            '/t/alice/health',
+            '/t/alice/api/v1/mcp',
+            '/t/alice/api/watch/topics/%E7%BE%8E%E8%82%A1/mute',
+        ):
+            self.assertIsNone(raw_bad.search(ok_uri), f'bad_uri falsely blocked {ok_uri!r}')
+
+        # Bare, mixed-case, unknown, neighboring /t paths caught by terminal @unknown_tenant
+        for u_uri in ('/t', '/t/', '/t?x=1', '/T/alice/health', '/t/alice', '/t/alice2/health', '/t/suspended/health'):
+            self.assertIsNotNone(unknown_t.search(u_uri), f'unknown_tenant must catch {u_uri!r}')
+        self.assertIsNone(unknown_t.search('/health'))
+        self.assertIsNone(unknown_t.search('/api/state'))
+
+        # Rendered Caddyfile structure & ordering
+        caddy = tenants.render_caddyfile([{'id': 'alice'}, {'id': 'bob'}])
+        self.assertIn('admin unix//tmp/caddy-admin.sock', caddy)
+        self.assertIn('header_down -Set-Cookie', caddy)
+        self.assertIn('flush_interval -1', caddy)
+        self.assertLess(caddy.index('@bad_uri'), caddy.index('@tenant_alice'))
+        self.assertLess(caddy.index('@tenant_alice'), caddy.index('@tenant_bob'))
+        self.assertLess(caddy.index('@tenant_bob'), caddy.index('@unknown_tenant'))
+        self.assertLess(caddy.index('@unknown_tenant'), caddy.index('reverse_proxy backend:8765'))
+
+        # Last tenant suspended -> @unknown_tenant STILL blocks /t/* before owner!
+        caddy_empty = tenants.render_caddyfile([])
+        self.assertNotIn('@tenant_', caddy_empty)
+        self.assertIn('@unknown_tenant', caddy_empty)
+        self.assertLess(caddy_empty.index('@unknown_tenant'), caddy_empty.index('reverse_proxy backend:8765'))
+
+    def test_lifecycle_rotation_policy_downgrade_render_and_firewall(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            owner_rt = base / 'owner' / 'runtime'
+            oapp = Application(owner_rt, demo=True)
+            oapp.close()
+
+            troot = base / 'tenants-root'
+            _bootstrap_tenant(troot, 'alice', grants=['chat', 'memory:read', 'memory:write'], owner_state_dir=base / 'owner')
+
+            # set-model via stdin/file (no secret in registry/compose/caddyfile!)
+            secret_key = 'fixture-key-alice-private-key-99999999999999999'
+            key_file = base / 'alice.key'
+            key_file.write_text(secret_key + '\n', encoding='utf-8')
+            os.chmod(key_file, 0o600)
+            mres = tenants.set_tenant_model(
+                troot, 'alice',
+                base_url='https://api.deepseek.com/v1',
+                model='deepseek-chat',
+                api_key=secret_key,
+                restart_if_running=False,
+            )
+            self.assertTrue(mres['ok'])
+            # Provider change with blank key rejected by CLI helper too
+            with self.assertRaises(tenants.TenantError):
+                tenants.set_tenant_model(
+                    troot, 'alice',
+                    base_url='https://api.other.com/v1',
+                    model='other',
+                    api_key='',
+                    restart_if_running=False,
+                )
+
+            # Policy downgrade immediately revokes removed tool upon reload
+            tenants.set_tenant_policy(troot, 'alice', grants=['chat'], restart_if_running=False)
+            app = Application(troot / 'tenants' / 'alice' / 'runtime', demo=True, tenant_id='alice', tenant_mode=True)
+            try:
+                self.assertEqual(app.mcp_policy.grants, frozenset({'chat'}))
+                self.assertFalse(app.mcp_policy.has_grant('memory:write'))
+            finally:
+                app.close()
+
+            # Real token rotation generates brand-new token & records revoked hash
+            old_tok = (troot / 'tenants' / 'alice' / 'runtime' / 'mcp.token').read_text().strip()
+            rres = tenants.rotate_tenant_mcp_token(troot, 'alice', owner_state_dir=base / 'owner', restart_if_running=False)
+            new_tok = (troot / 'tenants' / 'alice' / 'runtime' / 'mcp.token').read_text().strip()
+            self.assertNotEqual(old_tok, new_tok)
+            self.assertEqual(rres['revoked_count'], 1)
+            reg = tenants.load_registry(troot)
+            self.assertIn(hashlib.sha256(old_tok.encode()).hexdigest(), reg['tenants']['alice']['revoked_token_hashes'])
+
+            # Render compose & caddyfile: zero secrets leaked, strict hardening flags present
+            render_res = tenants.render_all(troot)
+            compose_doc = json.loads(Path(render_res['tenants_compose']).read_text(encoding='utf-8'))
+            svc = compose_doc['services']['tenant-alice']
+            self.assertTrue(svc['read_only'])
+            self.assertEqual(svc['cap_drop'], ['ALL'])
+            self.assertEqual(svc['pull_policy'], 'never')
+            self.assertNotIn('ports', svc)
+            self.assertIn('--metrics-port', svc['command'])
+            self.assertEqual(svc['environment']['PA_TENANT_MODE'], '1')
+            self.assertEqual(svc['environment']['PA_TENANT_ID'], 'alice')
+            self.assertEqual(svc['environment']['PA_PROACTIVE_SCHEDULER'], '0')
+            for gpath in (render_res['caddyfile'], render_res['tenants_compose'], render_res['https_override'], str(troot / 'registry.json')):
+                txt = Path(gpath).read_text(encoding='utf-8')
+                self.assertNotIn(secret_key, txt)
+                self.assertNotIn(new_tok, txt)
+
+            # Suspend -> omit from active render, retain data -> resume -> delete -> explicit purge
+            tenants.set_tenant_status(troot, 'alice', 'suspended')
+            r_susp = tenants.render_all(troot)
+            self.assertEqual(r_susp['active_tenants'], [])
+            self.assertTrue((troot / 'tenants' / 'alice' / 'runtime' / 'state.sqlite3').is_file())
+            tenants.set_tenant_status(troot, 'alice', 'active')
+            tenants.delete_tenant(troot, 'alice')
+            self.assertTrue((troot / 'tenants' / 'alice' / 'runtime' / 'state.sqlite3').is_file())
+            with self.assertRaises(tenants.TenantError):
+                tenants.purge_tenant_data(troot, 'alice', confirm_tenant_id='wrong')
+            pres = tenants.purge_tenant_data(troot, 'alice', confirm_tenant_id='alice')
+            self.assertTrue(pres['purged'])
+            self.assertFalse((troot / 'tenants' / 'alice').exists())
+
+            # Firewall rules & https_setup helper
+            fw = tenants.render_firewall_rules()
+            self.assertIn('DOCKER-USER', fw)
+            self.assertIn('169.254.0.0/16', fw)
+            self.assertIn('--dport 443 -j RETURN', fw)
+            host, env_file = https_setup.configure('agent.example.org', base / 'https-cfg')
+            self.assertEqual(host, 'agent.example.org')
+            self.assertTrue(env_file.is_file())
+
+    def test_encrypted_tenant_backup_restore_and_revocation_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            troot = base / 'tenants-root'
+            _bootstrap_tenant(troot, 'alice')
+            rt_a = troot / 'tenants' / 'alice' / 'runtime'
+
+            # Populate Alice WAL DB + inbox attachment + model.json
+            app_a = Application(rt_a, demo=True, tenant_id='alice', tenant_mode=True)
+            try:
+                app_a.create_item({'title': 'Backup Verify Task'})
+                app_a.inbox.upload({
+                    'request_id': 'bk-1', 'source': 'manual', 'title': 'Doc',
+                    'file': {
+                        'name': 'doc.txt', 'content_type': 'text/plain',
+                        'data_base64': base64.b64encode(b'encrypted tenant payload').decode(),
+                    },
+                })
+                app_a.save_model_settings({
+                    'base_url': 'https://api.deepseek.com/v1',
+                    'model': 'deepseek-chat',
+                    'api_key': 'fixture-key-alice-backup-key-1234567890',
+                })
+                old_mcp = app_a.mcp_token
+            finally:
+                app_a.close()
+
+            bdir = base / 'bk-alice' / 'archives'
+            mdir = base / 'bk-alice' / 'meta'
+            mdir.mkdir(parents=True, mode=0o700)
+            kfile = mdir / 'backup.key'
+            cloud_backup.generate_key_file(kfile, forbidden_roots=(troot,))
+
+            # Must refuse sharing owner default backup_dir or missing explicit key_file
+            with self.assertRaises(cloud_backup.BackupError):
+                cloud_backup.run_backup(runtime_dir=rt_a, tenant_id='alice', meta_dir=mdir, key_file=kfile, update_lock_path=None)
+            with self.assertRaises(cloud_backup.BackupError):
+                cloud_backup.run_backup(runtime_dir=rt_a, tenant_id='alice', backup_dir=bdir, meta_dir=mdir, update_lock_path=None)
+
+            # Owner backup pointed at Alice's tenant runtime MUST FAIL CLOSED
+            owner_bdir = base / 'bk-owner' / 'archives'
+            owner_mdir = base / 'bk-owner' / 'meta'
+            owner_mdir.mkdir(parents=True, mode=0o700)
+            owner_kfile = owner_mdir / 'backup.key'
+            cloud_backup.generate_key_file(owner_kfile, forbidden_roots=(troot,))
+            with self.assertRaises(cloud_backup.BackupError):
+                cloud_backup.run_backup(
+                    runtime_dir=rt_a, backup_dir=owner_bdir, meta_dir=owner_mdir,
+                    key_file=owner_kfile, update_lock_path=None,
+                )
+
+            # Valid tenant Alice backup
+            bk_res = cloud_backup.run_backup(
+                runtime_dir=rt_a,
+                tenant_id='alice',
+                backup_dir=bdir,
+                meta_dir=mdir,
+                key_file=kfile,
+                update_lock_path=None,
+            )
+            archive_path = Path(bk_res['archive_path'])
+            ring = cloud_backup.load_key_ring(kfile)
+
+            # Cross-tenant (Alice -> Bob) and Tenant -> Owner restores MUST FAIL CLOSED
+            with self.assertRaises(cloud_backup.BackupError):
+                cloud_backup.restore_archive(
+                    archive_path, base / 'restore-bob', ring,
+                    active_state_dir=rt_a, expected_tenant_id='bob',
+                )
+            with self.assertRaises(cloud_backup.BackupError):
+                cloud_backup.restore_archive(
+                    archive_path, base / 'restore-owner', ring,
+                    active_state_dir=rt_a, expected_tenant_id=None,
+                )
+
+            # Old archive cannot revive a revoked MCP token!
+            revoked_hash = hashlib.sha256(old_mcp.encode('utf-8')).hexdigest()
+            with self.assertRaises(cloud_backup.BackupError):
+                cloud_backup.restore_archive(
+                    archive_path, base / 'restore-revoked', ring,
+                    active_state_dir=rt_a, expected_tenant_id='alice',
+                    revoked_token_hashes=[revoked_hash],
+                )
+
+            # Valid Alice restore round-trips DB, attachment, model.json & policy cleanly!
+            restored = cloud_backup.restore_archive(
+                archive_path, base / 'restore-alice-ok', ring,
+                active_state_dir=rt_a, expected_tenant_id='alice',
+            )
+            self.assertEqual(restored['tenant_id'], 'alice')
+            self.assertEqual(restored['mandatory_inbox_files'], 1)
+            restored_app = Application(base / 'restore-alice-ok' / 'runtime', demo=True, tenant_id='alice', tenant_mode=True)
+            try:
+                titles = [i['title'] for i in restored_app.store.list_items()]
+                self.assertIn('Backup Verify Task', titles)
+                self.assertEqual(restored_app.agent.base, 'https://api.deepseek.com/v1')
+            finally:
+                restored_app.close()
+
+
+class _ApplyDocker:
+    """Stateful Docker CLI double for validating operations across separate apply calls."""
+
+    def __init__(self, test, root, data_dir):
+        self.test = test
+        self.root = root
+        self.data_dir = data_dir
+        self.gateway_name = 'personal-agent-https-https-gateway-1'
+        self.gateway = None
+        self.containers = {}
+        self.networks = {}
+        self.routes = set()
+        self.events = []
+        self.fail_event = None
+        self.edit_model = None
+
+    def event(self, name):
+        self.events.append(name)
+        if self.fail_event == name:
+            self.fail_event = None
+            raise tenants.TenantError('injected Docker failure at ' + name)
+
+    def model(self):
+        path = self.root / 'generated' / 'compose.https.tenants.yaml'
+        config = json.loads(path.read_text())
+        config['name'] = tenants.DEFAULT_HTTPS_PROJECT
+        service = config['services']['https-gateway']
+        self.test.assertIn('$$tenant', service['volumes'][0]['source'])
+        service['volumes'][0]['source'] = service['volumes'][0]['source'].replace('$$', '$')
+        # Compose resolves relative sources, expands env_file, and normalizes ports and networks.
+        service['image'] = 'caddy:2.9-alpine'
+        service['environment'] = {'PA_PUBLIC_DOMAIN': 'agent.example.org'}
+        service['ports'] = [{'target': port, 'published': str(port), 'protocol': 'tcp'} for port in (80, 443)]
+        service['networks'] = dict.fromkeys(service['networks'])
+        for sub in ('data', 'config'):
+            service['volumes'].append({'type': 'bind', 'source': str(self.data_dir / ('caddy-' + sub)),
+                                       'target': '/' + sub})
+        if self.edit_model:
+            self.edit_model(config, service)
+        return config
+
+    def switch(self, filename):
+        text = (self.root / 'generated' / filename).read_text()
+        self.test.assertIn('@unknown_tenant', text)
+        self.routes = set(re.findall(r'reverse_proxy tenant-([a-z0-9-]+):8765', text))
+        for tid in self.routes:
+            self.test.assertIn('pa-tenant-' + tid, self.containers)
+            self.test.assertIn('pa-tenant-net-' + tid, self.gateway['NetworkSettings']['Networks'])
+
+    def __call__(self, cmd, **kwargs):
+        from subprocess import CompletedProcess
+        args = cmd[1:]
+        response = ''
+        if args[:2] in (['container', 'inspect'], ['network', 'inspect']):
+            kind, _, name = args
+            if kind == 'container':
+                record = self.gateway if name == self.gateway_name else self.containers.get(name)
+            else:
+                record = self.networks.get(name)
+            if record is None:
+                return CompletedProcess(cmd, 1, '', 'No such ' + kind + ': ' + name)
+            response = json.dumps([record])
+        elif args[:2] == ['inspect', '--format']:
+            response = 'true' if args[-1] in self.containers else 'false'
+        elif args[0] == 'run':
+            self.event('validate caddy')
+        elif 'config' in args and args[-2:] == ['--format', 'json']:
+            self.event('config')
+            response = json.dumps(self.model())
+        elif args[0] == 'compose' and 'up' in args:
+            if 'https-gateway' in args:
+                self.event('handover')
+                model = self.model()
+                service = model['services']['https-gateway']
+                self.gateway = {
+                    'State': {'Running': True},
+                    'HostConfig': {'PortBindings': {
+                        f"{p['target']}/tcp": [{'HostIp': p.get('host_ip', ''), 'HostPort': str(p['published'])}]
+                        for p in service['ports']
+                    }},
+                    'Config': {'Cmd': service['command'], 'Image': service['image'],
+                               'Env': ['PA_PUBLIC_DOMAIN=' + service['environment']['PA_PUBLIC_DOMAIN']]},
+                    'NetworkSettings': {'Networks': {n['name']: {} for n in model['networks'].values()}},
+                    'Mounts': [{'Type': v['type'], 'Source': v['source'], 'Destination': v['target'],
+                                'RW': not v.get('read_only', False)} for v in service['volumes']],
+                }
+                self.switch('Caddyfile')
+            else:
+                self.event('up tenants')
+                self.test.assertEqual(args[args.index('-p') + 1], tenants.DEFAULT_TENANTS_PROJECT)
+                doc = json.loads(Path(args[args.index('-f') + 1]).read_text())
+                for network in doc['networks'].values():
+                    for name, existing in self.networks.items():
+                        if name != network['name']:
+                            self.test.assertNotEqual(existing['IPAM'], network['ipam'])
+                    self.networks[network['name']] = {'Labels': network['labels'], 'IPAM': network['ipam']}
+                for service in doc['services'].values():
+                    self.test.assertIn('$$tenant', service['volumes'][0]['source'])
+                    self.containers[service['container_name']] = {'Config': {'Labels': service['labels']}}
+        elif args[0] == 'exec' and args[1] in self.containers:
+            self.event('health ' + args[1])
+        elif args[:2] == ['network', 'connect']:
+            self.event('connect ' + args[2])
+            self.test.assertIn(args[2], self.networks)
+            self.gateway['NetworkSettings']['Networks'][args[2]] = {}
+        elif args[:2] == ['exec', self.gateway_name]:
+            self.event('reload')
+            self.switch(Path(args[args.index('--config') + 1]).name)
+        elif args[:2] == ['network', 'disconnect']:
+            self.event('disconnect ' + args[2])
+            del self.gateway['NetworkSettings']['Networks'][args[2]]
+        elif args[:2] == ['rm', '-f']:
+            self.event('rm ' + args[2])
+            del self.containers[args[2]]
+        elif args[:2] == ['network', 'rm']:
+            self.event('rm ' + args[2])
+            self.test.assertNotIn(args[2], self.gateway['NetworkSettings']['Networks'])
+            del self.networks[args[2]]
+        else:
+            self.test.fail(f'Unexpected Docker command {args}')
+        return CompletedProcess(cmd, 0, response, '')
+
+
+class TestTenantApply(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        base = Path(directory.name)
+        self.root = base / 'operator $tenant'
+        _, self.env = https_setup.configure('agent.example.org', base / 'https')
+        self.docker = _ApplyDocker(self, self.root, self.env.parent)
+        patcher = mock.patch.object(tenants, '_run_cmd', side_effect=self.docker)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def apply(self, *ids):
+        result = tenants.apply_tenants(self.root, https_env_file=self.env, skip_admission_check=True)
+        self.assertEqual(result['active_tenants'], sorted(ids))
+        self.assertEqual(self.docker.routes, set(ids))
+        networks = {tenants.tenant_network_name(tid) for tid in ids}
+        self.assertEqual(set(self.docker.networks), networks)
+        self.assertEqual(set(self.docker.gateway['NetworkSettings']['Networks']), networks | {tenants.DEFAULT_OWNER_NETWORK})
+        self.assertEqual(set(self.docker.containers), {tenants.tenant_container_name(tid) for tid in ids})
+        self.assertIsNone(tenants.load_applied(self.root)['in_progress_generation'])
+        return result
+
+    def test_apply_churn_preview_and_idempotence(self):
+        _bootstrap_tenant(self.root, 'alice')
+        self.assertEqual(self.apply('alice')['handover_mode'], 'initial_handover')
+        self.assertLess(self.docker.events.index('handover'), self.docker.events.index('reload'))
+        _bootstrap_tenant(self.root, 'bob')
+        self.docker.events.clear()
+        self.assertEqual(self.apply('alice', 'bob')['handover_mode'], 'live_reload')
+        events = self.docker.events
+        self.assertLess(events.index('health pa-tenant-bob'), events.index('connect pa-tenant-net-bob'))
+        self.assertLess(events.index('connect pa-tenant-net-bob'), events.index('reload'))
+        self.docker.events.clear()
+        self.assertEqual(self.apply('alice', 'bob')['generation'], 2)
+        self.assertFalse(any(ev.startswith(('handover', 'connect ', 'disconnect ', 'rm ')) for ev in self.docker.events))
+
+        tenants.delete_tenant(self.root, 'alice')
+        _bootstrap_tenant(self.root, 'carol')
+        live = self.root / 'generated' / 'Caddyfile'
+        previous = live.read_bytes()
+        preview = tenants.render_all(self.root)
+        self.assertNotEqual(Path(preview['caddyfile']).read_bytes(), previous)
+        self.assertEqual(live.read_bytes(), previous)
+        self.docker.events.clear()
+        self.apply('bob', 'carol')
+        events = self.docker.events
+        self.assertLess(events.index('connect pa-tenant-net-carol'), events.index('reload'))
+        self.assertLess(events.index('reload'), events.index('disconnect pa-tenant-net-alice'))
+        self.assertLess(events.index('disconnect pa-tenant-net-alice'), events.index('rm pa-tenant-alice'))
+        self.assertLess(events.index('rm pa-tenant-alice'), events.index('rm pa-tenant-net-alice'))
+
+        tenants.set_tenant_status(self.root, 'bob', 'suspended')
+        self.apply('carol')
+        tenants.set_tenant_status(self.root, 'bob', 'active')
+        self.apply('bob', 'carol')
+        tenants.delete_tenant(self.root, 'carol')
+        self.apply('bob')
+        tenants.set_tenant_status(self.root, 'bob', 'suspended')
+        empty = self.apply()
+        self.docker.events.clear()
+        self.assertEqual(self.apply()['generation'], empty['generation'])
+        self.assertFalse(any(ev.startswith(('handover', 'connect ', 'disconnect ', 'rm ', 'up tenants'))
+                             for ev in self.docker.events))
+
+    def test_apply_retry_before_and_after_ingress_switch(self):
+        _bootstrap_tenant(self.root, 'alice')
+        self.apply('alice')
+        _bootstrap_tenant(self.root, 'bob')
+        self.docker.fail_event = 'reload'
+        with self.assertRaises(tenants.TenantError):
+            self.apply('alice', 'bob')
+        pending = tenants.load_applied(self.root)
+        self.assertEqual(pending['in_progress_generation'], 2)
+        self.assertIn('pa-tenant-net-bob', pending['managed_networks'])
+        self.assertEqual(self.docker.routes, {'alice'})
+        live = self.root / 'generated' / 'Caddyfile'
+        self.assertNotIn('reverse_proxy tenant-bob:', live.read_text())
+
+        # Change the desired state while recovering and prune the never-committed tenant.
+        tenants.delete_tenant(self.root, 'bob')
+        with self.assertRaises(tenants.TenantError):
+            tenants.purge_tenant_data(self.root, 'bob', confirm_tenant_id='bob')
+        self.assertEqual(self.apply('alice')['generation'], 2)
+        tenants.delete_tenant(self.root, 'alice')
+        self.docker.fail_event = 'rm pa-tenant-net-alice'
+        with self.assertRaises(tenants.TenantError):
+            self.apply()
+        self.assertEqual(self.docker.routes, set())
+        self.assertNotIn('reverse_proxy tenant-alice:', live.read_text())
+        pending = tenants.load_applied(self.root)
+        self.assertEqual(pending['in_progress_generation'], 3)
+        self.assertEqual(pending['active_tenants'], ['alice'])
+        self.assertEqual(self.apply()['generation'], 3)
+
+    def test_apply_repairs_a_gateway_with_an_incorrect_published_port(self):
+        _bootstrap_tenant(self.root, 'alice')
+        self.apply('alice')
+        self.docker.gateway['HostConfig']['PortBindings']['443/tcp'][0]['HostPort'] = '8443'
+        result = self.apply('alice')
+        self.assertEqual(result['handover_mode'], 'initial_handover')
+        self.assertEqual(self.docker.gateway['HostConfig']['PortBindings']['443/tcp'][0]['HostPort'], '443')
+
+    def test_validate_resolved_https_model_before_mutation(self):
+        _bootstrap_tenant(self.root, 'alice')
+        mutations = {
+            'wrong compose project': lambda m, g: m.update(name='different-project'),
+            'duplicate generated mount': lambda m, g: g['volumes'].append(g['volumes'][0]),
+            'writable generated mount': lambda m, g: g['volumes'][0].update(read_only=False),
+            'wrong generated source': lambda m, g: g['volumes'][0].update(source='/unexpected'),
+            'missing data': lambda m, g: g['volumes'].pop(1),
+            'wrong config source': lambda m, g: g['volumes'][2].update(source='/unexpected'),
+            'wrong domain': lambda m, g: g['environment'].update(PA_PUBLIC_DOMAIN='other.example.org'),
+            'missing http port': lambda m, g: g['ports'].pop(0),
+            'loopback listener': lambda m, g: g['ports'][1].update(host_ip='127.0.0.1'),
+            'wrong https port': lambda m, g: g['ports'][1].update(published='8443'),
+            'wrong owner network': lambda m, g: m['networks']['assistant'].update(name='wrong'),
+            'wrong tenant network': lambda m, g: m['networks']['net_alice'].update(name='wrong'),
+            'extra network': lambda m, g: g['networks'].update(net_other=None),
+        }
+        for label, mutation in mutations.items():
+            with self.subTest(label=label):
+                self.docker.events.clear()
+                self.docker.edit_model = mutation
+                with self.assertRaises(tenants.TenantError):
+                    self.apply('alice')
+                self.assertEqual(self.docker.events, ['validate caddy', 'config'])
+                self.assertFalse((self.root / 'applied.json').exists())
+                self.assertFalse((self.root / 'generated' / 'Caddyfile').exists())
+
+    def test_apply_requires_current_tenant_access_after_restore(self):
+        _bootstrap_tenant(self.root, 'alice')
+        self.apply('alice')
+        runtime = tenants.tenant_runtime_dir(self.root, 'alice')
+        compose_path = self.root / 'generated' / 'compose.tenants.yaml'
+
+        def revision():
+            service = json.loads(compose_path.read_text())['services']['tenant-alice']
+            return service['labels']['pa.access_revision']
+
+        original_revision = revision()
+        token = runtime / 'mcp.token'
+        old_token = token.read_bytes()
+        tenants.rotate_tenant_mcp_token(self.root, 'alice', restart_if_running=False)
+        current_token = token.read_bytes()
+        token.write_bytes(old_token)
+        self.docker.events.clear()
+        with self.assertRaisesRegex(tenants.TenantError, '吊销'):
+            self.apply('alice')
+        self.assertEqual(self.docker.events, [])
+        token.write_bytes(current_token)
+        self.apply('alice')
+        rotated_revision = revision()
+        self.assertNotEqual(original_revision, rotated_revision)
+
+        policy = runtime / 'mcp_policy.json'
+        old_policy = policy.read_bytes()
+        tenants.set_tenant_policy(self.root, 'alice', grants=['chat'], restart_if_running=False)
+        current_policy = policy.read_bytes()
+        policy.write_bytes(old_policy)
+        self.docker.events.clear()
+        with self.assertRaisesRegex(tenants.TenantError, '策略'):
+            self.apply('alice')
+        self.assertEqual(self.docker.events, [])
+        policy.write_bytes(current_policy)
+        self.apply('alice')
+        self.assertNotEqual(revision(), rotated_revision)
+
+    def test_retirement_under_low_disk_and_memory(self):
+        _bootstrap_tenant(self.root, 'alice')
+        with mock.patch.object(tenants.shutil, 'disk_usage', return_value=mock.Mock(free=1)), \
+             mock.patch.object(tenants, '_available_host_ram_mib', return_value=1):
+            with self.assertRaises(tenants.TenantError):
+                tenants.apply_tenants(self.root, https_env_file=self.env)
+            self.apply('alice')
+            tenants.set_tenant_status(self.root, 'alice', 'suspended')
+            result = tenants.apply_tenants(self.root, https_env_file=self.env)
+        self.assertEqual(result['active_tenants'], [])
+        self.assertEqual(result['admission']['new_tenant_count'], 0)
+        self.assertEqual(self.docker.routes, set())
+
+    def test_caddy_query_boundary_headers_and_firewall(self):
+        for segment in ('.', '..'):
+            self.assertRegex('/t/alice/' + segment + '?page=1', tenants.RAW_URI_BAD_REGEX)
+        self.assertNotRegex('/t/alice/health?link=/../test', tenants.RAW_URI_BAD_REGEX)
+        caddy = tenants.render_caddyfile([{'id': 'alice'}])
+        self.assertIn('header_up -Cookie', caddy)
+        self.assertNotIn('header_up -Origin', caddy)
+        self.assertIn('header_down -Location', caddy)
+        rules = tenants.render_firewall_rules()
+        self.assertLess(rules.index('--physdev-is-bridged'), rules.index('-d "$blocked" -j DROP'))
+
+
+class TestTenantCloudCommands(unittest.TestCase):
+    def test_serve_disables_metrics_and_rejects_host_tokens_before_startup(self):
+        from ops import cloud_entry
+        from server import http_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(_bootstrap_tenant(Path(tmp) / 'registry', 'alice')['runtime_dir'])
+            env = {'PA_TENANT_MODE': '1', 'PA_TENANT_ID': 'alice'}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(os, 'umask'), \
+                    mock.patch.object(cloud_entry, 'Server') as server, \
+                    mock.patch.object(cloud_entry, 'MetricsServer') as metrics, mock.patch('builtins.print'):
+                cloud_entry.main(['serve', '--state-dir', str(runtime), '--metrics-port', '18876'])
+                server.return_value.__enter__.return_value.serve_forever.assert_called_once_with()
+                metrics.assert_not_called()
+                with mock.patch.object(cloud_entry, 'Application') as app:
+                    for command in ('runner-token', 'metrics-token'):
+                        with self.subTest(command=command), self.assertRaises(SystemExit):
+                            cloud_entry.main([command, '--state-dir', str(runtime)])
+                    app.assert_not_called()
+                with mock.patch.object(http_server, 'Application') as direct_app:
+                    with self.assertRaises(SystemExit):
+                        http_server.main(['metrics-token', '--state-dir', str(runtime)])
+                    direct_app.assert_not_called()
+            self.assertFalse((runtime / 'metrics.token').exists())
+            self.assertFalse((runtime / 'runner.token').exists())
+
+    def test_token_commands_check_mount_and_bootstrap_requires_empty_directory(self):
+        from ops import cloud_entry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner = root / 'owner'
+            Application(owner, demo=True).close()
+            tenant = Path(_bootstrap_tenant(root / 'registry', 'alice')['runtime_dir'])
+            incomplete = root / 'incomplete'
+            incomplete.mkdir()
+            (incomplete / 'mcp_policy.json').write_text('{}')
+            incomplete.chmod(0o750)
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(os, 'umask'):
+                for command in ('mcp-token', 'runner-token'):
+                    with self.subTest(command=command), self.assertRaises(ValueError):
+                        cloud_entry.main([command, '--state-dir', str(tenant)])
+                with self.assertRaises(SystemExit):
+                    cloud_entry.main(['init-tenant', '--tenant-id', 'alice', '--state-dir', str(incomplete)])
+                self.assertEqual(stat.S_IMODE(incomplete.stat().st_mode), 0o750)
+                self.assertEqual({p.name for p in incomplete.iterdir()}, {'mcp_policy.json'})
+                with mock.patch.dict(os.environ, {'PA_TENANT_ID': 'alice', 'PA_TENANT_MODE': '1'}):
+                    with self.assertRaises(ValueError):
+                        cloud_entry.main(['mcp-token', '--state-dir', str(owner)])
+                    with self.assertRaises(SystemExit):
+                        cloud_entry.main(['init-tenant', '--tenant-id', 'bob', '--state-dir', str(root / 'mismatch')])
+            self.assertFalse((tenant / 'runner.token').exists())
+            self.assertFalse((owner / 'mcp.token').exists())
+            self.assertFalse((root / 'mismatch').exists())
+
+    def test_backup_and_restore_cli_identity_and_revocation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            registry = base / 'registry'
+            runtime = Path(_bootstrap_tenant(registry, 'alice')['runtime_dir'])
+            archives = base / 'archives'
+            meta = base / 'meta'
+            keyfile = meta / 'backup.key'
+            cloud_backup.generate_key_file(keyfile)
+            backup_args = ['backup', '--runtime-dir', str(runtime), '--backup-dir', str(archives),
+                           '--meta-dir', str(meta), '--key-file', str(keyfile), '--no-update-lock', '--json']
+            with mock.patch.object(os, 'umask'), mock.patch('builtins.print') as output:
+                with self.assertRaisesRegex(cloud_backup.BackupError, 'tenant_id'):
+                    cloud_backup.main([*backup_args, '--tenant-id', 'bob'])
+                self.assertFalse((archives / '.pa-backup-tenant').exists())
+                self.assertFalse((meta / '.pa-backup-tenant').exists())
+                cloud_backup.main([*backup_args, '--tenant-id', 'alice'])
+                archive = json.loads(output.call_args.args[0])['archive_path']
+                args = ['--archive', archive, '--key-file', str(keyfile), '--json']
+                tenant_args = ['--tenant-id', 'alice', '--tenant-registry', str(registry / 'registry.json')]
+                cloud_backup.main(['restore-drill', *args, *tenant_args])
+                drill = json.loads(output.call_args.args[0])
+                self.assertEqual(drill['tenant_id'], 'alice')
+                self.assertTrue(drill['registry_revocations_checked'])
+                with mock.patch.object(Path, 'home', return_value=base / 'empty-home'):
+                    cloud_backup.main(['restore-drill', *args, '--tenant-id', 'alice'])
+                    self.assertFalse(json.loads(output.call_args.args[0])['registry_revocations_checked'])
+                    orphan = base / 'without-registry'
+                    with self.assertRaisesRegex(cloud_backup.BackupError, 'tenant-registry'):
+                        cloud_backup.main(['restore', *args, '--tenant-id', 'alice', '--destination', str(orphan)])
+                    self.assertFalse(orphan.exists())
+                for identity in ([], ['--tenant-id', 'bob']):
+                    with self.subTest(identity=identity), self.assertRaises(cloud_backup.BackupError):
+                        cloud_backup.main(['restore-drill', *args, *identity])
+                restored = base / 'restored'
+                cloud_backup.main(['restore', *args, *tenant_args, '--destination', str(restored)])
+                self.assertEqual(json.loads(output.call_args.args[0])['tenant_id'], 'alice')
+                self.assertTrue((restored / 'runtime' / 'state.sqlite3').is_file())
+
+                tenants.rotate_tenant_mcp_token(registry, 'alice', restart_if_running=False)
+                destination = base / 'revoked'
+                for command in (['restore-drill'], ['restore', '--destination', str(destination)]):
+                    with self.subTest(command=command), self.assertRaisesRegex(cloud_backup.BackupError, '吊销'):
+                        cloud_backup.main([*command, *args, *tenant_args])
+                self.assertFalse(destination.exists())
+                status_before = (meta / 'backup_status.json').read_bytes()
+                names_before = {p.name for p in archives.iterdir()}
+                for identity in ([], ['--tenant-id', 'bob']):
+                    with self.subTest(identity=identity), self.assertRaisesRegex(cloud_backup.BackupError, '绑定'):
+                        cloud_backup.main([*backup_args, *identity])
+                self.assertEqual(status_before, (meta / 'backup_status.json').read_bytes())
+                self.assertEqual(names_before, {p.name for p in archives.iterdir()})
+
+    def test_tenant_backup_requires_runtime_access_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            rt = Path(_bootstrap_tenant(base / 'tenants', 'alice')['runtime_dir'])
+            keyfile = base / 'backup.key'
+            cloud_backup.generate_key_file(keyfile)
+            for name in ('mcp.token', 'mcp_policy.json'):
+                path = rt / name
+                saved = path.read_bytes()
+                path.unlink()
+                with self.subTest(name=name), self.assertRaisesRegex(cloud_backup.BackupError, re.escape(name)):
+                    cloud_backup.run_backup(runtime_dir=rt, tenant_id='alice', key_file=keyfile,
+                                            backup_dir=base / 'archives', meta_dir=base / 'meta',
+                                            update_lock_path=None)
+                path.write_bytes(saved)
+                path.chmod(0o600)
+            with self.assertRaises(cloud_backup.BackupError):
+                cloud_backup._validate_model_json({'base_url': 'https://127.0.0.1/v1', 'model': 'test',
+                                                   'api_key': 'test'}, tenant_mode=True)
+
+    def test_backup_rejects_owner_paths_before_capture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            owner_meta = base / 'owner-meta'
+            with mock.patch.object(cloud_backup, 'DEFAULT_META_DIR', owner_meta):
+                for archive_dir, keyfile in [
+                    (base / 'isolated', owner_meta / 'backup.key'),
+                    (base / 'elsewhere' / '..' / 'owner-meta', base / 'separate' / 'backup.key'),
+                ]:
+                    with self.subTest(path=archive_dir), self.assertRaisesRegex(cloud_backup.BackupError, '禁目录|重叠'):
+                        cloud_backup.run_backup(runtime_dir=base / 'unused', tenant_id='alice',
+                                                backup_dir=archive_dir, meta_dir=base / 'meta', key_file=keyfile)
+
+    def test_https_env_keeps_path_literal_and_single_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with self.assertRaises(ValueError):
+                https_setup.configure('agent.example.org', base / 'bad\npath')
+            data = base / "operator's $config"
+            _, env = https_setup.configure('agent.example.org', data)
+            literal_path = str(data.resolve()).replace("'", "\\'")
+            self.assertEqual(env.read_text().splitlines(), ['PA_PUBLIC_DOMAIN=agent.example.org',
+                                                           f"PA_DATA_DIR='{literal_path}'"])
+            self.assertEqual(tenants.parse_env_file(env)['PA_DATA_DIR'], str(data.resolve()))
+            self.assertEqual(stat.S_IMODE(env.stat().st_mode), 0o600)
+
+
+class TestTenantProvisioningRegressions(unittest.TestCase):
+    def test_runtime_identity_sudo_fallback_and_explicit_precedence(self):
+        with mock.patch.object(os, 'geteuid', return_value=0), mock.patch.object(os, 'getegid', return_value=0):
+            with mock.patch.dict(os.environ, {'SUDO_UID': '1201', 'SUDO_GID': '1202'}, clear=True):
+                self.assertEqual(tenants._runtime_identity(None, None), (1201, 1202))
+                self.assertEqual(tenants._runtime_identity(1301, None), (1301, 1202))
+                self.assertEqual(tenants._runtime_identity(None, 1302), (1201, 1302))
+                for value in (0, -1, 2**32 - 1, True):
+                    with self.subTest(value=value), self.assertRaises(tenants.TenantError):
+                        tenants._runtime_identity(value, None)
+            for value in ('', '0', '-1', 'not-numeric', '4294967295'):
+                with self.subTest(value=value), mock.patch.dict(os.environ, {'SUDO_UID': value, 'SUDO_GID': '1001'}, clear=True):
+                    with self.assertRaises(tenants.TenantError):
+                        tenants._runtime_identity(None, None)
+            with mock.patch.dict(os.environ, {'SUDO_UID': '1001'}, clear=True), self.assertRaises(tenants.TenantError):
+                tenants._runtime_identity(None, None)
+        with mock.patch.object(os, 'geteuid', return_value=501), mock.patch.object(os, 'getegid', return_value=20), \
+                mock.patch.dict(os.environ, {'SUDO_UID': '1201', 'SUDO_GID': '1202'}):
+            self.assertEqual(tenants._runtime_identity(None, None), (501, 20))
+            with self.assertRaises(tenants.TenantError):
+                tenants._runtime_identity(502, 20)
+
+    def test_sudo_create_uses_nonroot_docker_user_and_private_control_tree(self):
+        operator = os.geteuid() or 1201
+        group = os.getegid() or 1202
+        container_uid = 12345 if operator != 12345 else 12346
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'control'
+            def docker(cmd, **kwargs):
+                self.assertEqual(cmd[cmd.index('--user') + 1], f'{container_uid}:{group}')
+                runtime = cmd[cmd.index('-v') + 1].removesuffix(':/data/runtime')
+                return tenants.subprocess.run(
+                    [tenants.sys.executable, '-I', str(tenants.REPO_ROOT / 'ops/cloud_entry.py'),
+                     'init-tenant', '--tenant-id', 'alice', '--state-dir', runtime],
+                    check=True, capture_output=True, text=True,
+                )
+            with mock.patch.object(os, 'geteuid', return_value=0), \
+                    mock.patch.dict(os.environ, {'SUDO_UID': str(operator), 'SUDO_GID': str(group)}), \
+                    mock.patch.object(os, 'chown') as chown, mock.patch.object(os, 'fchown'), \
+                    mock.patch.object(tenants, '_run_cmd', side_effect=docker):
+                result = tenants.create_tenant(root, 'alice', image='sha256:' + 'a' * 64, uid=container_uid, grants=['chat'])
+            runtime = Path(result['runtime_dir'])
+            for directory in (root, root / 'tenants', runtime.parent, runtime):
+                self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+            for file in (root / 'registry.json', root / '.tenants.lock', runtime / 'admin.token', runtime / 'mcp.token'):
+                self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o600)
+            tenant_paths = [Path(c.args[0]) for c in chown.call_args_list if c.args[1:] == (container_uid, group)]
+            self.assertIn('runtime', {p.name for p in tenant_paths})
+            self.assertTrue(all('runtime' in p.parts for p in tenant_paths))
+            entry = tenants.load_registry(root)['tenants']['alice']
+            self.assertEqual((entry['uid'], entry['gid']), (container_uid, group))
+
+    def test_rotation_checks_owner_services_devices_peer_credentials_and_revocations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'tenants-root'
+            owner = Path(tmp) / 'owner'
+            owner.mkdir()
+            service_token = 'service-' + '1' * 36
+            (owner / 'svc.token').write_text(service_token)
+            (owner / 'harnesses.json').write_text(json.dumps({'targets': {'host': {'token_file': 'svc.token'}}}))
+            alice = Path(_bootstrap_tenant(root, 'alice', owner_state_dir=owner)['runtime_dir'])
+            bob = Path(_bootstrap_tenant(root, 'bob', owner_state_dir=owner)['runtime_dir'])
+            peer = (bob / 'admin.token').read_text().strip()
+            device, revoked, fresh = ('device-' + '2' * 36, 'revoked-' + '3' * 36, 'fresh-' + '4' * 36)
+            with closing(sqlite3.connect(bob / 'state.sqlite3')) as db:
+                db.execute('INSERT INTO devices VALUES (?, ?)', (tenants.sha256_text(device), 'now'))
+                db.commit()
+            reg = tenants.load_registry(root)
+            reg['tenants']['alice']['revoked_token_hashes'] = [tenants.sha256_text(revoked)]
+            tenants.save_registry(root, reg)
+            with mock.patch.object(tenants.secrets, 'token_urlsafe', side_effect=[service_token, device, peer, revoked, fresh]) as roll:
+                tenants.rotate_tenant_mcp_token(root, 'alice', owner_state_dir=owner, restart_if_running=False)
+            self.assertEqual(roll.call_count, 5)
+            self.assertEqual((alice / 'mcp.token').read_text().strip(), fresh)
+            (bob / 'admin.token').write_text('malformed')
+            with self.assertRaises(tenants.TenantError):
+                tenants.rotate_tenant_mcp_token(root, 'alice', owner_state_dir=owner, restart_if_running=False)
+            self.assertEqual((alice / 'mcp.token').read_text().strip(), fresh)
+
+    def test_registry_failure_preserves_previous_token_and_allows_create_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'control'
+            with mock.patch.object(tenants, 'save_registry', side_effect=OSError('disk full')), self.assertRaises(OSError):
+                _bootstrap_tenant(root, 'alice')
+            self.assertFalse((root / 'tenants/alice').exists())
+            runtime = Path(_bootstrap_tenant(root, 'alice')['runtime_dir'])
+            old = (runtime / 'mcp.token').read_bytes()
+            with mock.patch.object(tenants, 'save_registry', side_effect=OSError('disk full')), self.assertRaises(OSError):
+                tenants.rotate_tenant_mcp_token(root, 'alice', restart_if_running=False)
+            self.assertEqual((runtime / 'mcp.token').read_bytes(), old)
+
+    def test_reserve_deleting_legacy_subnet_and_protect_pending_purge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'control'
+            _bootstrap_tenant(root, 'alice')
+            applied = tenants.load_applied(root)
+            # Legacy journal interrupted after starting a container, before committing it active.
+            applied.update(in_progress_generation=1, managed_containers=['pa-tenant-alice'],
+                           managed_networks=['pa-tenant-net-alice'])
+            tenants.save_applied(root, applied)
+            tenants.delete_tenant(root, 'alice')
+            with self.assertRaises(tenants.TenantError):
+                tenants.purge_tenant_data(root, 'alice', confirm_tenant_id='alice')
+            _bootstrap_tenant(root, 'bob')
+            self.assertEqual(tenants.load_registry(root)['tenants']['bob']['subnet_index'], 2)
+
+    def test_checkpointed_db_inspection_creates_no_sidecars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'control'
+            runtime = Path(_bootstrap_tenant(root, 'alice')['runtime_dir'])
+            db_path = runtime / 'state.sqlite3'
+            with closing(sqlite3.connect(db_path)) as db:
+                db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall()
+            before = sorted(p.name for p in runtime.iterdir())
+            self.assertNotIn('state.sqlite3-wal', before)
+            tenants.verify_sqlite_tenant_marker(db_path, 'alice')
+            tenants._read_db_device_hashes(db_path)
+            self.assertEqual(sorted(p.name for p in runtime.iterdir()), before)
+
+    def test_cli_model_url_matches_runtime_wire_contract_and_key_mode(self):
+        for url in ('https://example.org/a/../b', 'https://example.org/a\\b',
+                    'https://example.org/' + 'a' * 1024, 'https://example.org/模型'):
+            with self.subTest(url=url):
+                with self.assertRaises(tenants.TenantError):
+                    tenants.validate_tenant_model_url(url)
+                with self.assertRaises(ValueError):
+                    validate_model_url(url, allow_loopback_http=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Path(tmp) / 'provider.key'
+            key.write_text('fixture-only-provider-key')
+            key.chmod(0o644)
+            with self.assertRaises(tenants.TenantError):
+                tenants._read_api_key_arg(key, False)
+            key.chmod(0o600)
+            self.assertEqual(tenants._read_api_key_arg(key, False), 'fixture-only-provider-key')
+
+
+class TestTenantManagementIdentity(unittest.TestCase):
+    def test_live_commands_require_the_tenant_labels_and_runtime_mount(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'control'
+            runtime = Path(_bootstrap_tenant(root, 'alice')['runtime_dir'])
+            token_path = runtime / 'mcp.token'
+            previous = token_path.read_text()
+            container_id = 'a' * 64
+            info = {
+                'Id': container_id, 'State': {'Running': True},
+                'Config': {'Labels': {'pa.managed_by': 'pa-tenants', 'pa.tenant_id': 'alice'}},
+                'Mounts': [{'Type': 'bind', 'Source': str(runtime), 'Destination': '/data/runtime'}],
+            }
+            for override in ({'Config': {'Labels': {}}}, {'Mounts': []},
+                             {'Mounts': [{'Type': 'bind', 'Source': str(root), 'Destination': '/data/runtime'}]}):
+                with self.subTest(override=override), \
+                        mock.patch.object(tenants, '_inspect_resource', return_value={**info, **override}), \
+                        mock.patch.object(tenants, '_run_cmd') as run:
+                    with self.assertRaises(tenants.TenantError):
+                        tenants.rotate_tenant_mcp_token(root, 'alice')
+                    with self.assertRaises(tenants.TenantError):
+                        tenants.issue_tenant_pair_code(root, 'alice')
+                    run.assert_not_called()
+                    self.assertEqual(token_path.read_text(), previous)
+            with mock.patch.object(tenants, '_inspect_resource', return_value=info), \
+                    mock.patch.object(tenants, '_restart_tenant') as restart, \
+                    mock.patch.object(tenants, '_verify_live_mcp_rotation') as verify:
+                result = tenants.rotate_tenant_mcp_token(root, 'alice')
+                self.assertTrue(result['live_verified'])
+                restart.assert_called_once_with(container_id, docker_bin='docker')
+                self.assertEqual(verify.call_args.args, (container_id,))
+                self.assertEqual(verify.call_args.kwargs['old_token'], previous.strip())
+                self.assertEqual(verify.call_args.kwargs['new_token'], token_path.read_text().strip())
+
+    def test_retiring_peer_token_excluded_until_gateway_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'control'
+            runtime = Path(_bootstrap_tenant(root, 'alice')['runtime_dir'])
+            old_peer = (runtime / 'admin.token').read_text().strip()
+            applied = tenants.load_applied(root)
+            applied['active_tenants'] = ['alice']
+            tenants.save_applied(root, applied)
+            tenants.delete_tenant(root, 'alice')
+            _bootstrap_tenant(root, 'bob')
+            fresh = 'fresh-' + '2' * 36
+            with mock.patch.object(tenants.secrets, 'token_urlsafe', side_effect=[old_peer, fresh]) as random_token:
+                tenants.rotate_tenant_mcp_token(root, 'bob', restart_if_running=False)
+            self.assertEqual(random_token.call_count, 2)
+
+    def test_online_bootstrap_requires_a_local_image_digest(self):
+        with mock.patch.object(tenants, '_run_cmd') as run:
+            run.return_value.returncode = 1
+            with self.assertRaises(tenants.TenantError):
+                tenants._resolve_pinned_image('open-personal-agent:local')
+            run.return_value.returncode = 0
+            run.return_value.stdout = 'sha256:invalid'
+            with self.assertRaises(tenants.TenantError):
+                tenants._resolve_pinned_image('open-personal-agent:local')
+            digest = 'sha256:' + 'f' * 64
+            run.return_value.stdout = digest + '\n'
+            self.assertEqual(tenants._resolve_pinned_image('open-personal-agent:local'), digest)
+
+
+class TestTenantOfflinePairing(unittest.TestCase):
+    def test_offline_pair_uses_registered_ids_under_sudo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'control'
+            runtime = Path(_bootstrap_tenant(root, 'alice')['runtime_dir'])
+            # The ordinary CLI path produces a code redeemable by the real tenant backend.
+            code = tenants.issue_tenant_pair_code(root, 'alice', offline=True).split('：')[-1]
+            app = Application(runtime, demo=True, tenant_mode=True, tenant_id='alice')
+            try:
+                self.assertTrue(app.pair(code)['token'])
+            finally:
+                app.close()
+            entry = tenants.load_registry(root)['tenants']['alice']
+            with mock.patch.dict(os.environ, {'SUDO_UID': str(root.stat().st_uid)}), \
+                    mock.patch.object(os, 'geteuid', return_value=0), mock.patch.object(os, 'fchown'), \
+                    mock.patch.object(tenants.subprocess, 'run') as run:
+                run.return_value = tenants.subprocess.CompletedProcess([], 0, stdout='issued', stderr='')
+                self.assertEqual(tenants.issue_tenant_pair_code(root, 'alice', offline=True), 'issued')
+                self.assertEqual(run.call_args.kwargs['user'], entry['uid'])
+                self.assertEqual(run.call_args.kwargs['group'], entry['gid'])
+                self.assertEqual(run.call_args.kwargs['extra_groups'], [])
+                run.side_effect = PermissionError('inaccessible')
+                with self.assertRaisesRegex(tenants.TenantError, '--offline'):
+                    tenants.issue_tenant_pair_code(root, 'alice', offline=True)
+
+
+if __name__ == '__main__':
+    unittest.main()

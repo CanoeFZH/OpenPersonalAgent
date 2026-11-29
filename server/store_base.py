@@ -181,14 +181,23 @@ class StoreBase:
     """Core writer connection, bounded read-only WAL reader pool, transactions, and dispatch locks."""
 
     def __init__(self, path, owner='local-owner', *, max_read_pool=MAX_READ_POOL,
-                 before_version_stamp=None):
+                 before_version_stamp=None, expected_tenant_id=None, allow_tenant_bootstrap=False):
         from . import store_migrations
+        from .tenant_boundary import preflight_state_dir_tenant, validate_tenant_id
 
         self.owner = string(owner, 'owner', 200)
+        self.expected_tenant_id = validate_tenant_id(expected_tenant_id) if expected_tenant_id is not None else None
         is_memory = str(path) == ':memory:'
         path_obj = Path(path)
         self.path = None if is_memory else path_obj.resolve()
         if not is_memory:
+            # Verify tenant DB identity read-only BEFORE mkdir/connect/WAL creation.
+            if path_obj.name == 'state.sqlite3':
+                preflight_state_dir_tenant(
+                    path_obj.parent, self.expected_tenant_id, allow_bootstrap=allow_tenant_bootstrap,
+                )
+            elif self.expected_tenant_id is not None and not path_obj.exists() and not allow_tenant_bootstrap:
+                raise ValueError(f'租户 {self.expected_tenant_id} 数据库不存在，拒绝自动建库')
             path_obj.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
         self.depth = 0
@@ -219,13 +228,20 @@ class StoreBase:
         self.db.execute('PRAGMA busy_timeout=5000')
         try:
             with self.lock:
-                store_migrations.preflight_check(self.db, self.owner)
+                store_migrations.preflight_check(
+                    self.db,
+                    self.owner,
+                    expected_tenant_id=self.expected_tenant_id,
+                    allow_tenant_bootstrap=allow_tenant_bootstrap,
+                )
                 if not is_memory:
                     self._ensure_wal_mode()
                 self.schema_version = store_migrations.run_migrations(
                     self.db,
                     self.owner,
                     before_version_stamp=before_version_stamp,
+                    expected_tenant_id=self.expected_tenant_id,
+                    allow_tenant_bootstrap=allow_tenant_bootstrap,
                 )
             with self.transaction():
                 self._seed_default_watch_topics()
