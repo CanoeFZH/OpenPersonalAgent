@@ -282,9 +282,11 @@ def _parse_slash_feedback(text):
 
 
 class Agent:
-    def __init__(self, store, demo=False, now=None, metrics=None, *, tenant_mode=False):
+    def __init__(self, store, demo=False, now=None, metrics=None, *, tenant_mode=False, managed_billing=None):
         self.store = store
         self.tenant_mode = bool(tenant_mode)
+        self.managed_billing = False
+        self.managed_billing_url = ''
         self.lock = threading.RLock()
         self._turn = threading.local()
         self._inflight_lock = threading.Lock()
@@ -293,7 +295,15 @@ class Agent:
         self._external_sem = threading.BoundedSemaphore(4)
         self.metrics = metrics
         self.now = now or (lambda: datetime.now(ZONE))
-        if self.tenant_mode:
+        if managed_billing is not None:
+            if not self.tenant_mode:
+                raise ValueError('非租户模式禁止启用 managed_billing')
+            self.managed_billing = True
+            self.managed_billing_url = str(managed_billing['url']).strip().rstrip('/')
+            self.base = self.managed_billing_url
+            self.model = str(managed_billing['model']).strip()
+            self.key = str(managed_billing['key']).strip()
+        elif self.tenant_mode:
             # Never inherit host operator model credentials into an isolated tenant container.
             self.base = ''
             self.model = ''
@@ -308,7 +318,7 @@ class Agent:
         self.wechat_media = None
         self.proactive = None
         self.watch = None
-        self.mode = 'demo' if demo or not any([self.base, self.model, self.key]) else 'model'
+        self.mode = 'model' if self.managed_billing else ('demo' if demo or not any([self.base, self.model, self.key]) else 'model')
         self.web = None
 
     @property
@@ -560,10 +570,14 @@ class Agent:
         if not all([raw_base, model, key]):
             raise ModelError('模型配置不完整，请先填写服务地址、模型名称和 API Key。',
                              stage='backend', kind='proxy_config', upstream_status='none')
-        try:
-            base = validate_model_url(raw_base, allow_loopback_http=not self.tenant_mode)
-        except ValueError as exc:
-            raise ModelError(str(exc), stage='backend', kind='invalid_input', upstream_status='none') from exc
+        use_managed_gateway = bool(self.managed_billing and raw_base == self.managed_billing_url and self.managed_billing_url)
+        if use_managed_gateway:
+            base = self.managed_billing_url
+        else:
+            try:
+                base = validate_model_url(raw_base, allow_loopback_http=not self.tenant_mode)
+            except ValueError as exc:
+                raise ModelError(str(exc), stage='backend', kind='invalid_input', upstream_status='none') from exc
         body = {'model': model, 'messages': messages, 'temperature': 0.3,
                 'response_format': {'type': 'json_object'}}
         url = base if base.endswith('/chat/completions') else base + '/chat/completions'
@@ -576,13 +590,16 @@ class Agent:
         effective_timeout = 40 if timeout is None else max(1.0, min(40.0, float(timeout)))
         t0 = time.monotonic()
 
-        def _http_status_error(code, retry_after, cause=None):
+        def _http_status_error(code, retry_after, cause=None, detail_message=None):
             if 300 <= code < 400:
                 message, kind = '模型地址发生重定向，已拒绝转发密钥。请填写模型的最终 API 地址。', 'provider_http'
+            elif code == 402:
+                message = detail_message or '当前账号模型额度已用完或套餐已到期，请联系管理员充值续费。'
+                kind = 'billing_exhausted'
             elif code in (401, 403):
                 message, kind = '模型认证失败，请检查 API Key 和账号权限。', 'provider_auth'
             elif code == 429:
-                message, kind = '模型服务暂时受限，请检查额度或稍后重试。', 'provider_quota'
+                message, kind = (detail_message or '模型服务暂时受限，请检查额度或稍后重试。'), 'provider_quota'
             elif code == 404:
                 message, kind = '模型地址或模型名称未找到，请检查配置。', 'provider_http'
             elif code == 503:
@@ -603,7 +620,14 @@ class Agent:
             raise err
 
         try:
-            if self.tenant_mode:
+            if use_managed_gateway:
+                req = urllib.request.Request(url, data=raw_payload, headers=headers)
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+                with opener.open(req, timeout=effective_timeout) as response:
+                    raw = response.read(262145)
+                    if len(raw) > 262144:
+                        raise ValueError('response too large')
+            elif self.tenant_mode:
                 from .net_security import OutboundNetworkError, pinned_request, resolve_and_validate_target
                 try:
                     target_info = resolve_and_validate_target(url, allow_loopback_http=False, label='模型地址')
@@ -640,7 +664,17 @@ class Agent:
             raise
         except urllib.error.HTTPError as exc:
             retry_after = telemetry.parse_retry_after(exc.headers.get('Retry-After') if exc.headers else None)
-            _http_status_error(exc.code, retry_after, cause=exc)
+            detail_msg = None
+            if use_managed_gateway and exc.code in (402, 429):
+                try:
+                    err_raw = exc.read(4096)
+                    err_doc = json.loads(err_raw.decode('utf-8'))
+                    msg = (err_doc.get('error') or {}).get('message')
+                    if isinstance(msg, str) and msg.strip():
+                        detail_msg = msg.strip()[:300]
+                except Exception:
+                    detail_msg = None
+            _http_status_error(exc.code, retry_after, cause=exc, detail_message=detail_msg)
         except TimeoutError as exc:
             if self.metrics is not None:
                 self.metrics.inc('pa_upstream_attempts_total', {

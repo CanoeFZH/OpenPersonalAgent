@@ -239,7 +239,11 @@ class GrokBotCompatHandler:
             return openai_error(400, str(exc))
         except RuntimeError as exc:
             return openai_error(429, str(exc), err_type='rate_limit_error', code='concurrency_limit')
-        except Exception:
+        except Exception as exc:
+            if getattr(exc, 'kind', None) == 'billing_exhausted' or getattr(exc, 'http_status', None) == 402:
+                return openai_error(402, str(exc), err_type='insufficient_quota', code='insufficient_quota')
+            if getattr(exc, 'http_status', None) == 429:
+                return openai_error(429, str(exc), err_type='rate_limit_error', code='rate_limit_exceeded')
             return openai_error(502, 'Model backend failed to complete request', err_type='server_error', code='backend_error')
         finally:
             if cache_key is not None:

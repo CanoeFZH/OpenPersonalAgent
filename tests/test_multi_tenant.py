@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import shutil
 import sqlite3
 import stat
 import tempfile
@@ -16,6 +18,7 @@ import unittest
 from unittest import mock
 
 from ops import cloud_backup, feature_guard, https_setup, tenants
+from server import http_server, tenant_boundary as tb
 from server.agent import ModelError, validate_model_url
 from server.http_server import Application, Server
 from server.net_security import OutboundNetworkError
@@ -1038,8 +1041,26 @@ class _ApplyDocker:
         self.events = []
         self.fail_event = None
         self.edit_model = None
+        self.edit_tenants_model = None
         self.edit_inspection = None
         self.image_id = 'sha256:' + 'a' * 64
+        self._cid_seq = 0
+        self.image_supports_wechat = True
+        self.bridge_auth_ok = True
+        self.run_handler = None
+        self.iptables_handler = None
+
+    def _next_cid(self, name):
+        self._cid_seq += 1
+        return hashlib.sha256(f'{name}:{self._cid_seq}'.encode('utf-8')).hexdigest()
+
+    def _resolve_container_name(self, ref):
+        if ref in self.containers:
+            return ref
+        for cname, rec in self.containers.items():
+            if rec.get('Id') == ref:
+                return cname
+        return None
 
     def event(self, name):
         self.events.append(name)
@@ -1068,6 +1089,16 @@ class _ApplyDocker:
             self.edit_model(config, service)
         return config
 
+    def tenants_model(self, compose_path):
+        config = json.loads(Path(compose_path).read_text())
+        for service in config.get('services', {}).values():
+            for vol in service.get('volumes', ()):
+                if isinstance(vol, dict) and 'source' in vol:
+                    vol['source'] = vol['source'].replace('$$', '$')
+        if self.edit_tenants_model:
+            self.edit_tenants_model(config)
+        return config
+
     def switch(self, filename):
         text = (self.root / 'generated' / filename).read_text()
         self.test.assertIn('@unknown_tenant', text)
@@ -1078,12 +1109,17 @@ class _ApplyDocker:
 
     def __call__(self, cmd, **kwargs):
         from subprocess import CompletedProcess
+        if os.path.basename(cmd[0]) == 'iptables':
+            if self.iptables_handler:
+                return self.iptables_handler(cmd, **kwargs)
+            return CompletedProcess(cmd, 1, '', 'iptables unavailable in test double')
         args = cmd[1:]
         response = ''
         if args[:2] in (['container', 'inspect'], ['network', 'inspect']):
             kind, _, name = args
             if kind == 'container':
-                record = self.gateway if name == self.gateway_name else self.containers.get(name)
+                cname = self._resolve_container_name(name)
+                record = self.gateway if name == self.gateway_name else (self.containers.get(cname) if cname else None)
             else:
                 record = self.networks.get(name)
             if record is None:
@@ -1097,10 +1133,17 @@ class _ApplyDocker:
         elif args[:2] == ['inspect', '--format']:
             response = 'true' if args[-1] in self.containers else 'false'
         elif args[0] == 'run':
+            if 'bridge.wechat_bridge' in args and self.run_handler:
+                return self.run_handler(cmd, **kwargs)
             self.event('validate caddy')
         elif 'config' in args and args[-2:] == ['--format', 'json']:
-            self.event('config')
-            response = json.dumps(self.model())
+            proj = args[args.index('-p') + 1] if '-p' in args else ''
+            if proj == tenants.DEFAULT_TENANTS_PROJECT:
+                self.event('config tenants')
+                response = json.dumps(self.tenants_model(args[args.index('-f') + 1]))
+            else:
+                self.event('config')
+                response = json.dumps(self.model())
         elif args[0] == 'compose' and 'up' in args:
             if 'https-gateway' in args:
                 self.test.assertEqual(args[args.index('-p') + 1], tenants.DEFAULT_HTTPS_PROJECT)
@@ -1108,6 +1151,7 @@ class _ApplyDocker:
                 model = self.model()
                 service = model['services']['https-gateway']
                 self.gateway = {
+                    'Id': self._next_cid(self.gateway_name),
                     'State': {'Running': True},
                     'HostConfig': {'PortBindings': {
                         f"{p['target']}/tcp": [{'HostIp': p.get('host_ip', ''), 'HostPort': str(p['published'])}]
@@ -1123,36 +1167,87 @@ class _ApplyDocker:
                 }
                 self.switch('Caddyfile')
             else:
-                self.event('up tenants')
                 self.test.assertEqual(args[args.index('-p') + 1], tenants.DEFAULT_TENANTS_PROJECT)
                 doc = json.loads(Path(args[args.index('-f') + 1]).read_text())
+                up_idx = args.index('up')
+                requested = [a for a in args[up_idx + 1:] if not a.startswith('-')]
+                target_svcs = requested if requested else list(doc['services'].keys())
+                is_wechat_phase = bool(target_svcs) and all(s.startswith('wechat-tenant-') for s in target_svcs)
+                self.event('up wechat' if is_wechat_phase else 'up tenants')
                 for network in doc['networks'].values():
                     subnet = network['ipam']['config'][0]['subnet']
                     for name, existing in self.networks.items():
                         if name != network['name']:
                             self.test.assertNotIn(subnet, [config['Subnet'] for config in existing['IPAM']['Config']])
-                    self.networks[network['name']] = {
-                        'Labels': network['labels'], 'IPAM': {'Config': [{'Subnet': subnet}]},
-                        'Driver': 'bridge', 'Containers': {},
-                    }
-                for service in doc['services'].values():
-                    self.test.assertIn('$$tenant', service['volumes'][0]['source'])
+                    if network['name'] not in self.networks:
+                        self.networks[network['name']] = {
+                            'Labels': network['labels'], 'IPAM': {'Config': [{'Subnet': subnet}]},
+                            'Driver': 'bridge', 'Containers': {},
+                        }
+                for svc_name in target_svcs:
+                    service = doc['services'][svc_name]
                     name = service['container_name']
                     tid = service['labels']['pa.tenant_id']
-                    network = tenants.tenant_network_name(tid)
-                    self.networks[network]['Containers'][name] = {'Name': name}
-                    self.containers[name] = {
-                        'Config': {'Labels': {**service['labels'], 'com.docker.compose.project': doc['name']},
-                                   'User': service['user'], 'Image': service['image']},
-                        'State': {'Running': True},
-                        'HostConfig': {'ReadonlyRootfs': service['read_only'], 'Privileged': False,
-                                       'CapDrop': service['cap_drop'], 'SecurityOpt': service['security_opt']},
-                        'Mounts': [{'Type': 'bind', 'RW': True, 'Destination': '/data/runtime',
-                                    'Source': service['volumes'][0]['source'].replace('$$', '$')}],
-                        'NetworkSettings': {'Networks': {network: {'Aliases': [tenants.tenant_service_name(tid)]}}},
-                    }
-        elif args[0] == 'exec' and args[1] in self.containers:
-            self.event('health ' + args[1])
+                    role = service['labels'].get('pa.tenant_role', 'backend')
+                    prev = self.containers.get(name)
+                    if (prev and prev['Config']['Image'] == service['image']
+                            and prev['Config']['Labels'].get('pa.access_revision') == service['labels'].get('pa.access_revision')
+                            and prev['Config']['Labels'].get('pa.model_revision') == service['labels'].get('pa.model_revision')):
+                        cid = prev['Id']
+                    else:
+                        cid = self._next_cid(name)
+                    if role == 'wechat':
+                        bname = tenants.tenant_container_name(tid)
+                        self.test.assertIn(bname, self.containers)
+                        bcid = self.containers[bname]['Id']
+                        mounts = [{
+                            'Type': 'bind',
+                            'RW': not v.get('read_only', False),
+                            'Destination': v['target'],
+                            'Source': v['source'].replace('$$', '$'),
+                        } for v in service['volumes']]
+                        self.containers[name] = {
+                            'Id': cid,
+                            'Config': {'Labels': {**service['labels'], 'com.docker.compose.project': doc['name']},
+                                       'User': service['user'], 'Image': service['image']},
+                            'State': {'Running': True},
+                            'HostConfig': {'ReadonlyRootfs': service['read_only'], 'Privileged': False,
+                                           'CapDrop': service['cap_drop'], 'SecurityOpt': service['security_opt'],
+                                           'NetworkMode': f'container:{bcid}'},
+                            'Mounts': mounts,
+                            'NetworkSettings': {'Networks': {}},
+                        }
+                    else:
+                        if '$tenant' in str(self.root):
+                            self.test.assertIn('$$tenant', service['volumes'][0]['source'])
+                        network = tenants.tenant_network_name(tid)
+                        self.networks[network]['Containers'][name] = {'Name': name}
+                        self.containers[name] = {
+                            'Id': cid,
+                            'Config': {'Labels': {**service['labels'], 'com.docker.compose.project': doc['name']},
+                                       'User': service['user'], 'Image': service['image']},
+                            'State': {'Running': True},
+                            'HostConfig': {'ReadonlyRootfs': service['read_only'], 'Privileged': False,
+                                           'CapDrop': service['cap_drop'], 'SecurityOpt': service['security_opt']},
+                            'Mounts': [{'Type': 'bind', 'RW': True, 'Destination': '/data/runtime',
+                                        'Source': service['volumes'][0]['source'].replace('$$', '$')}],
+                            'NetworkSettings': {'Networks': {network: {'Aliases': [tenants.tenant_service_name(tid)]}}},
+                        }
+        elif args[0] == 'exec' and self._resolve_container_name(args[1]) is not None:
+            cname = self._resolve_container_name(args[1])
+            script = args[-1] if args else ''
+            if 'resolve_tenant_wechat_env' in script:
+                self.event('probe ' + cname)
+                if not self.image_supports_wechat:
+                    return CompletedProcess(cmd, 1, '', 'unsupported')
+            elif '/api/outbox' in script:
+                self.event('bridge-auth ' + cname)
+                if not self.bridge_auth_ok:
+                    return CompletedProcess(cmd, 1, '', 'bridge auth failed')
+            else:
+                self.event('health ' + cname)
+                if 'tenant_wechat' in script and not self.image_supports_wechat:
+                    return CompletedProcess(cmd, 1, '', 'tenant_wechat false')
         elif args[:2] == ['network', 'connect']:
             self.event('connect ' + args[2])
             self.test.assertIn(args[2], self.networks)
@@ -1166,8 +1261,11 @@ class _ApplyDocker:
             del self.gateway['NetworkSettings']['Networks'][args[2]]
             self.networks[args[2]]['Containers'].pop(self.gateway_name, None)
         elif args[:2] == ['rm', '-f']:
-            self.event('rm ' + args[2])
-            del self.containers[args[2]]
+            cname = self._resolve_container_name(args[2]) or args[2]
+            self.event('rm ' + cname)
+            self.containers.pop(cname, None)
+            for net in self.networks.values():
+                net['Containers'].pop(cname, None)
         elif args[:2] == ['network', 'rm']:
             self.event('rm ' + args[2])
             self.test.assertNotIn(args[2], self.gateway['NetworkSettings']['Networks'])
@@ -2086,6 +2184,973 @@ class TestTenantBackupMemberAndDirectoryScope(unittest.TestCase):
             with self.assertRaisesRegex(cloud_backup.BackupError, '绑定'):
                 cloud_backup.prune_s3_destination(client, ledger, expected_tenant_id='bob')
             client.list_objects.assert_not_called()
+
+
+class TestTenantProactiveProvenance(unittest.TestCase):
+    def test_research_uses_verified_sources_before_web_or_model_calls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(_bootstrap_tenant(Path(tmp) / 'tenants', 'alice')['runtime_dir'])
+            with closing(Application(runtime, tenant_id='alice')) as app:
+                store = app.store
+                legacy, _ = store.ingest('debug', 'legacy', '上海旅行的天气如何？')
+                store.create_item(legacy['id'], '北京旅游天气', type='task', facts=[], suggestions=[], next_action='')
+                paired, _ = store.ingest('debug', 'device', '帮我留意 SQLite 最新版本')
+                store.record_message_provenance(paired['id'], 'debug', verified_owner=False)
+                admin, _ = store.ingest('debug', 'tenant-admin', '深圳旅行的天气如何？')
+                store.record_message_provenance(admin['id'], 'debug', verified_owner=True)
+                with mock.patch.object(app.proactive, '_run_public_research', return_value=None) as research:
+                    app.proactive.run_cycle(force_ignore_interval=True)
+                research.assert_called_once()
+                self.assertIn('深圳', research.call_args.args[0]['query'])
+
+
+def _write_wechat_state_file(
+    wechat_dir: Path,
+    *,
+    owner_id: str,
+    bot_id: str,
+    bot_token: str,
+    baseurl: str = 'https://ilinkai.weixin.qq.com',
+    cursor: str = '',
+    contexts: dict | None = None,
+    inbox: dict | None = None,
+    outbox: dict | None = None,
+    mode: int = 0o600,
+) -> Path:
+    wechat_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(wechat_dir, 0o700)
+    doc = {
+        'version': 1,
+        'cursor': cursor,
+        'account': {
+            'owner_id': owner_id,
+            'bot_id': bot_id,
+            'bot_token': bot_token,
+            'baseurl': baseurl,
+        },
+        'login': None,
+        'pause_until': 0,
+        'contexts': contexts if contexts is not None else {},
+        'inbox': inbox if inbox is not None else {},
+        'outbox': outbox if outbox is not None else {},
+    }
+    path = wechat_dir / 'state.json'
+    path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    os.chmod(path, mode)
+    return path
+
+
+def _start_http_server(app: Application):
+    srv = Server(('127.0.0.1', 0), app)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, srv.server_address[1], t
+
+
+def _stop_http_server(srv: Server, app: Application) -> None:
+    srv.shutdown()
+    srv.server_close()
+    app.close()
+
+
+def _http_request(port: int, method: str, path: str, *, token: str | None = None, body=None, headers: dict | None = None):
+    hdrs = dict(headers or {})
+    if token is not None:
+        hdrs['Authorization'] = f'Bearer {token}'
+    st, rhdrs, raw = _http_json(port, method, path, body=body, headers=hdrs)
+    try:
+        parsed = json.loads(raw.decode('utf-8')) if raw else {}
+    except Exception:
+        parsed = {'raw': raw.decode('utf-8', 'replace')}
+    return st, rhdrs, parsed
+
+
+def _configure_tenant_wechat_binding(
+    troot: Path,
+    tid: str,
+    *,
+    owner_id: str,
+    bot_id: str,
+    bot_token: str,
+    bridge_token: str | None = None,
+) -> str:
+    rdir = tenants.tenant_runtime_dir(troot, tid)
+    wdir = tenants.tenant_wechat_dir(troot, tid)
+    _write_wechat_state_file(wdir, owner_id=owner_id, bot_id=bot_id, bot_token=bot_token)
+    btok = bridge_token or ('bridge-' + tid + '-' + secrets.token_hex(16))
+    bpath = rdir / 'bridge.token'
+    bpath.write_text(btok + '\n', encoding='utf-8')
+    os.chmod(bpath, 0o600)
+    reg = tenants.load_registry(troot)
+    entry = reg['tenants'][tid]
+    entry['wechat_enabled'] = True
+    entry['wechat_revision'] = int(entry.get('wechat_revision') or 0) + 1
+    entry['wechat_owner_id_hash'] = tenants.sha256_text(owner_id)
+    entry['wechat_bot_id_hash'] = tenants.sha256_text(bot_id)
+    entry['wechat_bot_token_hash'] = tenants.sha256_text(bot_token)
+    tenants.save_registry(troot, reg)
+    return btok
+
+
+def _make_fake_linux_iptables(missing_chain: str | None = None):
+    from subprocess import CompletedProcess
+
+    def handler(cmd, **kwargs):
+        chain = cmd[-1]
+        if missing_chain == chain:
+            return CompletedProcess(cmd, 1, '', f'iptables: No chain/target/match by that name: {chain}')
+        if chain == 'DOCKER-USER':
+            return CompletedProcess(cmd, 0, '-N DOCKER-USER\n-A DOCKER-USER -s 172.30.0.0/16 -j PA_TENANT_EGRESS\n', '')
+        if chain == 'PA_TENANT_EGRESS':
+            rules = '\n'.join([
+                '-N PA_TENANT_EGRESS',
+                '-A PA_TENANT_EGRESS -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN',
+                *(f'-A PA_TENANT_EGRESS -d 172.30.0.0/16 -p tcp -m physdev --physdev-is-bridged -m tcp --dport {port} -j RETURN' for port in (8765, 8790)),
+                '-A PA_TENANT_EGRESS -d 10.0.0.0/8 -j DROP',
+                '-A PA_TENANT_EGRESS -d 172.16.0.0/12 -j DROP',
+                '-A PA_TENANT_EGRESS -d 192.168.0.0/16 -j DROP',
+                '-A PA_TENANT_EGRESS -d 100.64.0.0/10 -j DROP',
+                '-A PA_TENANT_EGRESS -d 169.254.0.0/16 -j DROP',
+                '-A PA_TENANT_EGRESS -d 127.0.0.0/8 -j DROP',
+                '-A PA_TENANT_EGRESS -d 224.0.0.0/4 -j DROP',
+                '-A PA_TENANT_EGRESS -p udp -m udp --dport 53 -j RETURN',
+                '-A PA_TENANT_EGRESS -p tcp -m tcp --dport 53 -j RETURN',
+                '-A PA_TENANT_EGRESS -p tcp -m tcp --dport 443 -j RETURN',
+                '-A PA_TENANT_EGRESS -j DROP',
+            ]) + '\n'
+            return CompletedProcess(cmd, 0, rules, '')
+        if chain == 'INPUT':
+            return CompletedProcess(
+                cmd, 0,
+                '-P INPUT ACCEPT\n-A INPUT -s 172.30.0.0/16 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n'
+                '-A INPUT -s 172.30.0.0/16 -j DROP\n',
+                '',
+            )
+        return CompletedProcess(cmd, 1, '', 'unknown chain')
+
+    return handler
+
+
+class TestTenantWeChatDualChannelAndAuth(unittest.TestCase):
+    """PA-118: Dual-channel GrokBot + WeChat model parity, strict isolation & pre-body role/loopback guards."""
+
+    def test_dual_channel_grokbot_and_wechat_use_tenant_model_with_zero_cross_leak(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            owner_rt = base / 'owner' / 'runtime'
+            owner_rt.mkdir(parents=True)
+            troot = base / 'tenants'
+            _bootstrap_tenant(troot, 'alice', grants=['chat', 'memory:read', 'items:read'])
+            _bootstrap_tenant(troot, 'bob', grants=['chat'])
+            rt_a = tenants.tenant_runtime_dir(troot, 'alice')
+            rt_b = tenants.tenant_runtime_dir(troot, 'bob')
+
+            btok_a = _configure_tenant_wechat_binding(
+                troot, 'alice', owner_id='wx-alice-1', bot_id='bot-alice-1', bot_token='btok-alice-secret-1',
+            )
+            btok_b = _configure_tenant_wechat_binding(
+                troot, 'bob', owner_id='wx-bob-1', bot_id='bot-bob-1', bot_token='btok-bob-secret-1',
+            )
+            mcp_a = (rt_a / 'mcp.token').read_text(encoding='utf-8').strip()
+            mcp_b = (rt_b / 'mcp.token').read_text(encoding='utf-8').strip()
+
+            # Configure tenant Alice & owner with DISTINCT synthetic model providers (NOT demo mode!)
+            tenants.set_tenant_model(
+                troot, 'alice', base_url='https://alice-llm.example.org/v1', model='alice-model',
+                api_key='sk-synthetic-alice-model-key', restart_if_running=False,
+            )
+            (owner_rt / 'model.json').write_text(json.dumps({
+                'base_url': 'https://owner-llm.example.org/v1',
+                'model': 'owner-model',
+                'api_key': 'sk-synthetic-owner-model-key',
+                'verified': True,
+            }), encoding='utf-8')
+            os.chmod(owner_rt / 'model.json', 0o600)
+
+            alice_model_hits: list[dict] = []
+            owner_model_hits: list[dict] = []
+
+            def fake_alice_model(messages, **kwargs):
+                alice_model_hits.append({'messages': messages, 'kwargs': kwargs})
+                return {
+                    'reply': 'ALICE-REAL-MODEL-OK',
+                    'actions': [],
+                }
+
+            def fake_owner_model(messages, **kwargs):
+                owner_model_hits.append({'messages': messages})
+                return {'reply': 'OWNER-MODEL', 'actions': []}
+
+            app_owner = Application(owner_rt, demo=False)
+            app_a = Application(rt_a, demo=False, tenant_id='alice', tenant_mode=True, tenant_wechat_enabled=True)
+            app_b = Application(rt_b, demo=False, tenant_id='bob', tenant_mode=True, tenant_wechat_enabled=True)
+            srv_owner, srv_a, srv_b = _start_http_server(app_owner), _start_http_server(app_a), _start_http_server(app_b)
+            try:
+                app_a.agent._default_model_request = fake_alice_model
+                app_owner.agent._default_model_request = fake_owner_model
+
+                # /health advertises tenant_wechat: True when enabled!
+                st_h, _, h_body = _http_request(srv_a[1], 'GET', '/health')
+                self.assertEqual(st_h, 200)
+                self.assertTrue(h_body.get('tenant_mode'))
+                self.assertTrue(h_body.get('tenant_wechat'))
+
+                # 1) GrokBot chat hits Alice's real model (NOT demo, NOT owner!)
+                st_g, _, g_body = _http_request(
+                    srv_a[1], 'POST', '/api/v1/grokbot/chat/completions',
+                    token=mcp_a,
+                    body={'model': 'open-personal-agent', 'messages': [{'role': 'user', 'content': '你好，我是通过 GrokBot 问候的'}]},
+                )
+                self.assertEqual(st_g, 200, g_body)
+                self.assertIn('ALICE-REAL-MODEL-OK', g_body['choices'][0]['message']['content'])
+
+                # 2) WeChat standalone text via loopback bridge.token binds Alice and hits Alice's real model!
+                st_w, _, w_body = _http_request(
+                    srv_a[1], 'POST', '/api/messages',
+                    token=btok_a,
+                    body={
+                        'channel': 'wechat',
+                        'sender_id': 'wx-alice-1',
+                        'message_id': 'wx-m1',
+                        'text': '你好，我是通过微信发来的',
+                        'standalone_text': True,
+                    },
+                )
+                self.assertEqual(st_w, 200, w_body)
+                self.assertIn('ALICE-REAL-MODEL-OK', w_body['reply'])
+                self.assertEqual(w_body.get('mode'), 'model')
+                self.assertEqual(app_a.meta_get('wechat_sender'), 'wx-alice-1')
+                self.assertEqual(len(alice_model_hits), 2)
+
+                # State connection info accurately reports linked WeChat state!
+                admin_a = (rt_a / 'admin.token').read_text(encoding='utf-8').strip()
+                st_c, _, c_body = _http_request(srv_a[1], 'GET', '/api/state', token=admin_a)
+                self.assertEqual(st_c, 200)
+                self.assertTrue(c_body['connection']['wechat_linked'])
+                self.assertTrue(c_body['connection']['tenant_wechat_enabled'])
+
+                # 3) Zero cross-leakage to host owner or peer Bob!
+                self.assertEqual(owner_model_hits, [])
+                self.assertEqual(app_owner.store.history(), [])
+                self.assertEqual(app_owner.meta_get('wechat_sender'), None)
+                self.assertEqual(app_b.store.history(), [])
+                self.assertEqual(app_b.meta_get('wechat_sender'), None)
+
+                # Cross-tenant tokens rejected!
+                st_xb, _, _ = _http_request(srv_b[1], 'POST', '/api/messages', token=btok_a,
+                                            body={'channel': 'wechat', 'sender_id': 'wx-alice-1', 'message_id': 'x1', 'text': 'hi', 'standalone_text': True})
+                self.assertEqual(st_xb, 401)
+                st_xg, _, _ = _http_request(srv_a[1], 'POST', '/api/v1/grokbot/chat/completions', token=mcp_b,
+                                            body={'model': 'open-personal-agent', 'messages': [{'role': 'user', 'content': 'hi'}]})
+                self.assertEqual(st_xg, 401)
+                # Ensure Bob's bridge token never works on Alice or owner
+                st_xo, _, _ = _http_request(srv_owner[1], 'POST', '/api/messages', token=btok_b,
+                                            body={'channel': 'wechat', 'sender_id': 'wx-bob-1', 'message_id': 'x2', 'text': 'hi'})
+                self.assertEqual(st_xo, 401)
+            finally:
+                _stop_http_server(srv_owner[0], app_owner)
+                _stop_http_server(srv_a[0], app_a)
+                _stop_http_server(srv_b[0], app_b)
+
+    def test_wechat_route_role_matrix_loopback_spoof_prebody_and_env_validation(self):
+        # 1) Env resolution rejects conflicts, invalid values, and non-tenant enable BEFORE touching state!
+        self.assertFalse(tb.resolve_tenant_wechat_env({}, tenant_mode=True))
+        self.assertTrue(tb.resolve_tenant_wechat_env({'PA_TENANT_WECHAT': '1'}, tenant_mode=True))
+        self.assertTrue(tb.resolve_tenant_wechat_env({'OPA_TENANT_WECHAT': '1', 'PA_TENANT_WECHAT': '1'}, tenant_mode=True))
+        for bad_env, tmode in (
+            ({'PA_TENANT_WECHAT': '1', 'OPA_TENANT_WECHAT': '0'}, True),
+            ({'PA_TENANT_WECHAT': 'yes'}, True),
+            ({'PA_TENANT_WECHAT': '1'}, False),
+        ):
+            with self.subTest(bad_env=bad_env, tmode=tmode):
+                with self.assertRaises(ValueError):
+                    tb.resolve_tenant_wechat_env(bad_env, tenant_mode=tmode)
+
+        # Caddy STILL blocks all WeChat bridge routes externally (404)!
+        caddy = tenants.render_caddyfile([{'id': 'alice', 'wechat_enabled': True}])
+        for blocked in ('/api/messages', '/api/outbox', '/api/outbox/*', '/api/wechat', '/api/wechat/*', '/api/v1/im', '/api/v1/im/*'):
+            self.assertIn(blocked, caddy)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp) / 'tenants'
+            _bootstrap_tenant(troot, 'alice', grants=['chat', 'items:read'])
+            rt = tenants.tenant_runtime_dir(troot, 'alice')
+            btok = _configure_tenant_wechat_binding(
+                troot, 'alice', owner_id='wx-alice-2', bot_id='bot-alice-2', bot_token='btok-alice-secret-2',
+            )
+            admin_tok = (rt / 'admin.token').read_text(encoding='utf-8').strip()
+            mcp_tok = (rt / 'mcp.token').read_text(encoding='utf-8').strip()
+
+            # 2) Default-closed tenant (tenant_wechat_enabled=False): rejects leftover bridge.token at startup,
+            #    and without bridge.token blocks WeChat routes pre-body with 403!
+            with self.assertRaisesRegex(ValueError, 'bridge.token'):
+                Application(rt, demo=True, tenant_id='alice', tenant_mode=True, tenant_wechat_enabled=False)
+            btok_bytes = (rt / 'bridge.token').read_bytes()
+            (rt / 'bridge.token').unlink()
+            app_off = Application(rt, demo=True, tenant_id='alice', tenant_mode=True, tenant_wechat_enabled=False)
+            srv_off = _start_http_server(app_off)
+            try:
+                st_h, _, h_off = _http_request(srv_off[1], 'GET', '/health')
+                self.assertEqual(st_h, 200)
+                self.assertNotIn('tenant_wechat', h_off)
+                st_off, _, _ = _http_request(
+                    srv_off[1], 'POST', '/api/messages', token=admin_tok,
+                    body={'channel': 'wechat', 'sender': 'wx-alice-2', 'message_id': 'off-1', 'text': 'hi', 'standalone_text': True},
+                )
+                self.assertEqual(st_off, 403)
+                with self.assertRaises(PermissionError):
+                    app_off.authenticate('Bearer ' + btok)
+            finally:
+                _stop_http_server(srv_off[0], app_off)
+            (rt / 'bridge.token').write_bytes(btok_bytes)
+            os.chmod(rt / 'bridge.token', 0o600)
+
+            # 3) Enabled tenant (tenant_wechat_enabled=True): strict role matrix + loopback socket check + pre-body 501/403
+            app_on = Application(rt, demo=True, tenant_id='alice', tenant_mode=True, tenant_wechat_enabled=True)
+            srv_on = _start_http_server(app_on)
+            try:
+                # Pair a device token to verify device role cannot access bridge routes or spoof bridge_context
+                pair_code = app_on.issue_pair()
+                st_p, _, p_body = _http_request(srv_on[1], 'POST', '/api/pair', body={'code': pair_code})
+                self.assertEqual(st_p, 200, p_body)
+                dev_tok = p_body['token']
+
+                # Non-bridge roles (admin, mcp, device) CANNOT invoke WeChat bridge endpoints!
+                for role_name, tok in (('admin', admin_tok), ('mcp', mcp_tok), ('device', dev_tok)):
+                    for method, path in (('POST', '/api/messages'), ('GET', '/api/outbox'), ('POST', '/api/outbox/d1/result')):
+                        with self.subTest(role=role_name, method=method, path=path):
+                            st, _, _ = _http_request(srv_on[1], method, path, token=tok, body={} if method == 'POST' else None)
+                            self.assertEqual(st, 403)
+
+                # Device token CANNOT pass bridge_context to /api/inbox
+                st_ic, _, _ = _http_request(
+                    srv_on[1], 'POST', '/api/inbox', token=dev_tok,
+                    body={
+                        'request_id': 'dev-spoof-1',
+                        'source': 'wechat',
+                        'title': 'spoof.txt',
+                        'bridge_context': {'sender': 'wx-alice-2', 'parent_message_id': 'm1', 'attachment_index': 0},
+                        'file': {'name': 'spoof.txt', 'content_type': 'text/plain', 'data_base64': base64.b64encode(b'hi').decode()},
+                    },
+                )
+                self.assertEqual(st_ic, 400)
+
+                # Bridge token CANNOT access admin, MCP, GrokBot, items, memory, settings, or pair routes!
+                for method, path in (
+                    ('GET', '/api/state'),
+                    ('GET', '/api/items'),
+                    ('POST', '/api/v1/mcp'),
+                    ('POST', '/api/v1/grokbot/chat/completions'),
+                    ('POST', '/api/settings/model'),
+                    ('POST', '/api/pair/start'),
+                    ('POST', '/api/feature-runner/lease'),
+                ):
+                    with self.subTest(bridge_forbidden=(method, path)):
+                        st, _, _ = _http_request(srv_on[1], method, path, token=btok, body={} if method == 'POST' else None)
+                        self.assertEqual(st, 403)
+
+                # Loopback bridge token hitting media routes gets pre-body 501 unsupported (NOT 403/500!)
+                for media_path in ('/api/wechat/media', '/api/wechat/image-turn'):
+                    st_m, _, m_body = _http_request(srv_on[1], 'POST', media_path, token=btok, body={'oversized': 'x'})
+                    self.assertEqual(st_m, 501)
+                    self.assertEqual((m_body.get('error') or {}).get('code'), 'unsupported')
+
+                # Non-loopback peer spoofing Host/X-Forwarded-For/Forwarded gets pre-body 403!
+                with mock.patch.object(http_server.Handler, '_is_loopback_peer', return_value=False):
+                    st_spoof, _, _ = _http_request(
+                        srv_on[1], 'POST', '/api/messages', token=btok,
+                        headers={
+                            'Host': '127.0.0.1:8765',
+                            'X-Forwarded-For': '127.0.0.1',
+                            'Forwarded': 'for=127.0.0.1',
+                        },
+                        body={'channel': 'wechat', 'sender_id': 'wx-alice-2', 'message_id': 'spoof-1', 'text': 'hi', 'standalone_text': True},
+                    )
+                    self.assertEqual(st_spoof, 403)
+
+                # Standalone-text guard: non-standalone caption/forwarded text does NOT establish first wechat_sender bind!
+                st_ns, _, ns_body = _http_request(
+                    srv_on[1], 'POST', '/api/messages', token=btok,
+                    body={'channel': 'wechat', 'sender_id': 'wx-alice-2', 'message_id': 'cap-1', 'text': '转发消息', 'standalone_text': False},
+                )
+                self.assertEqual(st_ns, 200, ns_body)
+                self.assertIn('首次绑定', ns_body.get('reply', ''))
+                self.assertIsNone(app_on.meta_get('wechat_sender'))
+
+                # Malformed/normalized/multi-segment bridge paths rejected
+                for bad_path in ('/api/outbox/a/b/result', '/api/outbox/../state', '/api/outbox/%2e%2e/result'):
+                    st_bad, _, _ = _http_request(srv_on[1], 'GET', bad_path, token=btok)
+                    self.assertEqual(st_bad, 403)
+            finally:
+                _stop_http_server(srv_on[0], app_on)
+
+
+class TestTenantWeChatIdentityAndQrLogin(unittest.TestCase):
+    """PA-119: Cross-account identity collision, swapped-dir detection, DB binding, and staged QR login state machine."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.base = Path(td.name)
+        self.root = self.base / 'operator $tenant'
+        _, self.env = https_setup.configure('agent.example.org', self.base / 'https')
+        self.owner_state = self.env.parent
+        (self.owner_state / 'runtime').mkdir(parents=True, exist_ok=True)
+        (self.owner_state / 'runtime' / 'admin.token').write_text('owner-admin-tok-' + 'a' * 32 + '\n', encoding='utf-8')
+        _write_wechat_state_file(
+            self.owner_state / 'wechat',
+            owner_id='wx-host-owner',
+            bot_id='bot-host-owner',
+            bot_token='btok-host-owner-secret',
+        )
+        self.docker = _ApplyDocker(self, self.root, self.owner_state)
+        p = mock.patch.object(tenants, '_run_cmd', side_effect=self.docker)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _apply_all(self):
+        return tenants.apply_tenants(self.root, https_env_file=self.env, owner_state_dir=self.owner_state, skip_admission_check=True)
+
+    def test_wechat_identity_collisions_swapped_dirs_db_mismatch_and_corruption_preserve_binding(self):
+        _bootstrap_tenant(self.root, 'alice')
+        _bootstrap_tenant(self.root, 'bob')
+        _bootstrap_tenant(self.root, 'carol')
+        self._apply_all()
+
+        # Give Alice and Bob valid distinct WeChat bindings and apply cleanly.
+        _configure_tenant_wechat_binding(self.root, 'alice', owner_id='wx-alice', bot_id='bot-alice', bot_token='btok-alice-1')
+        _configure_tenant_wechat_binding(self.root, 'bob', owner_id='wx-bob', bot_id='bot-bob', bot_token='btok-bob-1')
+        # Suspend Carol AFTER giving her a WeChat state on disk so suspended/disabled/unpurged peers are also scanned!
+        _configure_tenant_wechat_binding(self.root, 'carol', owner_id='wx-carol', bot_id='bot-carol', bot_token='btok-carol-1')
+        tenants.set_tenant_status(self.root, 'carol', 'suspended')
+        res = self._apply_all()
+        self.assertEqual(res['active_wechat_tenants'], ['alice', 'bob'])
+
+        # 1) Swapping two valid state.json directories (Alice <-> Bob) MUST fail closed!
+        w_a = tenants.tenant_wechat_dir(self.root, 'alice') / 'state.json'
+        w_b = tenants.tenant_wechat_dir(self.root, 'bob') / 'state.json'
+        orig_a, orig_b = w_a.read_bytes(), w_b.read_bytes()
+        w_a.write_bytes(orig_b)
+        w_b.write_bytes(orig_a)
+        with self.assertRaisesRegex(tenants.TenantError, '指纹'):
+            self._apply_all()
+        w_a.write_bytes(orig_a)
+        w_b.write_bytes(orig_b)
+
+        # 2) DB meta.wechat_sender mismatch MUST fail closed!
+        db_a = tenants.tenant_runtime_dir(self.root, 'alice') / 'state.sqlite3'
+        with closing(sqlite3.connect(db_a)) as conn:
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('wechat_sender','wx-someone-else')")
+            conn.commit()
+        with self.assertRaisesRegex(tenants.TenantError, 'wechat_sender'):
+            self._apply_all()
+        with closing(sqlite3.connect(db_a)) as conn:
+            conn.execute("DELETE FROM meta WHERE key='wechat_sender'")
+            conn.commit()
+
+        # 3) Bad permissions (0644), symlink, corrupt JSON -> fail closed!
+        os.chmod(w_a, 0o644)
+        with self.assertRaisesRegex(tenants.TenantError, '0600'):
+            self._apply_all()
+        os.chmod(w_a, 0o600)
+
+        w_a.write_text('{bad json', encoding='utf-8')
+        with self.assertRaisesRegex(tenants.TenantError, 'JSON'):
+            self._apply_all()
+        w_a.write_bytes(orig_a)
+
+        w_a.unlink()
+        w_a.symlink_to(w_b)
+        with self.assertRaisesRegex(tenants.TenantError, '符号链接'):
+            self._apply_all()
+        w_a.unlink()
+        w_a.write_bytes(orig_a)
+        os.chmod(w_a, 0o600)
+
+        # 4) Single-field collisions on staged login (owner_id, bot_id, bot_token) against BOTH host owner
+        #    (tested with both state-root AND runtime/ forms of owner_state_dir!) and peer tenants (active + suspended)!
+        collisions = [
+            ('owner_id vs host', 'wx-host-owner', 'bot-new-1', 'btok-new-1', self.owner_state),
+            ('bot_id vs host (runtime path)', 'wx-new-2', 'bot-host-owner', 'btok-new-2', self.owner_state / 'runtime'),
+            ('bot_token vs host', 'wx-new-3', 'bot-new-3', 'btok-host-owner-secret', self.owner_state),
+            ('owner_id vs active peer bob', 'wx-bob', 'bot-new-4', 'btok-new-4', self.owner_state),
+            ('bot_id vs suspended peer carol', 'wx-new-5', 'bot-carol', 'btok-new-5', self.owner_state),
+            ('bot_token vs active peer bob', 'wx-new-6', 'bot-new-6', 'btok-bob-1', self.owner_state),
+        ]
+        for label, c_owner, c_bot, c_tok, owner_arg in collisions:
+            with self.subTest(collision=label):
+                from subprocess import CompletedProcess
+
+                def fake_run(cmd, **kwargs):
+                    v_arg = cmd[cmd.index('-v') + 1]
+                    sdir = Path(v_arg.split(':', 1)[0])
+                    if 'login' in cmd and 'poll' not in cmd:
+                        return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'qr_url': 'https://weixin.qq.com/qr/coll-' + c_bot}) + '\n', '')
+                    _write_wechat_state_file(sdir, owner_id=c_owner, bot_id=c_bot, bot_token=c_tok)
+                    return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'status': 'confirmed'}) + '\n', '')
+
+                self.docker.run_handler = fake_run
+                with self.assertRaisesRegex(tenants.TenantError, '冲突'):
+                    tenants.wechat_login_tenant(
+                        self.root, 'alice', wait=True, timeout_s=30,
+                        owner_state_dir=owner_arg, skip_firewall_check=True, render_terminal=False,
+                    )
+                # Original valid Alice binding is 100% preserved and staging dir cleaned up!
+                self.assertEqual(w_a.read_bytes(), orig_a)
+                leftover = [p for p in (self.root / 'tenants' / 'alice').iterdir() if p.name.startswith('.wechat-login-')]
+                self.assertEqual(leftover, [])
+
+        self.docker.run_handler = None
+
+    def test_staged_qr_login_lifecycle_concurrency_timeout_pin_redirect_and_redaction(self):
+        from subprocess import CompletedProcess
+        from ops import qr_render
+
+        _bootstrap_tenant(self.root, 'alice')
+        self._apply_all()
+        w_a = tenants.tenant_wechat_dir(self.root, 'alice') / 'state.json'
+
+        # 1) QR URL validation rejects non-official/userinfo/port/whitespace/oversized URLs
+        for bad_url in (
+            'http://weixin.qq.com/qr',
+            'https://evilweixin.qq.com/qr',
+            'https://user:pass@weixin.qq.com/qr',
+            'https://weixin.qq.com:8443/qr',
+            'https://weixin.qq.com/qr bad',
+            'https://weixin.qq.com/' + 'a' * (qr_render.MAX_QR_BYTES + 1),
+        ):
+            with self.subTest(bad_url=bad_url[:40]), self.assertRaises(tenants.TenantError):
+                tenants.validate_wechat_qr_url(bad_url)
+
+        # 2) Failed ephemeral login NEVER leaks secret QR URL in error output!
+        secret_qr = 'https://weixin.qq.com/secret-never-echo-token-998877'
+        self.docker.run_handler = lambda cmd, **kw: CompletedProcess(cmd, 1, secret_qr, 'stderr ' + secret_qr)
+        with self.assertRaises(tenants.TenantError) as ctx:
+            tenants.wechat_login_tenant(
+                self.root, 'alice', wait=False, owner_state_dir=self.owner_state, skip_firewall_check=True,
+            )
+        self.assertNotIn(secret_qr, str(ctx.exception))
+
+        # 3) Non-wait start -> PNG (0600, verified decodable!) + challenge_id -> need_verifycode -> --continue-challenge --pin -> confirmed -> apply!
+        qr_url = 'https://weixin.qq.com/x/alice-fresh-qr-001'
+        png_out = self.base / 'alice-qr.png'
+        poll_steps = iter(['scaned_but_redirect', 'need_verifycode', 'confirmed'])
+
+        def login_flow(cmd, **kw):
+            v_arg = cmd[cmd.index('-v') + 1]
+            sdir = Path(v_arg.split(':', 1)[0])
+            # Assert ephemeral container shares verified backend CID & has NO backend token mount!
+            net_arg = cmd[cmd.index('--network') + 1]
+            self.assertEqual(net_arg, 'container:' + self.docker.containers['pa-tenant-alice']['Id'])
+            self.assertNotIn('bridge.token', ' '.join(cmd))
+            if 'login' in cmd and 'poll' not in cmd:
+                return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'qr_url': qr_url}) + '\n', '')
+            st = next(poll_steps)
+            if st == 'confirmed':
+                self.assertIn('--pin', cmd)
+                self.assertEqual(cmd[cmd.index('--pin') + 1], '123456')
+                _write_wechat_state_file(sdir, owner_id='wx-alice-fresh', bot_id='bot-alice-fresh', bot_token='btok-alice-fresh-1')
+            return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'status': st}) + '\n', '')
+
+        self.docker.run_handler = login_flow
+        started = tenants.wechat_login_tenant(
+            self.root, 'alice', qr_png=png_out, wait=False,
+            owner_state_dir=self.owner_state, skip_firewall_check=True,
+        )
+        self.assertEqual(started['status'], 'wait')
+        self.assertTrue(png_out.is_file())
+        self.assertEqual(stat.S_IMODE(png_out.stat().st_mode), 0o600)
+        self.assertTrue(started['terminal_qr'])
+        cid = started['challenge_id']
+
+        # First wait encounters scaned_but_redirect -> need_verifycode (retains staging dir!)
+        with self.assertRaisesRegex(tenants.TenantError, '--pin'):
+            tenants.wechat_login_tenant(
+                self.root, 'alice', continue_challenge=cid, wait=True, timeout_s=30,
+                owner_state_dir=self.owner_state, skip_firewall_check=True,
+            )
+
+        # Resume same challenge with --pin and --apply!
+        done = tenants.wechat_login_tenant(
+            self.root, 'alice', continue_challenge=cid, wait=True, timeout_s=30, pin_code='123456',
+            apply_after=True, https_env_file=self.env, owner_state_dir=self.owner_state,
+            skip_firewall_check=True, skip_admission_check=True,
+        )
+        self.assertTrue(done['scan_confirmed'])
+        self.assertTrue(done['wechat_bound'])
+        self.assertTrue(done['sidecar_ready'])
+        self.assertFalse(done['first_message_bound'])
+        self.assertIn('pa-wechat-tenant-alice', self.docker.containers)
+
+        # 4) Re-login same (owner_id, bot_id) preserves cursor, contexts & outbox while refreshing bot_token!
+        _write_wechat_state_file(
+            tenants.tenant_wechat_dir(self.root, 'alice'),
+            owner_id='wx-alice-fresh', bot_id='bot-alice-fresh', bot_token='btok-alice-fresh-1',
+            cursor='cur-keep-42', contexts={'wx-alice-fresh': {'token': 'ctx-keep', 'received_at': 100}},
+            outbox={'d1': {'status': 'uncertain'}},
+        )
+
+        def relogin_flow(cmd, **kw):
+            v_arg = cmd[cmd.index('-v') + 1]
+            sdir = Path(v_arg.split(':', 1)[0])
+            if 'login' in cmd and 'poll' not in cmd:
+                return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'qr_url': qr_url}) + '\n', '')
+            _write_wechat_state_file(sdir, owner_id='wx-alice-fresh', bot_id='bot-alice-fresh', bot_token='btok-alice-refreshed-2')
+            return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'status': 'confirmed'}) + '\n', '')
+
+        self.docker.run_handler = relogin_flow
+        tenants.wechat_login_tenant(
+            self.root, 'alice', wait=True, timeout_s=30, owner_state_dir=self.owner_state,
+            skip_firewall_check=True, render_terminal=False,
+        )
+        merged = json.loads(w_a.read_text(encoding='utf-8'))
+        self.assertEqual(merged['cursor'], 'cur-keep-42')
+        self.assertEqual(merged['contexts']['wx-alice-fresh']['token'], 'ctx-keep')
+        self.assertEqual(merged['outbox']['d1']['status'], 'uncertain')
+        self.assertEqual(merged['account']['bot_token'], 'btok-alice-refreshed-2')
+
+        def disable_mid_wait(cmd, **kw):
+            if 'poll' in cmd:
+                tenants.disable_tenant_wechat(self.root, 'alice')
+            return relogin_flow(cmd, **kw)
+
+        self.docker.run_handler = disable_mid_wait
+        with self.assertRaisesRegex(tenants.TenantError, '配置已变更'):
+            tenants.wechat_login_tenant(self.root, 'alice', wait=True, owner_state_dir=self.owner_state,
+                                       skip_firewall_check=True, render_terminal=False)
+        self.assertFalse(tenants.load_registry(self.root)['tenants']['alice']['wechat_enabled'])
+        self._apply_all()
+
+        # 5) Delete + recreate during unlocked wait rejects late confirmation (instance_id mismatch!)
+        def recreate_mid_wait(cmd, **kw):
+            v_arg = cmd[cmd.index('-v') + 1]
+            sdir = Path(v_arg.split(':', 1)[0])
+            if 'login' in cmd and 'poll' not in cmd:
+                return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'qr_url': qr_url}) + '\n', '')
+            # Mutate instance_id in registry while unlocked wait is running (simulating delete+recreate)!
+            reg = tenants.load_registry(self.root)
+            reg['tenants']['alice']['instance_id'] = 'f' * 32
+            tenants.save_registry(self.root, reg)
+            _write_wechat_state_file(sdir, owner_id='wx-late-9', bot_id='bot-late-9', bot_token='btok-late-9')
+            return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'status': 'confirmed'}) + '\n', '')
+
+        self.docker.run_handler = recreate_mid_wait
+        with self.assertRaisesRegex(tenants.TenantError, '代次'):
+            tenants.wechat_login_tenant(
+                self.root, 'alice', wait=True, timeout_s=30, owner_state_dir=self.owner_state,
+                skip_firewall_check=True, render_terminal=False,
+            )
+
+        # 6) binded_redirect rejected on fresh tenant with no verified binding; timeout cleans up staging!
+        _bootstrap_tenant(self.root, 'bob')
+        self._apply_all()
+        self.docker.run_handler = lambda cmd, **kw: CompletedProcess(
+            cmd, 0,
+            json.dumps({'ok': True, 'qr_url': qr_url} if ('login' in cmd and 'poll' not in cmd) else {'ok': True, 'status': 'binded_redirect'}) + '\n',
+            '',
+        )
+        with self.assertRaisesRegex(tenants.TenantError, '缺少微信状态'):
+            tenants.wechat_login_tenant(
+                self.root, 'bob', wait=True, timeout_s=10, owner_state_dir=self.owner_state,
+                skip_firewall_check=True, render_terminal=False,
+            )
+
+        # Timeout test with monotonic clock jump
+        mono = [100.0]
+
+        def fake_mono():
+            mono[0] += 12.0
+            return mono[0]
+
+        self.docker.run_handler = lambda cmd, **kw: CompletedProcess(
+            cmd, 0,
+            json.dumps({'ok': True, 'qr_url': qr_url} if ('login' in cmd and 'poll' not in cmd) else {'ok': True, 'status': 'wait'}) + '\n',
+            '',
+        )
+        with mock.patch.object(tenants.time, 'monotonic', side_effect=fake_mono), \
+             mock.patch.object(tenants.time, 'sleep'):
+            with self.assertRaisesRegex(tenants.TenantError, '超时'):
+                tenants.wechat_login_tenant(
+                    self.root, 'bob', wait=True, timeout_s=10, owner_state_dir=self.owner_state,
+                    skip_firewall_check=True, render_terminal=False,
+                )
+        self.assertEqual([p for p in (self.root / 'tenants' / 'bob').iterdir() if p.name.startswith('.wechat-login-')], [])
+
+
+class TestTenantWeChatOpsLifecycle(unittest.TestCase):
+    """PA-120: Disjoint naming (alice + wechat-alice), two-phase apply, upgrade/rollback, token rotation, cleanup & firewall."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.base = Path(td.name)
+        self.root = self.base / 'operator $tenant'
+        _, self.env = https_setup.configure('agent.example.org', self.base / 'https')
+        self.owner_state = self.env.parent
+        (self.owner_state / 'runtime').mkdir(parents=True, exist_ok=True)
+        (self.owner_state / 'runtime' / 'admin.token').write_text('owner-admin-ops-' + 'o' * 32 + '\n', encoding='utf-8')
+        self.docker = _ApplyDocker(self, self.root, self.owner_state)
+        p = mock.patch.object(tenants, '_run_cmd', side_effect=self.docker)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _apply(self, **kw):
+        return tenants.apply_tenants(self.root, https_env_file=self.env, owner_state_dir=self.owner_state, **kw)
+
+    def test_coexisting_alice_and_wechat_alice_two_phase_apply_upgrade_rotation_and_rollback(self):
+        _bootstrap_tenant(self.root, 'alice')
+        _bootstrap_tenant(self.root, 'wechat-alice')
+        _configure_tenant_wechat_binding(self.root, 'alice', owner_id='wx-a1', bot_id='bot-a1', bot_token='btok-a1')
+        _configure_tenant_wechat_binding(self.root, 'wechat-alice', owner_id='wx-wa1', bot_id='bot-wa1', bot_token='btok-wa1')
+
+        # 1) Verify completely disjoint Compose service & container names for alice and wechat-alice!
+        res = self._apply(skip_admission_check=True)
+        self.assertEqual(res['active_tenants'], ['alice', 'wechat-alice'])
+        self.assertEqual(res['active_wechat_tenants'], ['alice', 'wechat-alice'])
+        self.assertEqual(
+            set(self.docker.containers),
+            {'pa-tenant-alice', 'pa-wechat-tenant-alice', 'pa-tenant-wechat-alice', 'pa-wechat-tenant-wechat-alice'},
+        )
+        # Verify two-phase startup order: config tenants -> up tenants (backends) -> health -> up wechat -> bridge-auth -> handover/reload!
+        ev = self.docker.events
+        self.assertLess(ev.index('config tenants'), ev.index('up tenants'))
+        self.assertLess(ev.index('health pa-tenant-alice'), ev.index('up wechat'))
+        self.assertLess(ev.index('health pa-tenant-wechat-alice'), ev.index('up wechat'))
+        self.assertLess(ev.index('up wechat'), ev.index('bridge-auth pa-wechat-tenant-alice'))
+
+        # Remember wechat-alice's exact CIDs to prove upgrading/rotating alice NEVER disturbs wechat-alice!
+        wa_backend_cid = self.docker.containers['pa-tenant-wechat-alice']['Id']
+        wa_sidecar_cid = self.docker.containers['pa-wechat-tenant-wechat-alice']['Id']
+
+        # 2) Single-tenant image upgrade & rollback (only alice changes; wechat-alice keeps original CIDs & image!)
+        new_digest = 'sha256:' + 'b' * 64
+        self.docker.image_id = new_digest
+        up = tenants.upgrade_tenant(self.root, 'alice', image='personal-agent:local')
+        self.assertTrue(up['changed'])
+        self.assertEqual(up['image'], new_digest)
+        self._apply(skip_admission_check=True)
+        self.assertEqual(self.docker.containers['pa-tenant-alice']['Config']['Image'], new_digest)
+        self.assertEqual(self.docker.containers['pa-wechat-tenant-alice']['Config']['Image'], new_digest)
+        # Sidecar NetworkMode points to Alice's NEW backend CID!
+        self.assertEqual(
+            self.docker.containers['pa-wechat-tenant-alice']['HostConfig']['NetworkMode'],
+            'container:' + self.docker.containers['pa-tenant-alice']['Id'],
+        )
+        self.assertEqual(self.docker.containers['pa-tenant-wechat-alice']['Id'], wa_backend_cid)
+        self.assertEqual(self.docker.containers['pa-wechat-tenant-wechat-alice']['Id'], wa_sidecar_cid)
+
+        # Rollback alice to previous_image
+        rb = tenants.upgrade_tenant(self.root, 'alice', rollback=True)
+        self.assertTrue(rb['rollback'])
+        self._apply(skip_admission_check=True)
+        self.assertEqual(self.docker.containers['pa-tenant-alice']['Config']['Image'], 'sha256:' + 'a' * 64)
+
+        # 3) rotate-bridge-token revokes old token hash and recreates sidecar on apply!
+        old_btok = (tenants.tenant_runtime_dir(self.root, 'alice') / 'bridge.token').read_text(encoding='utf-8').strip()
+        old_sidecar_cid = self.docker.containers['pa-wechat-tenant-alice']['Id']
+        rot = tenants.rotate_tenant_bridge_token(self.root, 'alice', owner_state_dir=self.owner_state)
+        self.assertTrue(rot['apply_required'])
+        self.assertIn(tenants.sha256_text(old_btok), tenants.load_registry(self.root)['tenants']['alice']['revoked_token_hashes'])
+        self._apply(skip_admission_check=True)
+        self.assertNotEqual(self.docker.containers['pa-wechat-tenant-alice']['Id'], old_sidecar_cid)
+
+        # 4) Old image failing capability probe is rejected BEFORE QR login!
+        self.docker.image_supports_wechat = False
+        with self.assertRaisesRegex(tenants.TenantError, 'upgrade'):
+            tenants.wechat_login_tenant(
+                self.root, 'alice', wait=False, owner_state_dir=self.owner_state, skip_firewall_check=True,
+            )
+        self.docker.image_supports_wechat = True
+
+        # 5) Sidecar isolation/auth failure OR Caddy reload failure immediately cleans up newly started sidecar!
+        _bootstrap_tenant(self.root, 'bob')
+        _configure_tenant_wechat_binding(self.root, 'bob', owner_id='wx-b1', bot_id='bot-b1', bot_token='btok-b1')
+        self.docker.bridge_auth_ok = False
+        with self.assertRaisesRegex(tenants.TenantError, 'bridge.token'):
+            self._apply(skip_admission_check=True)
+        self.assertNotIn('pa-wechat-tenant-bob', self.docker.containers)
+        self.docker.bridge_auth_ok = True
+
+        self.docker.fail_event = 'reload'
+        with self.assertRaises(tenants.TenantError):
+            self._apply(skip_admission_check=True)
+        # Newly started bob sidecar MUST be cleaned up so it does not keep polling!
+        self.assertNotIn('pa-wechat-tenant-bob', self.docker.containers)
+        # Existing running alice & wechat-alice sidecars stay alive!
+        self.assertIn('pa-wechat-tenant-alice', self.docker.containers)
+        self.assertIn('pa-wechat-tenant-wechat-alice', self.docker.containers)
+
+    def test_firewall_gate_disable_suspend_delete_purge_headroom_and_peer_continuity(self):
+        _bootstrap_tenant(self.root, 'alice')
+        _bootstrap_tenant(self.root, 'wechat-alice')
+        self._apply(skip_admission_check=True)
+
+        # 1) Linux firewall verification: missing PA_TENANT_EGRESS fails closed; full rules pass!
+        with mock.patch.object(tenants.sys, 'platform', 'linux'):
+            self.docker.iptables_handler = _make_fake_linux_iptables(missing_chain='PA_TENANT_EGRESS')
+            with self.assertRaisesRegex(tenants.TenantError, '防火墙'):
+                tenants.wechat_login_tenant(self.root, 'alice', wait=False, owner_state_dir=self.owner_state)
+            self.docker.iptables_handler = _make_fake_linux_iptables()
+            fw_res = tenants._verify_linux_tenant_firewall()
+            self.assertTrue(fw_res['verified'])
+            def incomplete(cmd, **kwargs):
+                result = _make_fake_linux_iptables()(cmd, **kwargs)
+                result.stdout = '\n'.join(line for line in result.stdout.splitlines() if '--dport 8790' not in line)
+                return result
+            self.docker.iptables_handler = incomplete
+            with self.assertRaisesRegex(tenants.TenantError, '防火墙'):
+                tenants._verify_linux_tenant_firewall()
+        self.docker.iptables_handler = None
+
+        # 2) Admission headroom counts new 192 MiB WeChat sidecar even when backend is already running!
+        _configure_tenant_wechat_binding(self.root, 'alice', owner_id='wx-a2', bot_id='bot-a2', bot_token='btok-a2')
+        with mock.patch.object(tenants, '_available_host_ram_mib', return_value=600):
+            # 600 - 192 = 408 < 512 OWNER_RESERVE_RAM_MIB -> MUST reject!
+            with self.assertRaisesRegex(tenants.TenantError, '内存不足'):
+                self._apply(skip_admission_check=False)
+        with mock.patch.object(tenants, '_available_host_ram_mib', return_value=900):
+            res = self._apply(skip_admission_check=False)
+            self.assertEqual(res['admission']['new_wechat_sidecar_count'], 1)
+            self.assertEqual(res['admission']['new_tenant_count'], 0)
+
+        # 3) disable-wechat revokes bridge.token, reports explicit pending-apply message, and stops sidecar BEFORE backend recreate!
+        dis = tenants.disable_tenant_wechat(self.root, 'alice')
+        self.assertTrue(dis['apply_required'])
+        self.assertTrue(dis['bridge_token_revoked'])
+        self.assertIn('apply', dis['message'])
+        self.assertFalse((tenants.tenant_runtime_dir(self.root, 'alice') / 'bridge.token').exists())
+        self.docker.events.clear()
+        self._apply(skip_admission_check=True)
+        self.assertNotIn('pa-wechat-tenant-alice', self.docker.containers)
+        self.assertLess(self.docker.events.index('rm pa-wechat-tenant-alice'), self.docker.events.index('up tenants'))
+
+        # 4) Re-enable alice WeChat, then delete -> apply retires sidecar FIRST, backend SECOND, network THIRD -> purge!
+        _configure_tenant_wechat_binding(self.root, 'alice', owner_id='wx-a2', bot_id='bot-a2', bot_token='btok-a2-new')
+        self._apply(skip_admission_check=True)
+        wa_cid = self.docker.containers['pa-tenant-wechat-alice']['Id']
+        tenants.delete_tenant(self.root, 'alice')
+        # Cannot purge before apply removes sidecar & backend!
+        with self.assertRaisesRegex(tenants.TenantError, 'apply'):
+            tenants.purge_tenant_data(self.root, 'alice', confirm_tenant_id='alice')
+        self.docker.events.clear()
+        self._apply(skip_admission_check=True)
+        ev = self.docker.events
+        self.assertLess(ev.index('rm pa-wechat-tenant-alice'), ev.index('rm pa-tenant-alice'))
+        self.assertLess(ev.index('rm pa-tenant-alice'), ev.index('rm pa-tenant-net-alice'))
+        # Peer wechat-alice untouched!
+        self.assertEqual(self.docker.containers['pa-tenant-wechat-alice']['Id'], wa_cid)
+
+        # Purge succeeds and retires alice's bot_token hash!
+        pres = tenants.purge_tenant_data(self.root, 'alice', confirm_tenant_id='alice')
+        self.assertTrue(pres['purged'])
+        self.assertIn(tenants.sha256_text('btok-a2-new'), tenants.load_registry(self.root)['retired_token_hashes']['alice'])
+
+
+class TestTenantWeChatBackupAndRestore(unittest.TestCase):
+    """PA-122: Runtime-only tenant backup excludes wechat/bridge.token, blocks sibling wechat/ outputs & quarantines restored deliveries."""
+
+    def test_tenant_backup_excludes_wechat_blocks_sibling_wechat_and_quarantines_restored_deliveries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            troot = base / 'tenants'
+            _bootstrap_tenant(troot, 'alice')
+            rt = tenants.tenant_runtime_dir(troot, 'alice')
+            wdir = tenants.tenant_wechat_dir(troot, 'alice')
+            _configure_tenant_wechat_binding(troot, 'alice', owner_id='wx-bk-1', bot_id='bot-bk-1', bot_token='btok-bk-1')
+            (wdir / 'attachments').mkdir(mode=0o700, exist_ok=True)
+            (wdir / 'attachments' / 'cache.bin').write_bytes(b'cached')
+
+            # Populate DB with inbox file + queued outbox, routine_deliveries, system_notifications, proactive_deliveries!
+            with closing(Application(rt, demo=True, tenant_id='alice', tenant_mode=True, tenant_wechat_enabled=True)) as app:
+                app.meta_set('wechat_sender', 'wx-bk-1')
+                app.inbox.upload({
+                    'request_id': 'bk-doc-1', 'source': 'manual', 'title': 'note.txt',
+                    'file': {'name': 'note.txt', 'content_type': 'text/plain', 'data_base64': base64.b64encode(b'hello').decode()},
+                })
+                raw, _ = app.store.ingest('wechat', 'm-bk', '提醒我买咖啡')
+                item = app.store.create_item(raw['id'], '买咖啡', type='task', next_followup='2026-11-29T01:00:00+00:00')
+                with app.store.transaction():
+                    app.store.db.execute(
+                        "INSERT INTO outbox(id,item_id,scheduled_for,text,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
+                        ('ob-1', item['id'], '2026-11-29T01:00:00+00:00', '提醒：买咖啡', 'queued', '2026-11-29T00:00:00+00:00', '2026-11-29T00:00:00+00:00'),
+                    )
+                    app.store.db.execute(
+                        "INSERT INTO system_notifications(id,source_type,source_id,dedupe_key,scheduled_for,text,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                        ('sn-1', 'mcp', 'req-1', 'mcp:req-1', '2026-11-29T01:00:00+00:00', '通知', 'queued', '2026-11-29T00:00:00+00:00', '2026-11-29T00:00:00+00:00'),
+                    )
+
+            key = base / 'bk-key' / 'backup.key'
+            key.parent.mkdir(mode=0o700)
+            cloud_backup.generate_key_file(key)
+
+            # 1) Sibling <tenant>/wechat/ is FORBIDDEN as backup dir, meta dir, key file, or restore destination even with --runtime-dir!
+            with self.assertRaisesRegex(cloud_backup.BackupError, '重叠'):
+                cloud_backup.run_backup(
+                    runtime_dir=rt, tenant_id='alice', backup_dir=wdir / 'archives',
+                    meta_dir=base / 'meta-bad', key_file=key, update_lock_path=None,
+                )
+            with self.assertRaisesRegex(cloud_backup.BackupError, '重叠'):
+                cloud_backup.run_backup(
+                    runtime_dir=rt, tenant_id='alice', backup_dir=base / 'arch-bad',
+                    meta_dir=wdir / 'meta', key_file=key, update_lock_path=None,
+                )
+            bad_key = wdir / 'bad.key'
+            cloud_backup.generate_key_file(bad_key)
+            with self.assertRaisesRegex(cloud_backup.BackupError, '受禁目录'):
+                cloud_backup.run_backup(
+                    runtime_dir=rt, tenant_id='alice', backup_dir=base / 'arch-bad2',
+                    meta_dir=base / 'meta-bad2', key_file=bad_key, update_lock_path=None,
+                )
+            bad_key.unlink()
+
+            # 2) Valid backup includes DB + inbox blob, EXCLUDES wechat/state.json, bridge.token & caches!
+            billing_dir = tenants.billing_state_dir(troot)
+            billing_dir.mkdir(mode=0o700)
+            (rt / 'billing.key').write_text('pa-vk-' + 'x' * 40)
+            with self.assertRaisesRegex(cloud_backup.BackupError, '重叠'):
+                cloud_backup.run_backup(runtime_dir=rt, tenant_id='alice', backup_dir=billing_dir / 'archives',
+                                        meta_dir=base / 'unused', key_file=key, update_lock_path=None)
+            bk = cloud_backup.run_backup(
+                runtime_dir=rt, tenant_id='alice', backup_dir=base / 'archives',
+                meta_dir=base / 'meta', key_file=key, update_lock_path=None,
+            )
+            archive = Path(bk['archive_path'])
+            ring = cloud_backup.load_key_ring(key)
+            # Reject restore into sibling wechat/ dir!
+            with self.assertRaisesRegex(cloud_backup.BackupError, '重叠'):
+                cloud_backup.restore_archive(archive, billing_dir / 'restored', ring, active_state_dir=rt,
+                                             expected_tenant_id='alice', revoked_token_hashes=[])
+            with self.assertRaisesRegex(cloud_backup.BackupError, '重叠'):
+                cloud_backup.restore_archive(
+                    archive, wdir / 'restored', ring, active_state_dir=rt, expected_tenant_id='alice', revoked_token_hashes=[],
+                )
+
+            # 3) Valid restore quarantines pre-restore queued deliveries to `uncertain` and omits bridge.token/wechat!
+            dest = base / 'restored-alice'
+            res = cloud_backup.restore_archive(
+                archive, dest, ring, active_state_dir=rt, expected_tenant_id='alice', revoked_token_hashes=[],
+            )
+            self.assertTrue(res['wechat_channel_disabled_until_reverified'])
+            self.assertEqual(res['quarantined_deliveries']['outbox'], 1)
+            self.assertEqual(res['quarantined_deliveries']['system_notifications'], 1)
+            self.assertFalse((dest / 'wechat').exists())
+            self.assertFalse((dest / 'runtime' / 'bridge.token').exists())
+            self.assertFalse((dest / 'runtime' / 'billing.key').exists())
+            with closing(sqlite3.connect(dest / 'runtime' / 'state.sqlite3')) as conn:
+                self.assertEqual(conn.execute("SELECT status FROM outbox WHERE id='ob-1'").fetchone()[0], 'uncertain')
+                self.assertEqual(conn.execute("SELECT status FROM system_notifications WHERE id='sn-1'").fetchone()[0], 'uncertain')
+                self.assertEqual(conn.execute("SELECT value FROM meta WHERE key='wechat_sender'").fetchone()[0], 'wx-bk-1')
+            # Re-verifying restored runtime against WRONG WeChat account fails closed!
+            wrong_root = base / 'wrong-troot'
+            _bootstrap_tenant(wrong_root, 'alice')
+            wrong_rt = tenants.tenant_runtime_dir(wrong_root, 'alice')
+            shutil.copyfile(dest / 'runtime' / 'state.sqlite3', wrong_rt / 'state.sqlite3')
+            _configure_tenant_wechat_binding(wrong_root, 'alice', owner_id='wx-wrong-other', bot_id='bot-w', bot_token='btok-w')
+            with self.assertRaisesRegex(tenants.TenantError, 'wechat_sender'):
+                tenants._verify_wechat_activation(
+                    wrong_root, tenants.load_registry(wrong_root)['tenants']['alice'],
+                    used_owner_hashes=set(), used_bot_hashes=set(), used_token_hashes=set(),
+                )
 
 
 if __name__ == '__main__':

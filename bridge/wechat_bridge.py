@@ -171,8 +171,11 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class JsonHTTP:
     """No automatic redirects/retries. A caller decides whether replay is safe."""
-    def __init__(self):
-        self.opener = urllib.request.build_opener(NoRedirect())
+    def __init__(self, *, allow_proxy=True):
+        if allow_proxy:
+            self.opener = urllib.request.build_opener(NoRedirect())
+        else:
+            self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
     def request(self, method, url, headers, data=None, timeout=15):
         body = None if data is None else json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -215,7 +218,7 @@ class JsonHTTP:
                 pass
             raise RequestError(
                 "HTTP 请求失败，状态码 %d" % code,
-                uncertain=code >= 500,
+                uncertain=(code >= 500 and code != 501),
                 code=code,
                 error_code=error_code,
                 error_stage=stage,
@@ -574,9 +577,13 @@ class BackendAPI:
         return self.call("POST", "/api/outbox/" + urllib.parse.quote(str(item_id), safe="") + "/result", payload)
 
 
+TENANT_MEDIA_NOTICE = "当前隔离租户暂未开放图片、视频或无转写原声识别，请直接发送文字、带微信转写的语音或普通文档。"
+
+
 class Bridge:
     def __init__(self, store, api=None, backend=None, clock=time.time, context_max_age=0,
-                 file_downloader=None, metrics=None):
+                 file_downloader=None, metrics=None, *, disable_media_analysis=False,
+                 max_history_records=0):
         self.store = store
         self.state = store.load()
         self.api = api or WeixinAPI()
@@ -586,6 +593,8 @@ class Bridge:
         self.file_downloader = file_downloader or FileDownloader()
         self.file_cache = FileCache(store.directory)
         self.metrics = metrics or MetricsRegistry("bridge")
+        self.disable_media_analysis = bool(disable_media_analysis)
+        self.max_history_records = max(0, int(max_history_records or 0))
         self._last_poll_ok = 0.0
         self._last_progress = 0.0
         self._last_metrics_push = 0.0
@@ -600,6 +609,33 @@ class Bridge:
                     dirty = True
                 elif queue == "outbox" and record.get("status") == "ready" and record.get("attempt_id"):
                     record.update(status="blocked", acked=False, reason="进程在派发授权后、实际发送前退出")
+                    dirty = True
+        if self.disable_media_analysis:
+            for record in self.state["inbox"].values():
+                if record.get("status") != "pending":
+                    continue
+                changed_media = False
+                for item in record.get("media") or ():
+                    if isinstance(item, dict) and item.get("kind") in ("image", "video", "voice_audio") and item.get("status") == "pending":
+                        item.update(status="failed", error=TENANT_MEDIA_NOTICE, retry_at=0)
+                        item.pop("source", None)
+                        try:
+                            self.file_cache.remove(item["request_id"])
+                        except (FileError, OSError):
+                            pass
+                        changed_media = True
+                asr = record.get("voice_asr")
+                if isinstance(asr, dict) and asr.get("status") == "pending":
+                    asr.update(status="failed", error=TENANT_MEDIA_NOTICE, retry_at=0)
+                    asr.pop("source", None)
+                    try:
+                        self.file_cache.remove(asr["request_id"])
+                    except (FileError, OSError):
+                        pass
+                    if not (record.get("text") or "").strip():
+                        record.update(status="ready", reply=TENANT_MEDIA_NOTICE, reason="")
+                    changed_media = True
+                if changed_media:
                     dirty = True
         if dirty:
             self.save()
@@ -656,7 +692,32 @@ class Bridge:
         self._last_metrics_push = now_mono
         return self.backend.push_metrics(self.metrics.snapshot())
 
+    def _compact_terminal_history(self):
+        limit = self.max_history_records
+        if limit <= 0:
+            return
+        for queue in ("inbox", "outbox"):
+            bucket = self.state.get(queue)
+            if not isinstance(bucket, dict) or len(bucket) <= limit:
+                continue
+            terminal = []
+            for key, rec in bucket.items():
+                if not isinstance(rec, dict):
+                    continue
+                st = rec.get("status")
+                if queue == "outbox" and rec.get("acked") is False:
+                    continue
+                if st in ("sent", "failed", "blocked"):
+                    ts = rec.get("received_at") or rec.get("sent_at") or rec.get("updated_at") or 0
+                    terminal.append((float(ts) if isinstance(ts, (int, float)) else 0.0, key))
+            excess = len(bucket) - limit
+            if excess > 0 and terminal:
+                terminal.sort(key=lambda pair: pair[0])
+                for _, key in terminal[:excess]:
+                    bucket.pop(key, None)
+
     def save(self):
+        self._compact_terminal_history()
         self.store.save(self.state)
 
     def account(self):
@@ -783,6 +844,9 @@ class Bridge:
                                   "filename": filename(descriptor.get("file_name")),
                                   "file_item": descriptor, "status": "pending"})
                 elif item_type == 2:
+                    if self.disable_media_analysis:
+                        notices.append(TENANT_MEDIA_NOTICE)
+                        continue
                     descriptor = item.get("image_item")
                     # Keep only the original CDN descriptor. Thumbnails and sender URLs are never inputs.
                     image = {field: descriptor[field] for field in ("media", "aeskey", "mid_size")
@@ -793,6 +857,9 @@ class Bridge:
                     voice = item.get("voice_item")
                     transcript = voice.get("text") if isinstance(voice, dict) else None
                     if not isinstance(transcript, str) or not transcript.strip():
+                        if self.disable_media_analysis:
+                            notices.append(TENANT_MEDIA_NOTICE)
+                            continue
                         if isinstance(voice, dict) and isinstance(voice.get("media"), dict):
                             audio = {
                                 field: voice[field]
@@ -830,9 +897,15 @@ class Bridge:
                         standalone_voice = True
                         input_modality = "voice"
                     else:
-                        media.append({"request_id": "wechat-media-" + suffix, "kind": "voice_transcript",
-                                      "seq": index, "source": transcript, "status": "pending"})
+                        if self.disable_media_analysis:
+                            notices.append(TENANT_MEDIA_NOTICE)
+                        else:
+                            media.append({"request_id": "wechat-media-" + suffix, "kind": "voice_transcript",
+                                          "seq": index, "source": transcript, "status": "pending"})
                 elif item_type == 5:
+                    if self.disable_media_analysis:
+                        notices.append(TENANT_MEDIA_NOTICE)
+                        continue
                     video = item.get("video_item")
                     if isinstance(video, dict) and isinstance(video.get("media"), dict):
                         vid = {field: video[field] for field in ("media", "aeskey", "video_size")
@@ -2157,12 +2230,17 @@ def main(argv=None):
     parser.add_argument("--api-token-file", help="后端运行目录中的 admin.token，仅本地读取，不打印")
     parser.add_argument("--context-max-age-seconds", type=int, default=0,
                         help="可选本地上下文使用时限；0表示不自设截止，由微信平台判断token有效性")
+    parser.add_argument("--no-env-proxy", action="store_true", help="显式禁用环境 HTTP(S)_PROXY 代理")
+    parser.add_argument("--disable-media-analysis", action="store_true", help="关闭图片/视频/原声媒体分析（文字、微信原生转写和普通文档仍可用）")
+    parser.add_argument("--tenant-mode", action="store_true", help="隔离租户边车模式（禁环境代理、关媒体分析、限制历史条数）")
     subs = parser.add_subparsers(dest="command", required=True)
     login = subs.add_parser("login", help="开始本人扫码绑定，打印官方二维码链接")
     login.add_argument("--wait", action="store_true", help="继续等待本人扫码；最长480秒")
+    login.add_argument("--json-output", action="store_true", help="仅输出机器可读 JSON（不含凭据）")
     poll = subs.add_parser("poll", help="轮询一次配对状态，或一次入站消息")
     poll.add_argument("--login", action="store_true")
     poll.add_argument("--pin", action="store_true", help="在本地隐藏输入微信要求的配对码")
+    poll.add_argument("--json-output", action="store_true", help="仅输出机器可读 JSON（不含凭据）")
     subs.add_parser("drain", help="处理持久化入站队列及已授权跟进队列")
     subs.add_parser("tick", help="单次拉取消息并处理队列；会真实发送已授权的消息")
     subs.add_parser("run", help="持续轮询并处理；会真实发消息，仅在本人授权连接后运行")
@@ -2170,13 +2248,20 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.context_max_age_seconds < 0:
         parser.error("context-max-age-seconds 必须为0或正数")
+    env_tenant = os.environ.get("PA_TENANT_MODE") == "1" or os.environ.get("OPA_TENANT_MODE") == "1"
+    tenant_mode = bool(args.tenant_mode or env_tenant)
+    allow_proxy = not (args.no_env_proxy or tenant_mode)
+    disable_media = bool(args.disable_media_analysis or tenant_mode)
+    max_history = 500 if tenant_mode else 0
     try:
         store = StateStore(args.state_dir)
         with store.locked():
+            wx_api = WeixinAPI(http=JsonHTTP(allow_proxy=allow_proxy))
+            downloader = FileDownloader(allow_proxy=allow_proxy)
             backend = None
             if args.command in ("drain", "run", "tick"):
                 if not args.api_token_file:
-                    raise BridgeError("请通过 --api-token-file 指定后端 admin.token 文件")
+                    raise BridgeError("请通过 --api-token-file 指定后端访问令牌文件")
                 token_path = Path(args.api_token_file).expanduser()
                 if token_path.is_symlink() or not token_path.is_file():
                     raise BridgeError("后端令牌文件不存在或是符号链接")
@@ -2185,11 +2270,22 @@ def main(argv=None):
                 token = token_path.read_text("utf-8").strip()
                 if not token or len(token) > 4096:
                     raise BridgeError("后端令牌文件内容无效")
-                backend = BackendAPI(args.api_url, token, metrics_url=args.metrics_url)
-            bridge = Bridge(store, backend=backend, context_max_age=args.context_max_age_seconds)
+                backend = BackendAPI(
+                    args.api_url, token, http=JsonHTTP(allow_proxy=allow_proxy),
+                    metrics_url=None if tenant_mode else args.metrics_url,
+                )
+            bridge = Bridge(
+                store, api=wx_api, backend=backend, context_max_age=args.context_max_age_seconds,
+                file_downloader=downloader, disable_media_analysis=disable_media,
+                max_history_records=max_history,
+            )
             if args.command == "login":
-                print("请用本人的微信打开/扫码以下官方返回的配对链接：")
-                print(bridge.start_login(), flush=True)
+                qr_url = bridge.start_login()
+                if args.json_output:
+                    print(json.dumps({"qr_url": qr_url}, ensure_ascii=False), flush=True)
+                else:
+                    print("请用本人的微信打开/扫码以下官方返回的配对链接：")
+                    print(qr_url, flush=True)
                 if args.wait:
                     deadline = time.time() + 480
                     pin = None
@@ -2197,11 +2293,15 @@ def main(argv=None):
                         try:
                             status = bridge.poll_login(pin)
                         except RequestError:
-                            print("配对请求暂时失败，等待后重试", flush=True)
+                            if not args.json_output:
+                                print("配对请求暂时失败，等待后重试", flush=True)
                             time.sleep(2)
                             continue
                         pin = None
-                        print("配对状态：" + status, flush=True)
+                        if args.json_output:
+                            print(json.dumps({"status": status}, ensure_ascii=False), flush=True)
+                        else:
+                            print("配对状态：" + status, flush=True)
                         if "need_verifycode" in status:
                             pin = getpass.getpass("请输入手机显示的配对码（仅本地发送给微信）：").strip()
                             if not pin.isdigit():
@@ -2216,7 +2316,11 @@ def main(argv=None):
             elif args.command == "poll":
                 if args.login:
                     pin = getpass.getpass("请输入手机显示的配对码：").strip() if args.pin else None
-                    print("配对状态：" + bridge.poll_login(pin))
+                    st = bridge.poll_login(pin)
+                    if args.json_output:
+                        print(json.dumps({"status": st}, ensure_ascii=False), flush=True)
+                    else:
+                        print("配对状态：" + st)
                 else:
                     print(json.dumps({"new_messages": bridge.poll_messages()}, ensure_ascii=False))
             elif args.command in ("drain", "tick"):

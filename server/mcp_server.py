@@ -444,6 +444,12 @@ class McpServer:
                 },
             }),
         ]
+        if getattr(getattr(self.app, 'agent', None), 'managed_billing', False):
+            defs.append(('chat', {
+                'name': 'get_billing_status',
+                'description': 'Read current managed billing balance, token usage, daily limit, and expiration status.',
+                'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
+            }))
         return [schema for grant, schema in defs if policy.has_grant(grant)]
 
     def _resource_definitions(self, policy: McpPolicy) -> list[dict[str, Any]]:
@@ -462,7 +468,9 @@ class McpServer:
 
     def _has_human_notification_target(self) -> bool:
         if getattr(self.app, 'tenant_mode', False):
-            return False
+            if not getattr(self.app, 'tenant_wechat_enabled', False):
+                return False
+            return bool((self.app.meta_get('wechat_sender') or '').strip())
         gateway = getattr(self.app, 'im_gateway', None)
         if gateway is not None:
             return bool(gateway.resolve_primary_connector())
@@ -480,6 +488,18 @@ class McpServer:
         if not isinstance(args, dict):
             raise ValueError('工具参数必须为 JSON 对象')
         channel = self._principal_channel(principal_id)
+        managed_billing = bool(getattr(getattr(self.app, 'agent', None), 'managed_billing', False))
+
+        if name == 'get_billing_status':
+            if not managed_billing:
+                raise KeyError(f'未知工具：{name}')
+            self._require_grant(policy, 'chat')
+            if args:
+                raise ValueError('get_billing_status 不接受参数')
+            return _tool_text(self.app.query_managed_billing_account(require_active=False))
+
+        if managed_billing:
+            self.app.query_managed_billing_account(require_active=True)
 
         if name == 'chat':
             self._require_grant(policy, 'chat')
@@ -692,6 +712,8 @@ class McpServer:
 
         if name == 'notify_owner':
             self._require_grant(policy, 'notify:send')
+            if getattr(self.app, 'tenant_mode', False) and not getattr(self.app, 'tenant_wechat_enabled', False):
+                raise ValueError('当前租户未启用微信通知通道')
             if set(args) - {'text', 'dedupe_key'}:
                 raise ValueError('notify_owner 仅支持 text 与 dedupe_key 字段')
             text = string(args.get('text'), 'text', MAX_NOTIFY_CHARS)
@@ -744,6 +766,8 @@ class McpServer:
         raise KeyError(f'未知工具：{name}')
 
     def _read_resource(self, uri: str, *, policy: McpPolicy) -> dict[str, Any]:
+        if getattr(getattr(self.app, 'agent', None), 'managed_billing', False):
+            self.app.query_managed_billing_account(require_active=True)
         if uri == 'opa://items':
             self._require_grant(policy, 'items:read')
             data = {'items': [_bounded_item_projection(i) for i in self.app.store.list_items(limit=30)]}
@@ -831,7 +855,16 @@ class McpServer:
             return _rpc_error(req_id, -32602, exc.args[0] if exc.args else 'Not found')
         except ValueError as exc:
             return _rpc_error(req_id, -32602, str(exc))
-        except Exception:
+        except Exception as exc:
+            http_st = getattr(exc, 'http_status', None)
+            kind = getattr(exc, 'kind', None)
+            if kind == 'billing_exhausted' or http_st in (402, 429):
+                err_code = 'insufficient_quota' if (kind == 'billing_exhausted' or http_st == 402) else 'rate_limit_exceeded'
+                if method == 'tools/call':
+                    return _rpc_result(req_id, _tool_text({'error': str(exc), 'code': err_code}, is_error=True))
+                return _rpc_error(req_id, -32002, str(exc))
+            if type(exc).__name__ == 'ModelError' and http_st == 503 and method == 'tools/call':
+                return _rpc_result(req_id, _tool_text({'error': str(exc), 'code': 'service_unavailable'}, is_error=True))
             return _rpc_error(req_id, -32603, 'Internal server error')
 
     def handle_http(

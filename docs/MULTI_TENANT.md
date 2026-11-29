@@ -94,4 +94,43 @@ OpenPersonalAgent supports **physical per-tenant isolation** so an operator can 
     --tenant-id alice --tenant-registry ~/.open-personal-agent/tenants/registry.json
   ```
 
-  Each archive directory and metadata directory belongs to one tenant. Start a new tenant backup history in fresh directories when the old directories predate this binding. Existing archives can still be restored. For an off-host drill or restore, supply the tenant ID and a current trusted copy of the registry with `--tenant-registry` so the restore checks token revocations. The same options apply to `restore`, which also requires a fresh `--destination`.
+  Each archive directory and metadata directory belongs to one tenant. Start a new tenant backup history in fresh directories when the old directories predate this binding. Existing archives can still be restored. For an off-host drill or restore, supply the tenant ID and a current trusted copy of the registry with `--tenant-registry` so the restore checks token revocations. The same options apply to `restore`, which also requires a fresh `--destination`. Tenant backups exclude `<tenant>/wechat/` and `bridge.token`, refuse writing into sibling `wechat/` or central `billing/` directories, and quarantine pre-restore queued/in-flight deliveries to `uncertain`.
+
+## Per-Tenant WeChat Sidecar (Optional Scan-to-Chat)
+
+Each isolated tenant can optionally run its own physically isolated WeChat sidecar (`pa-wechat-tenant-<id>`) sharing ONLY its own backend container's loopback network namespace and authenticating via a dedicated narrow-scope `bridge.token`:
+
+```bash
+# Generate a 0600 QR PNG (plus terminal QR), wait for scan confirmation, and apply:
+python3 ops/tenants.py wechat-login alice --qr-png /tmp/alice_qr.png --wait --apply --https-env ~/.open-personal-agent/https/https.env
+
+# Rotate bridge token or disable WeChat cleanly:
+python3 ops/tenants.py rotate-bridge-token alice && python3 ops/tenants.py apply --https-env ...
+python3 ops/tenants.py disable-wechat alice && python3 ops/tenants.py apply --https-env ...
+```
+
+## Managed Billing & Quota Gateway (Optional)
+
+By default, each tenant brings its own model API key (`byok` mode). If you want tenants to share your upstream LLM account with prepaid balance/quota enforcement across GrokBot, MCP, and WeChat, enable the internal `pa-billing-gateway` container:
+
+- The operator's master API key lives ONLY in `<tenants_root>/billing/upstream.json` (`0600`) and is NEVER mounted into any tenant container.
+- Each managed tenant receives a revocable per-tenant virtual key (`/run/personal-agent/billing.key`, stored only as a SHA-256 hash in `billing.sqlite3`).
+- `pa-billing-gateway` attaches to its own `pa-billing-egress` network plus each managed tenant's isolated bridge (`pa-tenant-net-<id>`), preserving full L2/L3 isolation between tenants and the owner stack.
+- Apply updated host firewall rules (`ops/tenants.py firewall-rules`) so bridged tenant -> `pa-billing-gateway:8790` traffic is permitted on each tenant bridge.
+
+```bash
+# 1. Initialize central billing upstream (reuse owner's model.json or supply --base-url/--model/--api-key-stdin)
+python3 ops/tenants.py --owner-state-dir ~/.open-personal-agent/state \
+  billing init --from-owner-model --currency CNY --input-price 2.0 --output-price 3.0 --image open-personal-agent:local
+
+# 2. Switch a tenant to managed billing with starter balance & rate/daily limits, then apply
+python3 ops/tenants.py --owner-state-dir ~/.open-personal-agent/state \
+  billing enable alice --amount 5.0 --rpm 20 --daily-tokens 200000 --note "starter credits"
+python3 ops/tenants.py apply --https-env ~/.open-personal-agent/https/https.env
+
+# 3. Real-time billing operations (NO container restart required!)
+python3 ops/tenants.py billing usage alice
+python3 ops/tenants.py billing topup alice --amount 20.0 --days 30 --note "topup"
+python3 ops/tenants.py billing freeze alice
+python3 ops/tenants.py billing unfreeze alice
+```

@@ -436,8 +436,13 @@ def aes_key(media):
 
 
 class FileDownloader:
-    def __init__(self, opener=None):
-        self.opener = opener or urllib.request.build_opener(NoRedirect())
+    def __init__(self, opener=None, *, allow_proxy=True):
+        if opener is not None:
+            self.opener = opener
+        elif allow_proxy:
+            self.opener = urllib.request.build_opener(NoRedirect())
+        else:
+            self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
     def download(self, item):
         if not isinstance(item, dict) or not isinstance(item.get("media"), dict):

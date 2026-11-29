@@ -17,7 +17,13 @@ from server.http_server import (
     provision_runner_token,
 )
 from server.mcp_server import ALL_GRANTS
-from server.tenant_boundary import preflight_state_dir_tenant, resolve_tenant_runtime_env, validate_tenant_id
+from server.tenant_boundary import (
+    preflight_state_dir_tenant,
+    resolve_tenant_billing_env,
+    resolve_tenant_runtime_env,
+    resolve_tenant_wechat_env,
+    validate_tenant_id,
+)
 
 
 def _env_with_fallback(primary, fallback, default):
@@ -43,7 +49,13 @@ def main(argv=None):
         parser.error('--tenant-id 与 --grants 仅用于 init-tenant；其他命令从容器环境读取租户身份')
     os.umask(0o077)
     tenant_mode, expected_tenant_id = resolve_tenant_runtime_env()
+    tenant_wechat_enabled = resolve_tenant_wechat_env(tenant_mode=tenant_mode)
+    tenant_billing = resolve_tenant_billing_env(tenant_mode=tenant_mode)
     if args.command == 'init-tenant':
+        if tenant_wechat_enabled:
+            parser.exit(1, 'init-tenant 阶段不支持同时启用 PA_TENANT_WECHAT。\n')
+        if tenant_billing is not None:
+            parser.exit(1, 'init-tenant 阶段不支持同时启用 PA_TENANT_BILLING_*。\n')
         tid = validate_tenant_id(args.tenant_id or '')
         if tenant_mode and expected_tenant_id != tid:
             parser.exit(1, '待初始化的租户与容器租户身份不匹配。\n')
@@ -104,6 +116,8 @@ def main(argv=None):
         media_target='deepseekharness-cloud',
         tenant_id=expected_tenant_id,
         tenant_mode=tenant_mode,
+        tenant_wechat_enabled=tenant_wechat_enabled,
+        tenant_billing=tenant_billing,
     )
     metrics_server = None
     try:

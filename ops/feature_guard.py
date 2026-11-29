@@ -26,6 +26,7 @@ FORBIDDEN_EXACT_FILES = frozenset({
     'ops/Caddyfile',
     'ops/compose.https.yaml',
     'ops/https_setup.py',
+    'ops/qr_render.py',
     'ops/tenants.py',
     'ops/feature_guard.py',
     'ops/feature_github.py',
@@ -33,9 +34,12 @@ FORBIDDEN_EXACT_FILES = frozenset({
     'ops/moa_runner.py',
     'ops/pa_diag_wrapper.py',
     'ops/runner_credentials.py',
+    'server/billing_gateway.py',
     'server/tenant_boundary.py',
     'tests/test_security_and_backup.py',
     'tests/test_multi_tenant.py',
+    'tests/test_qr_render.py',
+    'tests/test_billing_gateway.py',
 })
 
 FORBIDDEN_PREFIXES = (

@@ -77,7 +77,7 @@ LABEL_ALLOWLISTS = {
     'provider': {'gemini', 'deepseek', 'bedrock', 'grokbot', 'native', 'default', 'agy-oauth', 'other'},
     'role': {'primary', 'fallback', 'media', 'other'},
     'kind': {
-        'ok', 'provider_quota', 'provider_auth', 'provider_balance', 'provider_overloaded',
+        'ok', 'provider_quota', 'provider_auth', 'provider_balance', 'billing_exhausted', 'provider_overloaded',
         'provider_timeout', 'provider_http', 'provider_bad_response', 'proxy_busy',
         'proxy_config', 'proxy_upstream_mismatch', 'breaker_open', 'worker_busy',
         'home_busy', 'security_guard', 'worker_not_ready', 'worker_timeout', 'cli_exit', 'bad_json', 'network',

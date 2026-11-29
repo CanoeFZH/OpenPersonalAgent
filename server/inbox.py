@@ -431,11 +431,12 @@ class Inbox:
             self.store.finish(msg_id, new_result)
         return msg_id
 
-    def upload(self, payload, *, role='admin'):
+    def upload(self, payload, *, role='admin', allow_bridge_context=None):
         from .store import string
         allowed_fields = {'request_id', 'source', 'text', 'title', 'file'}
         tenant_mode = getattr(self.app, 'tenant_mode', False)
-        if role == 'admin' and not tenant_mode:
+        allow_bridge = (not tenant_mode and role == 'admin') if allow_bridge_context is None else bool(allow_bridge_context)
+        if allow_bridge:
             allowed_fields = allowed_fields | {'bridge_context'}
         if set(payload) - allowed_fields:
             raise ValueError('收集请求包含不支持的字段')
@@ -489,14 +490,14 @@ class Inbox:
 
         # Only requests for this exact upload share its receipt deadline. Other uploads and
         # interactive work may proceed while the original caller waits for the model.
-        # Tenant uploads share one cross-process lock. This keeps quota admission
-        # atomic with the subsequent archive and bounds the number of lock files.
+        # Tenant uploads share one cross-process quota lock ONLY during archive admission;
+        # release it before the up-to-20s bounded summary wait so concurrent uploads aren't stalled.
         lock_key = 'tenant-quota' if tenant_mode else request_id
         with self.store.acquire_dispatch_lock('inbox_upload', lock_key):
             entry_id, replayed = self._archive_upload(
                 request_id, fingerprint, title, source, filename, content_type, data, text, bridge_ctx,
             )
-            if bridge_ctx is not None:
+            if not tenant_mode and bridge_ctx is not None:
                 with self.store.read_connection() as conn:
                     unfinished = conn.execute(
                         '''SELECT 1 FROM inbox_bridge_links WHERE entry_id=? AND channel=?
@@ -506,7 +507,18 @@ class Inbox:
                     ).fetchone()
                 if unfinished:
                     self._run_quick_summary_bounded(entry_id, bridge_ctx['wait_summary_seconds'])
-            return {'entry': self.get(entry_id), 'replayed': replayed}
+                return {'entry': self.get(entry_id), 'replayed': replayed}
+        if tenant_mode and bridge_ctx is not None:
+            with self.store.read_connection() as conn:
+                unfinished = conn.execute(
+                    '''SELECT 1 FROM inbox_bridge_links WHERE entry_id=? AND channel=?
+                       AND bound_eligible=1 AND frozen_reply IS NULL
+                       AND EXISTS (SELECT 1 FROM meta WHERE key='wechat_sender' AND value=?)''',
+                    (entry_id, bridge_ctx['channel'], bridge_ctx['sender_id']),
+                ).fetchone()
+            if unfinished:
+                self._run_quick_summary_bounded(entry_id, bridge_ctx['wait_summary_seconds'])
+        return {'entry': self.get(entry_id), 'replayed': replayed}
 
     def _check_tenant_quota(self, incoming_bytes):
         # An interrupted upload can leave the original or staging file on disk

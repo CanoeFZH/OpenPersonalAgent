@@ -1,4 +1,5 @@
 """Loopback HTTP integration only. Weixin remains FakeAPI; no external traffic."""
+import os
 import tempfile
 import threading
 import time
@@ -314,6 +315,264 @@ class BridgeBackendHTTPIntegration(unittest.TestCase):
             self.assertEqual(self.bridge.state['inbox']['bot-1:auth-401'].get('backend_attempts', 0), 0)
         finally:
             self.bridge.backend = orig_backend
+
+
+class TenantWeChatBridgeIntegration(unittest.TestCase):
+    """PA-121: Real loopback tenant Bridge <-> tenant Application with bridge.token, media skip, host-cmd block, outbox & ACK recovery."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        from ops import tenants
+        troot = self.base / 'tenants-root'
+        tenants.create_tenant(
+            troot, 'friend',
+            grants=['chat', 'notify:send', 'items:read'],
+            image='personal-agent:test',
+            uid=os.geteuid() or 10001, gid=os.getegid() or 10001,
+            offline_bootstrap=True,
+        )
+        self.rt_dir = tenants.tenant_runtime_dir(troot, 'friend')
+        self.w_dir = tenants.tenant_wechat_dir(troot, 'friend')
+        self.w_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.w_dir, 0o700)
+        self.bridge_token = 'bridge-tenant-tok-' + 'b' * 32
+        (self.rt_dir / 'bridge.token').write_text(self.bridge_token + '\n', encoding='utf-8')
+        os.chmod(self.rt_dir / 'bridge.token', 0o600)
+        self.mcp_token = (self.rt_dir / 'mcp.token').read_text(encoding='utf-8').strip()
+
+        self.app = Application(self.rt_dir, demo=True, tenant_id='friend', tenant_mode=True, tenant_wechat_enabled=True)
+        self.server = Server(('127.0.0.1', 0), self.app)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.api = FakeAPI()
+        self.store = StateStore(self.w_dir)
+        state = self.store.load()
+        state['account'] = {
+            'owner_id': 'owner-1',
+            'bot_token': 'bot-token',
+            'bot_id': 'bot-1',
+            'baseurl': 'https://ilinkai.weixin.qq.com',
+        }
+        self.store.save(state)
+        from bridge.wechat_bridge import JsonHTTP
+        self.backend = BackendAPI(
+            'http://127.0.0.1:%d' % self.server.server_address[1],
+            self.bridge_token,
+            http=JsonHTTP(allow_proxy=False),
+        )
+        self.bridge = Bridge(
+            self.store, self.api, self.backend,
+            disable_media_analysis=True,
+            max_history_records=20,
+        )
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.app.close()
+        self.tmp.cleanup()
+
+    def test_tenant_bridge_text_voice_media_files_host_commands_no_proxy_and_history_compaction(self):
+        from bridge.wechat_bridge import TENANT_MEDIA_NOTICE
+
+        # 1) allow_proxy=False ignores HTTP_PROXY / HTTPS_PROXY env vars!
+        with patch.dict(os.environ, {'HTTP_PROXY': 'http://127.0.0.1:1', 'HTTPS_PROXY': 'http://127.0.0.1:1'}):
+            self.assertEqual(self.backend.call('GET', '/api/outbox'), {'items': []})
+
+        # 2) First standalone text binds owner-1 cleanly
+        now = time.time()
+        m1 = incoming(mid='t-bind', created=now)
+        m1['item_list'][0]['text_item']['text'] = '你好助手'
+        self.api.batch['msgs'] = [m1]
+        self.bridge.poll_messages()
+        self.bridge.drain_inbox()
+        self.assertEqual(self.app.meta_get('wechat_sender'), 'owner-1')
+        self.assertEqual(len(self.api.sent), 1)
+
+        # 3) Stranger and group messages ignored with zero DB rows and zero replies!
+        stranger = incoming(mid='t-stranger', sender='stranger-9', created=now + 1)
+        group = incoming(mid='t-group', created=now + 2)
+        group['group_id'] = 'grp-1'
+        self.api.batch['msgs'] = [stranger, group]
+        self.bridge.poll_messages()
+        self.bridge.drain_inbox()
+        self.assertEqual(len(self.api.sent), 1)
+        self.assertNotIn('bot-1:t-stranger', self.bridge.state['inbox'])
+        self.assertNotIn('bot-1:t-group', self.bridge.state['inbox'])
+
+        # 4) Clean native WeChat voice transcript passes through `/api/messages`!
+        voice_tr = {
+            'from_user_id': 'owner-1', 'message_type': 1, 'message_id': 't-voice-tr',
+            'create_time_ms': int((now + 3) * 1000), 'context_token': 'ctx-v1',
+            'item_list': [{'type': 3, 'voice_item': {'text': '明天上午提醒我开会'}}],
+        }
+        self.api.batch['msgs'] = [voice_tr]
+        self.bridge.poll_messages()
+        self.bridge.drain_inbox()
+        self.assertEqual(self.bridge.state['inbox']['bot-1:t-voice-tr']['status'], 'sent')
+
+        # 5) Image, video, and non-transcribed voice are skipped upfront (ZERO CDN download, ZERO /api/wechat/media call,
+        #    ZERO auth cooldown!), replying TENANT_MEDIA_NOTICE ONCE; following text works immediately!
+        img_msg = {
+            'from_user_id': 'owner-1', 'message_type': 1, 'message_id': 't-img',
+            'create_time_ms': int((now + 4) * 1000), 'context_token': 'ctx-i1',
+            'item_list': [{'type': 2, 'image_item': {'media': {'encrypt_query_param': 'e', 'aes_key': '00' * 16}}}],
+        }
+        vid_msg = {
+            'from_user_id': 'owner-1', 'message_type': 1, 'message_id': 't-vid',
+            'create_time_ms': int((now + 5) * 1000), 'context_token': 'ctx-vd1',
+            'item_list': [{'type': 5, 'video_item': {'media': {'encrypt_query_param': 'e', 'aes_key': '00' * 16}}}],
+        }
+        raw_voice = {
+            'from_user_id': 'owner-1', 'message_type': 1, 'message_id': 't-vraw',
+            'create_time_ms': int((now + 6) * 1000), 'context_token': 'ctx-vr1',
+            'item_list': [{'type': 3, 'voice_item': {'media': {'encrypt_query_param': 'e', 'aes_key': '00' * 16}}}],
+        }
+        next_text = incoming(mid='t-after-media', created=now + 7)
+        next_text['item_list'][0]['text_item']['text'] = '媒体之后立刻发文字测试'
+        self.api.batch['msgs'] = [img_msg, vid_msg, raw_voice, next_text]
+        sent_before = len(self.api.sent)
+        with patch.object(self.bridge.file_downloader, 'download', side_effect=AssertionError('must not download media')) as dl_mock:
+            self.bridge.poll_messages()
+            self.bridge.drain_inbox()
+            # Re-drain must NOT resend notice!
+            self.bridge.drain_inbox()
+            dl_mock.assert_not_called()
+        new_replies = [row[1] for row in self.api.sent[sent_before:]]
+        self.assertEqual(new_replies.count(TENANT_MEDIA_NOTICE), 3)
+        self.assertEqual(self.bridge.state.get('backend_auth_until', 0), 0)
+        self.assertEqual(self.bridge.state['inbox']['bot-1:t-after-media']['status'], 'sent')
+
+        # 6) Crash-recovered legacy pending media/voice_asr item is terminated cleanly on Bridge restart without CDN download!
+        self.bridge.state['inbox']['bot-1:legacy-img'] = {
+            'sender_id': 'owner-1', 'message_id': 'legacy-img', 'text': '', 'received_at': now + 8,
+            'status': 'pending', 'client_id': 'pa-legacy-img', 'files': [], 'media_notices': [],
+            'media': [{'request_id': 'wechat-media-leg1', 'kind': 'image', 'seq': 0, 'status': 'pending',
+                       'source': {'media': {'encrypt_query_param': 'e', 'aes_key': '00' * 16}}}],
+        }
+        self.bridge.save()
+        self.bridge = Bridge(
+            self.store, self.api, self.backend,
+            disable_media_analysis=True, max_history_records=20,
+        )
+        with patch.object(self.bridge.file_downloader, 'download', side_effect=AssertionError('must not download legacy')):
+            self.bridge.drain_inbox()
+        self.assertEqual(self.bridge.state['inbox']['bot-1:legacy-img']['status'], 'sent')
+        self.assertIn(TENANT_MEDIA_NOTICE, self.api.sent[-1][1])
+
+        # 7) File upload via /api/inbox with bridge_context works idempotently!
+        plain = b'Tenant uploaded document body'
+        self.bridge.file_downloader = FileDownloader(FakeOpener(encrypted(plain)), allow_proxy=False)
+        file_msg = file_message('t-file-1', plain, 'plan.txt')
+        file_msg['create_time_ms'] = int((now + 9) * 1000)
+        self.api.batch['msgs'] = [file_msg]
+        self.bridge.poll_messages()
+        self.bridge.drain_inbox()
+        self.bridge.drain_inbox()
+        entries = self.app.inbox.list()['items']
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]['filename'], 'plan.txt')
+
+        # 8) Host commands (/feature, /moa, /harness, /feedback) via WeChat text & voice have ZERO host job side effects!
+        for idx, cmd_text in enumerate(('/feature 加一个功能', '/moa 测试', '/harness status', '/feedback 提意见')):
+            cm = incoming(mid=f't-host-{idx}', created=now + 10 + idx)
+            cm['item_list'][0]['text_item']['text'] = cmd_text
+            self.api.batch['msgs'] = [cm]
+            self.bridge.poll_messages()
+            self.bridge.drain_inbox()
+        self.assertEqual(self.app.store.list_feature_jobs(), [])
+        self.assertEqual(self.app.store.list_moa_jobs(), [])
+        self.assertEqual(self.app.store.list_feedback(), [])
+
+        # 9) Terminal history compaction bounds terminal entries while preserving un-acked/uncertain outbox!
+        for i in range(30):
+            self.bridge.state['inbox'][f'old-{i}'] = {'status': 'sent', 'received_at': float(i)}
+        self.bridge.state['outbox']['keep-uncertain'] = {'status': 'uncertain', 'acked': False, 'updated_at': 1.0}
+        self.bridge.save()
+        self.assertLessEqual(len(self.bridge.state['inbox']), 20)
+        self.assertIn('keep-uncertain', self.bridge.state['outbox'])
+
+    def test_tenant_outbox_prebind_mcp_l2_isolation_and_lost_ack_idempotency(self):
+        # 1) BEFORE first text binding: queued reminder MUST NOT be marked `blocked` by outbox polling!
+        raw, _ = self.app.store.ingest('debug', 'pre-1', '测试提醒')
+        item = self.app.store.create_item(raw['id'], '吃药', type='task', next_followup='2020-01-01T00:00:00+00:00')
+        self.app.store.queue_due()
+        self.assertEqual(len(self.app.store.list_outbox('queued')), 1)
+
+        out_pre = self.backend.call('GET', '/api/outbox')
+        self.assertEqual(out_pre['items'], [])
+        self.assertEqual(len(self.app.store.list_outbox('queued')), 1)
+
+        # 2) After standalone text binds owner-1, due reminder delivers ONCE even if ACK fails first time!
+        now = time.time()
+        m1 = incoming(mid='bind-o1', created=now)
+        m1['item_list'][0]['text_item']['text'] = '你好'
+        self.api.batch['msgs'] = [m1]
+        self.bridge.poll_messages()
+        self.bridge.drain_inbox()
+        self.assertEqual(self.app.meta_get('wechat_sender'), 'owner-1')
+
+        # Simulate ACK failing once after WeChat send succeeds -> retry reconciles ACK without resending to WeChat!
+        real_call = self.backend.call
+        ack_fails = {'n': 0}
+
+        def fail_first_ack(method, path, payload=None):
+            if method == 'POST' and path.endswith('/result') and ack_fails['n'] == 0:
+                ack_fails['n'] += 1
+                raise RequestError('ack timeout', uncertain=True, code=None)
+            return real_call(method, path, payload)
+
+        sent_before = len(self.api.sent)
+        with patch.object(self.backend, 'call', side_effect=fail_first_ack):
+            with self.assertRaises(RequestError):
+                self.bridge.drain_outbox()
+        self.assertEqual(len(self.api.sent), sent_before + 1)
+        # Re-drain reconciles ACK ONLY — ZERO duplicate send to WeChat!
+        self.bridge.drain_outbox()
+        self.assertEqual(len(self.api.sent), sent_before + 1)
+        self.assertEqual(self.app.store.list_outbox('queued'), [])
+
+        # 3) MCP notify_owner delivers ONLY to this tenant's bound WeChat when enabled, and fails closed when disabled!
+        import http.client
+
+        def call_mcp(req_id, payload):
+            conn = http.client.HTTPConnection('127.0.0.1', self.server.server_address[1], timeout=10)
+            try:
+                conn.request(
+                    'POST', '/api/v1/mcp',
+                    body=json.dumps(payload).encode('utf-8'),
+                    headers={
+                        'Authorization': 'Bearer ' + self.mcp_token,
+                        'Content-Type': 'application/json',
+                        'Accept': 'application/json',
+                    },
+                )
+                resp = conn.getresponse()
+                return resp.status, json.loads(resp.read().decode('utf-8'))
+            finally:
+                conn.close()
+
+        st_m1, mcp_res = call_mcp(1, {
+            'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+            'params': {'name': 'notify_owner', 'arguments': {'text': '租户专属通知', 'dedupe_key': 'mcp-n1'}},
+        })
+        self.assertEqual(st_m1, 200, mcp_res)
+        self.assertFalse(mcp_res['result'].get('isError'), mcp_res)
+        sent_before_mcp = len(self.api.sent)
+        self.bridge.drain_outbox()
+        self.assertEqual(len(self.api.sent), sent_before_mcp + 1)
+        self.assertIn('租户专属通知', self.api.sent[-1][1])
+
+        # Disabling tenant_wechat_enabled causes notify_owner (even historical dedupe replay!) to fail closed!
+        self.app.tenant_wechat_enabled = False
+        st_m2, mcp_dis = call_mcp(2, {
+            'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
+            'params': {'name': 'notify_owner', 'arguments': {'text': '租户专属通知', 'dedupe_key': 'mcp-n1'}},
+        })
+        self.assertEqual(st_m2, 200, mcp_dis)
+        self.assertTrue('error' in mcp_dis or (mcp_dis.get('result') or {}).get('isError'), mcp_dis)
 
 
 if __name__ == '__main__':

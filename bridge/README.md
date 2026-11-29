@@ -38,7 +38,7 @@ python3 -m bridge.wechat_bridge --state-dir ../../work/personal-agent-wechat \
 
 `poll`（不加 `--login`）只把一批微信消息收进本地持久化队列；`drain` 处理已收取队列和后端跟进队列。后端 admin.token 必须私有（POSIX权限0600）。设备配对获得的前端token无权调用桥接接口。
 
-`login`只支持绑定自己的ClawBot。成功响应必须同时包含 bot token、bot ID、官方 base URL、扫码人的 `ilink_user_id`；缺少任意一项不会启用收发。不能在同一运行目录换成另一个 owner/bot。这个实现不能为其他人提供公众注册或多租户服务。
+`login`只支持绑定自己的ClawBot。成功响应必须同时包含 bot token、bot ID、官方 base URL、扫码人的 `ilink_user_id`；缺少任意一项不会启用收发。不能在同一运行目录换成另一个 owner/bot。单实例状态目录不可供多人共用；物理隔离多租户如需为每位朋友启用独立微信，应通过 `ops/tenants.py wechat-login <tenant_id>` 在独立容器、独立状态目录与专用回环 `bridge.token`（`--tenant-mode`）下分别绑定，详见 [MULTI_TENANT.md](../docs/MULTI_TENANT.md)。
 
 ## 消息与跟进的可靠性
 

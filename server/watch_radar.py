@@ -871,6 +871,12 @@ class WatchRadarEngine:
                         primary_tkey = eligible_events[0]['primary_topic_key']
                         tstate = self.store.get_proactive_thread(primary_tkey)
                         max_score = max(int(e['materiality_score']) for e in eligible_events)
+                        tenant_mode = getattr(self.agent, 'tenant_mode', False)
+                        if tenant_mode:
+                            ws_row = self.store.db.execute("SELECT value FROM meta WHERE key='wechat_sender'").fetchone()
+                            l2_ok = bool(getattr(self.agent, 'tenant_wechat_enabled', False) and ws_row and (ws_row['value'] or '').strip())
+                        else:
+                            l2_ok = True
                         gate = policy.evaluate_l2_gate(
                             now=final_now_dt,
                             config=cfg_now,
@@ -881,7 +887,7 @@ class WatchRadarEngine:
                             novelty=0.85,
                             actionability=0.80,
                             verified_owner_evidence=True,
-                            l2_delivery_enabled=not getattr(self.agent, 'tenant_mode', False),
+                            l2_delivery_enabled=l2_ok,
                             source_fresh=True,
                         )
                         push_text = self._render_push_text(

@@ -21,6 +21,7 @@ import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+import urllib.error
 import urllib.request
 from .agent import Agent, ModelError, _public_chat_result, public_item, validate_model_url
 from .gemini_api_client import GeminiAPIClient
@@ -39,9 +40,12 @@ from .mcp_server import MAX_MCP_BODY, McpServer, load_mcp_policy, parse_config_j
 from .grokbot_compat import GrokBotCompatHandler, MAX_COMPAT_BODY, openai_error
 from .media_payload import MAX_MEDIA_BODY
 from .tenant_boundary import (
+    is_tenant_bridge_route,
     is_tenant_route_allowed,
     preflight_state_dir_tenant,
+    resolve_tenant_billing_env,
     resolve_tenant_runtime_env,
+    resolve_tenant_wechat_env,
     validate_tenant_id,
 )
 from .telemetry import (
@@ -184,7 +188,7 @@ def _paired_device_uses_token(state_dir, token):
 def _collect_other_tokens(state_dir, exclude_name, *, tenant_mode=False):
     sdir = Path(state_dir)
     others = set()
-    for name in ('admin.token', 'metrics.token', 'runner.token', 'mcp.token'):
+    for name in ('admin.token', 'metrics.token', 'runner.token', 'mcp.token', 'bridge.token', 'billing.key'):
         if name == exclude_name:
             continue
         path = sdir / name
@@ -292,8 +296,9 @@ def rotate_mcp_token(state_dir, *, extra_forbidden_tokens=(), tenant_mode=False)
 
 class Application:
     def __init__(self, state_dir, demo=False, now=None, *, media_target='deepseekharness-local',
-                 metrics_token=None, runner_token=None, mcp_token=None, proxy_metrics=None,
-                 tenant_id=None, tenant_mode=None, allow_tenant_bootstrap=False):
+                 metrics_token=None, runner_token=None, mcp_token=None, bridge_token=None, proxy_metrics=None,
+                 tenant_id=None, tenant_mode=None, tenant_wechat_enabled=None, tenant_billing=None,
+                 allow_tenant_bootstrap=False):
         if tenant_mode is None and tenant_id is None:
             self.tenant_mode, self.tenant_id = resolve_tenant_runtime_env()
         else:
@@ -304,22 +309,41 @@ class Application:
                 self.tenant_id = validate_tenant_id(tenant_id)
             else:
                 self.tenant_id = None
+        if tenant_wechat_enabled is None:
+            self.tenant_wechat_enabled = resolve_tenant_wechat_env(tenant_mode=self.tenant_mode)
+        else:
+            self.tenant_wechat_enabled = bool(tenant_wechat_enabled)
+            if self.tenant_wechat_enabled and not self.tenant_mode:
+                raise ValueError('非租户模式禁止启用 tenant_wechat_enabled')
+        if tenant_billing is None:
+            self.tenant_billing = resolve_tenant_billing_env(tenant_mode=self.tenant_mode)
+        else:
+            if not self.tenant_mode:
+                raise ValueError('非租户模式禁止启用 tenant_billing')
+            self.tenant_billing = dict(tenant_billing)
         self.state_dir = Path(state_dir)
         # Strict read-only DB identity preflight BEFORE any mkdir, chmod, token creation, WAL, or migrations.
         preflight_state_dir_tenant(
             self.state_dir, self.tenant_id, allow_bootstrap=bool(allow_tenant_bootstrap),
         )
         if self.tenant_mode:
-            for name in ('admin.token', 'model.json', 'inbox-files', '.dispatch-locks'):
+            for name in ('admin.token', 'bridge.token', 'model.json', 'inbox-files', '.dispatch-locks'):
                 if (self.state_dir / name).is_symlink():
                     raise ValueError(f'{name} 不能是符号链接')
             for forbidden_file in ('harnesses.json', 'gemini_api.json', 'runner.token', 'metrics.token'):
                 if os.path.lexists(self.state_dir / forbidden_file):
                     raise ValueError(f'租户模式禁止存在宿主配置文件或令牌：{forbidden_file}')
+            if not self.tenant_wechat_enabled and os.path.lexists(self.state_dir / 'bridge.token'):
+                raise ValueError('未启用租户微信桥接时禁止存在 bridge.token')
             if runner_token is not None or metrics_token is not None:
                 raise ValueError('租户模式禁止启用 runner_token 或 metrics_token')
             if mcp_token is not None:
                 raise ValueError('租户 MCP 凭据必须从运行目录的 mcp.token 加载')
+            if bridge_token is not None:
+                raise ValueError('租户微信桥接凭据必须从运行目录的 bridge.token 加载')
+        else:
+            if bridge_token is not None:
+                raise ValueError('非租户模式禁止启用 bridge_token')
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.chmod(0o700)
         token_path = self.state_dir / 'admin.token'
@@ -354,6 +378,16 @@ class Application:
         self.mcp_token = self._load_mcp_token(mcp_token)
         if self.tenant_mode and not allow_tenant_bootstrap and self.mcp_token is None:
             raise ValueError('租户缺少 mcp.token')
+        self.bridge_token = None
+        if self.tenant_mode and self.tenant_wechat_enabled:
+            btok = _read_strict_role_token(self.state_dir / 'bridge.token', 'bridge.token')
+            if btok is None:
+                raise ValueError('启用租户微信桥接时缺少 bridge.token')
+            if hmac.compare_digest(btok, self.admin_token):
+                raise ValueError('bridge.token 不能与 admin.token 相同')
+            if self.mcp_token and hmac.compare_digest(btok, self.mcp_token):
+                raise ValueError('bridge.token 不能与 mcp.token 相同')
+            self.bridge_token = btok
         self.metrics = MetricsRegistry('backend')
         self._remote_metrics_lock = threading.Lock()
         self._remote_metrics = {}
@@ -369,7 +403,28 @@ class Application:
             expected_tenant_id=self.tenant_id,
             allow_tenant_bootstrap=bool(allow_tenant_bootstrap),
         )
-        self.agent = Agent(self.store, demo=demo, now=now, metrics=self.metrics, tenant_mode=self.tenant_mode)
+        managed_billing_cfg = None
+        if self.tenant_mode and self.tenant_billing is not None and not allow_tenant_bootstrap:
+            bkey = self.tenant_billing.get('key')
+            if not bkey:
+                kpath = Path(self.tenant_billing['key_file'])
+                bkey = _read_strict_role_token(kpath, 'billing.key')
+                if not bkey:
+                    raise ValueError(f'启用托管计费时缺少有效虚拟密钥文件：{kpath}')
+            for role_tok in (self.admin_token, self.mcp_token, self.bridge_token):
+                if role_tok and hmac.compare_digest(bkey, role_tok):
+                    raise ValueError('billing.key 不能与其他角色令牌相同')
+            managed_billing_cfg = {
+                'url': self.tenant_billing['url'],
+                'model': self.tenant_billing['model'],
+                'key': bkey,
+            }
+        self._managed_billing_cfg = managed_billing_cfg
+        self.agent = Agent(
+            self.store, demo=demo, now=now, metrics=self.metrics,
+            tenant_mode=self.tenant_mode, managed_billing=managed_billing_cfg,
+        )
+        self.agent.tenant_wechat_enabled = self.tenant_wechat_enabled
         if self.tenant_mode:
             self.harnesses = None
             self.gemini_api = None
@@ -383,30 +438,31 @@ class Application:
             self.gemini_api = GeminiAPIClient(self.state_dir)
         self.agent.harnesses = self.harnesses
         self.agent.gemini_api = self.gemini_api
-        self.model_verified = False
+        self.model_verified = bool(managed_billing_cfg is not None)
         self._model_revision = 0
         self.model_path = self.state_dir / 'model.json'
-        try:
-            saved = None
-            if self.tenant_mode:
-                saved = _read_optional_service_config(self.model_path, 65536, require_private=True)
-            elif self.model_path.is_file():
-                saved = json.loads(self.model_path.read_text())
-                if not isinstance(saved, dict):
-                    raise ValueError('模型配置必须为对象')
-            if saved is not None:
-                self.agent.base = validate_model_url(saved['base_url'], allow_loopback_http=not self.tenant_mode)
-                self.agent.model = string(saved['model'], 'model', 160)
-                self.agent.key = string(saved['api_key'], 'api_key', 4096)
-                if self.tenant_mode and any(c in saved['api_key'] for c in '\r\n'):
-                    raise ValueError('API Key 不能包含换行')
-                self.agent.mode = 'model'
-                self.model_verified = saved.get('verified') is True
-                if not self.tenant_mode:
-                    self.model_path.chmod(0o600)
-        except (ValueError, KeyError, TypeError, OSError):
-            self.store.close()
-            raise ValueError('本机模型配置文件无效，请检查 model.json') from None
+        if managed_billing_cfg is None:
+            try:
+                saved = None
+                if self.tenant_mode:
+                    saved = _read_optional_service_config(self.model_path, 65536, require_private=True)
+                elif self.model_path.is_file():
+                    saved = json.loads(self.model_path.read_text())
+                    if not isinstance(saved, dict):
+                        raise ValueError('模型配置必须为对象')
+                if saved is not None:
+                    self.agent.base = validate_model_url(saved['base_url'], allow_loopback_http=not self.tenant_mode)
+                    self.agent.model = string(saved['model'], 'model', 160)
+                    self.agent.key = string(saved['api_key'], 'api_key', 4096)
+                    if self.tenant_mode and any(c in saved['api_key'] for c in '\r\n'):
+                        raise ValueError('API Key 不能包含换行')
+                    self.agent.mode = 'model'
+                    self.model_verified = saved.get('verified') is True
+                    if not self.tenant_mode:
+                        self.model_path.chmod(0o600)
+            except (ValueError, KeyError, TypeError, OSError):
+                self.store.close()
+                raise ValueError('本机模型配置文件无效，请检查 model.json') from None
         self.store.db.execute('CREATE TABLE IF NOT EXISTS devices(token_hash TEXT PRIMARY KEY,created_at TEXT NOT NULL)')
         try:
             for role, token in (
@@ -414,6 +470,7 @@ class Application:
                 ('metrics', self.metrics_token),
                 ('runner', self.runner_token),
                 ('mcp', self.mcp_token),
+                ('bridge', self.bridge_token),
             ):
                 if token:
                     self._reject_paired_token(role, token)
@@ -430,7 +487,10 @@ class Application:
             tenant_web = WebAccess(timeout=10, strict_tenant_egress=True)
             self.agent.web = tenant_web
             shared_web = tenant_web
-            route_resolver = lambda action, delivery: None
+            if self.tenant_wechat_enabled:
+                route_resolver = lambda action, delivery: ('wechat' if (self.meta_get('wechat_sender') or '').strip() else None)
+            else:
+                route_resolver = lambda action, delivery: None
         else:
             self.wechat_media = WechatMedia(
                 self.store, self.harnesses, media_target,
@@ -568,10 +628,77 @@ class Application:
         data = {'ok': True, 'mode': self.agent.mode, 'version': VERSION}
         if self.tenant_mode:
             data['tenant_mode'] = True
+            if self.tenant_wechat_enabled:
+                data['tenant_wechat'] = True
+            if self.agent.managed_billing:
+                data['managed_billing'] = True
         return data
+
+    def query_managed_billing_account(self, *, require_active=True, timeout=3.0):
+        """Query internal pa-billing-gateway for account paywall enforcement or read-only balance status."""
+        cfg = self._managed_billing_cfg
+        if not cfg:
+            return None
+        endpoint = '/account/check' if require_active else '/account/status'
+        url = cfg['url'].rstrip('/') + endpoint
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        req = urllib.request.Request(
+            url,
+            headers={'Authorization': 'Bearer ' + cfg['key'], 'Accept': 'application/json'},
+            method='GET',
+        )
+        try:
+            with opener.open(req, timeout=float(timeout)) as resp:
+                raw = resp.read(32768)
+                doc = json.loads(raw.decode('utf-8'))
+                if not isinstance(doc, dict) or doc.get('ok') is not True:
+                    raise ModelError('计费网关返回格式异常，请稍后重试。', stage='model', kind='provider_bad_response', http_status=503)
+                return doc
+        except urllib.error.HTTPError as exc:
+            detail = ''
+            try:
+                err_doc = json.loads(exc.read(4096).decode('utf-8', errors='replace'))
+                if isinstance(err_doc, dict) and isinstance(err_doc.get('error'), dict):
+                    detail = str(err_doc['error'].get('message') or '').strip()[:200]
+            except Exception:
+                detail = ''
+            if exc.code == 402:
+                raise ModelError(
+                    detail or '当前账号模型额度已用完或套餐已到期，请联系管理员充值续费。',
+                    stage='model', kind='billing_exhausted', http_status=402,
+                ) from None
+            if exc.code == 401:
+                raise ModelError(
+                    '计费虚拟密钥无效或已被吊销，请联系管理员处理。',
+                    stage='model', kind='billing_exhausted', http_status=402,
+                ) from None
+            if exc.code == 429:
+                raise ModelError(
+                    detail or '请求过于频繁，请稍后再试。',
+                    stage='model', kind='provider_quota', http_status=429,
+                ) from None
+            raise ModelError(
+                '计费网关暂不可用，请稍后重试。',
+                stage='model', kind='provider_overloaded', http_status=503,
+            ) from None
+        except ModelError:
+            raise
+        except Exception:
+            raise ModelError(
+                '计费网关暂不可用，请稍后重试。',
+                stage='model', kind='provider_overloaded', http_status=503,
+            ) from None
 
     def model_settings(self):
         with self.agent.lock:
+            if self.agent.managed_billing:
+                return {'base_url': 'managed-billing', 'model': self.agent.model,
+                        'configured': True, 'verified': True, 'managed_billing': True}
             return {'base_url': self.agent.base, 'model': self.agent.model,
                     'configured': bool(self.agent.base and self.agent.model and self.agent.key),
                     'verified': self.model_verified}
@@ -608,6 +735,8 @@ class Application:
                 os.unlink(temporary)
 
     def save_model_settings(self, payload):
+        if self.agent.managed_billing:
+            raise ForbiddenError('当前实例使用平台托管计费模型，无需自行配置模型密钥')
         if set(payload) - {'base_url', 'model', 'api_key'}:
             raise ValueError('模型配置字段不支持')
         with self.agent.lock:
@@ -625,8 +754,8 @@ class Application:
             key = string(supplied, 'api_key', 4096) if supplied_present else self.agent.key
             if not key:
                 raise ValueError('请先填写 API Key')
-            if any(c in key for c in '\r\n'):
-                raise ValueError('API Key 不能包含换行')
+            if any(c in key for c in '\r\n') or not key.isascii():
+                raise ValueError('API Key 必须为无换行的 ASCII 字符')
             changed = (base, model, key) != (self.agent.base, self.agent.model, self.agent.key)
             verified = self.model_verified and not changed
             self._persist_model(base, model, key, verified)
@@ -641,12 +770,14 @@ class Application:
         with self.agent.lock:
             rev = self._model_revision
             snapshot = (self.agent.base, self.agent.model, self.agent.key)
-            self.model_verified = False
+            managed = self.agent.managed_billing
+            if not managed:
+                self.model_verified = False
         try:
             self.agent.probe(config_override=snapshot)
         except ModelError:
             with self.agent.lock:
-                if (self._model_revision == rev
+                if (not managed and self._model_revision == rev
                         and (self.agent.base, self.agent.model, self.agent.key) == snapshot
                         and all(snapshot)):
                     self.model_verified = False
@@ -656,7 +787,7 @@ class Application:
             if (self._model_revision == rev
                     and (self.agent.base, self.agent.model, self.agent.key) == snapshot):
                 self.model_verified = True
-                if all(snapshot):
+                if not managed and all(snapshot):
                     self._persist_model(*snapshot, True)
                 return {'ok': True, 'verified': True, 'model': snapshot[1]}
             return {'ok': True, 'verified': False, 'stale': True, 'model': snapshot[1]}
@@ -694,7 +825,7 @@ class Application:
             else:
                 state['attempts'] += 1
                 if isinstance(code, str) and hmac.compare_digest(digest(code), state['hash']):
-                    role_tokens = (self.admin_token, self.metrics_token, self.runner_token, self.mcp_token)
+                    role_tokens = {self.admin_token, self.metrics_token, self.runner_token, self.mcp_token, self.bridge_token}
                     for _ in range(16):
                         token = secrets.token_urlsafe(32)
                         if token not in role_tokens and self.store.db.execute(
@@ -721,10 +852,21 @@ class Application:
             return 'runner'
         if self.mcp_token and hmac.compare_digest(token, self.mcp_token):
             return 'mcp'
+        if self.bridge_token and hmac.compare_digest(token, self.bridge_token):
+            return 'bridge'
         with self.store.read_connection() as conn:
             if conn.execute('SELECT 1 FROM devices WHERE token_hash=?', (digest(token),)).fetchone():
                 return 'device'
         raise PermissionError('访问令牌无效')
+
+    def is_bridge_header(self, header):
+        return bool(
+            self.bridge_token
+            and isinstance(header, str)
+            and header.startswith('Bearer ')
+            and header.isascii()
+            and hmac.compare_digest(header[7:], self.bridge_token)
+        )
 
     def is_runner_header(self, header):
         return bool(
@@ -863,12 +1005,23 @@ class Application:
 
     def connection(self):
         if self.im_gateway is None:
-            return {
-                'wechat_linked': False,
-                'last_message_at': None,
-                'primary_connector': None,
-                'connectors': [],
-            }
+            if self.tenant_mode and not self.tenant_wechat_enabled:
+                return {
+                    'wechat_linked': False,
+                    'last_message_at': None,
+                    'primary_connector': None,
+                    'connectors': [],
+                }
+            with self.store.read_connection():
+                info = {
+                    'wechat_linked': bool(self.meta_get('wechat_sender')),
+                    'last_message_at': self.meta_get('wechat_last_message_at'),
+                    'primary_connector': None,
+                    'connectors': [],
+                }
+                if self.tenant_mode:
+                    info['tenant_wechat_enabled'] = True
+                return info
         im_info = self.im_gateway.list_connectors()
         return {
             'wechat_linked': bool(self.meta_get('wechat_sender')),
@@ -977,18 +1130,27 @@ class Application:
             raise ValueError('文字消息不能声明 standalone_voice=true')
         mode_snapshot = self.agent.mode
         channel = 'wechat:' + digest(sender)
+        if self.agent.managed_billing:
+            if self.meta_get('wechat_sender') not in (None, '', sender):
+                raise PermissionError('该服务已绑定其他微信身份')
+            try:
+                self.query_managed_billing_account(require_active=True)
+            except ModelError as exc:
+                if exc.http_status != 402:
+                    raise
+                return _public_chat_result({'reply': str(exc), 'mode': mode_snapshot, 'items': [], 'replayed': False})
         with self.store.transaction():
             previous = self.meta_get('wechat_sender')
             if previous and previous != sender:
                 raise PermissionError('该服务已绑定其他微信身份')
-            if modality == 'voice' and previous != sender:
+            if (modality == 'voice' or (self.tenant_mode and not standalone)) and previous != sender:
                 raw, duplicate = self.store.ingest(channel, message_id, text)
                 if duplicate and raw['result']:
                     return _public_chat_result(raw['result'], replayed=True)
                 result = {
-                    'reply': '首次绑定请先发送一条独立文字消息（例如“你好”），绑定完成后即可直接发语音交流。',
+                    'reply': '首次绑定请先发送一条独立文字消息（例如“你好”），绑定完成后即可直接发语音或转发内容交流。',
                     'mode': mode_snapshot, 'items': [], 'replayed': False,
-                    'control_turn': 'bind_required', 'modality': 'voice',
+                    'control_turn': 'bind_required', 'modality': modality,
                 }
                 self.store.mark_memory_turn(raw['id'])
                 self.store.finish(raw['id'], result)
@@ -1000,15 +1162,23 @@ class Application:
                 self.store.ingest(channel, message_id, text)
         # Sender identity is part of the dedup namespace, never accepted from a device.
         bound_before = (previous == sender)
-        return self.agent.chat(
-            text, message_id, channel=channel,
-            standalone_text=standalone and bound_before,
-            input_modality=modality,
-            standalone_voice=standalone_voice and bound_before,
-            case_quote_verified=case_quote_verified and bound_before,
-            pending_file_import=pending_file_import and bound_before,
-            allow_proactive_run=(standalone and modality == 'text' and bound_before and not pending_file_import),
-        )
+        try:
+            return self.agent.chat(
+                text, message_id, channel=channel,
+                standalone_text=standalone and bound_before,
+                input_modality=modality,
+                standalone_voice=standalone_voice and bound_before,
+                case_quote_verified=case_quote_verified and bound_before,
+                pending_file_import=pending_file_import and bound_before,
+                allow_proactive_run=(standalone and modality == 'text' and bound_before and not pending_file_import),
+            )
+        except ModelError as exc:
+            if exc.kind == 'billing_exhausted' or exc.http_status == 402:
+                return _public_chat_result({
+                    'reply': str(exc) or '当前账号模型额度已用完或套餐已到期，请联系管理员充值续费。',
+                    'mode': mode_snapshot, 'items': [], 'replayed': False,
+                })
+            raise
 
     def complete_image_turn(self, payload):
         """PA-076 admin-only Stage 2 parent-message completion for WeChat image / image+caption turns."""
@@ -1267,14 +1437,106 @@ class Application:
         return {'routine': routine}
 
     def outbox(self):
-        """Legacy WeChat outbox delegating to IMGateway shared route selectors (never steals/blocks other IMs)."""
-        batch = self.im_gateway.outbox(connector_id='wechat')
-        return {'items': batch['items']}
+        """Legacy WeChat outbox: delegates to IMGateway for owner; uses single-WeChat store path in tenant mode."""
+        if self.im_gateway is not None:
+            batch = self.im_gateway.outbox(connector_id='wechat')
+            return {'items': batch['items']}
+        self.store.queue_due()
+        sender = self.meta_get('wechat_sender')
+        queued = self.store.list_outbox('queued')
+        routine_queued = self.store.list_routine_deliveries('queued')
+        sys_queued = self.store.list_system_notifications('queued')
+        if not sender:
+            if not self.tenant_mode:
+                for delivery in queued + routine_queued + sys_queued:
+                    self.store.mark_delivery(delivery['id'], 'blocked', '尚未绑定微信接收者')
+            self.metrics.set_gauge('pa_reminders_due_lag_seconds', 0)
+            return {'items': []}
+        result = []
+        reminder_times = []
+        for delivery in queued:
+            detail = self.outbox_item(delivery['id'])
+            if detail['active']:
+                detail.pop('active')
+                detail['item_id'] = delivery['item_id']
+                result.append(detail)
+                reminder_times.append(detail['scheduled_for'])
+        for delivery in routine_queued:
+            detail = self.outbox_item(delivery['id'])
+            if detail['active']:
+                detail.pop('active')
+                detail['routine_id'] = delivery['routine_id']
+                result.append(detail)
+                reminder_times.append(detail['scheduled_for'])
+        for delivery in sys_queued:
+            detail = self.outbox_item(delivery['id'])
+            if detail['active']:
+                detail.pop('active')
+                detail['source_type'] = delivery['source_type']
+                detail['source_id'] = delivery['source_id']
+                result.append(detail)
+        for pdel in self.store.list_proactive_deliveries_for_outbox(now=self.agent.now()):
+            result.append({
+                'id': pdel['id'],
+                'text': pdel['text'],
+                'recipient_id': sender,
+                'authorized': True,
+                'scheduled_for': pdel.get('reserved_at') or pdel['created_at'],
+                'source_type': 'proactive_action',
+                'source_id': pdel['action_id'],
+            })
+        oldest = min(reminder_times, default=None)
+        lag = max(0, time.time() - datetime.fromisoformat(oldest).timestamp()) if oldest else 0
+        self.metrics.set_gauge('pa_reminders_due_lag_seconds', lag)
+        return {'items': result}
 
     def outbox_item(self, delivery_id):
-        return self.im_gateway.outbox_item(delivery_id, connector_id='wechat')
+        if self.im_gateway is not None:
+            return self.im_gateway.outbox_item(delivery_id, connector_id='wechat')
+        if isinstance(delivery_id, str) and delivery_id.startswith('proact-'):
+            sender = self.meta_get('wechat_sender')
+            auth = self.store.authorize_proactive_delivery(delivery_id, now=self.agent.now(), reserve=bool(sender))
+            if auth is None:
+                raise KeyError('发送记录不存在')
+            pdel = auth['delivery']
+            active = bool(sender and auth['active'])
+            return {
+                'id': pdel['id'],
+                'active': active,
+                'text': pdel['text'] if active else '',
+                'recipient_id': sender if active else '',
+                'authorized': active,
+                'scheduled_for': pdel.get('reserved_at') or pdel['created_at'],
+                'source_type': 'proactive_action',
+                'source_id': pdel['action_id'],
+            }
+        with self.store.read_connection() as conn:
+            row = conn.execute('SELECT * FROM outbox WHERE id=?', (delivery_id,)).fetchone()
+            if row is not None:
+                item = self.store.get_item(row['item_id'])
+                sender = self.meta_get('wechat_sender')
+                active = bool(sender and row['status'] == 'queued' and item['status'] in {'open', 'waiting'} and item['next_followup'] == row['scheduled_for'])
+                return {'id': row['id'], 'active': active, 'text': row['text'], 'recipient_id': sender,
+                        'authorized': active, 'scheduled_for': row['scheduled_for']}
+            rrow = conn.execute('SELECT * FROM routine_deliveries WHERE id=?', (delivery_id,)).fetchone()
+            if rrow is not None:
+                routine = self.store.get_routine(rrow['routine_id'])
+                sender = self.meta_get('wechat_sender')
+                active = bool(sender and rrow['status'] == 'queued' and routine['enabled'])
+                return {'id': rrow['id'], 'active': active, 'text': rrow['text'], 'recipient_id': sender,
+                        'authorized': active, 'scheduled_for': rrow['scheduled_for']}
+            srow = conn.execute('SELECT * FROM system_notifications WHERE id=?', (delivery_id,)).fetchone()
+            if srow is None:
+                raise KeyError('发送记录不存在')
+            sender = self.meta_get('wechat_sender')
+            active = bool(sender and srow['status'] == 'queued')
+            return {'id': srow['id'], 'active': active, 'text': srow['text'], 'recipient_id': sender,
+                    'authorized': active, 'scheduled_for': srow['scheduled_for']}
 
     def mark_wechat_delivery(self, delivery_id, state, error=None, *, attempt_id=None):
+        if self.im_gateway is None:
+            self.store.mark_delivery(delivery_id, state, error)
+            return
         payload = {'state': state, 'connector_id': 'wechat'}
         if error is not None:
             payload['error'] = error
@@ -1311,6 +1573,10 @@ class Handler(BaseHTTPRequestHandler):
     server_version = 'PersonalAgent/0.4'
     timeout = 15
 
+    def _is_loopback_peer(self):
+        addr = getattr(self, 'client_address', None)
+        return isinstance(addr, tuple) and bool(addr) and addr[0] in ('127.0.0.1', '::1')
+
     def parse_request(self):
         if not super().parse_request():
             return False
@@ -1319,10 +1585,25 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(401, {'error': {'code': 'unauthorized', 'message': '不允许重复的 Authorization 请求头'}})
             return False
         auth_header = auth_headers[0] if auth_headers else ''
+        # Unknown verbs never enter dispatch. Enforce the tenant/runner/mcp/bridge boundary before
+        # BaseHTTPRequestHandler selects a do_* method (or returns its HTML 501).
         raw_path = self.requestline.split()[1].partition('?')[0]
-        if self.server.app.tenant_mode and not is_tenant_route_allowed(self.command, raw_path):
-            self.json_response(403, {'error': {'code': 'forbidden', 'message': '当前租户环境未开放该接口'}})
-            return False
+        is_loopback = self._is_loopback_peer()
+        if self.server.app.tenant_mode:
+            if not is_tenant_route_allowed(
+                self.command, raw_path,
+                wechat_enabled=self.server.app.tenant_wechat_enabled,
+                is_loopback=is_loopback,
+            ):
+                self.json_response(403, {'error': {'code': 'forbidden', 'message': '当前租户环境未开放该接口'}})
+                return False
+            if self.server.app.is_bridge_header(auth_header):
+                if not is_loopback or not is_tenant_bridge_route(self.command, raw_path):
+                    self.json_response(403, {'error': {'code': 'forbidden', 'message': 'bridge 令牌仅允许从本机访问租户微信桥接接口'}})
+                    return False
+                if self.command == 'POST' and raw_path in ('/api/wechat/media', '/api/wechat/image-turn'):
+                    self.json_response(501, {'error': {'code': 'unsupported', 'message': '当前隔离租户暂未开放图片/语音分析，请发文字或文档'}})
+                    return False
         if self.command not in ('GET', 'POST', 'DELETE'):
             if self.server.app.is_runner_header(auth_header):
                 self.json_response(403, {'error': {'code': 'forbidden', 'message': 'runner 令牌无权使用该方法'}})
@@ -1558,19 +1839,29 @@ class Handler(BaseHTTPRequestHandler):
                 or (path.startswith('/api/v1/im/moa/jobs/') and path.count('/') == 6)
             )
         )
+        is_loopback = self._is_loopback_peer()
+        wechat_bridge_route = (
+            path in ('/api/messages', '/api/wechat/media', '/api/wechat/image-turn', '/api/outbox')
+            or path.startswith('/api/outbox/')
+        )
+        if role == 'bridge':
+            if not (app.tenant_mode and app.tenant_wechat_enabled and is_loopback and is_tenant_bridge_route(self.command, path)):
+                self.json_response(403, {'error': {'code': 'forbidden', 'message': 'bridge 令牌无权访问该接口'}}); return
+        if app.tenant_mode and wechat_bridge_route:
+            if not (app.tenant_wechat_enabled and is_loopback and role == 'bridge'):
+                self.json_response(403, {'error': {'code': 'forbidden', 'message': '租户微信桥接接口仅允许本机隔离 bridge 令牌访问'}}); return
+            if self.command == 'POST' and path in ('/api/wechat/media', '/api/wechat/image-turn'):
+                self.json_response(501, {'error': {'code': 'unsupported', 'message': '当前隔离租户暂未开放图片/语音分析，请发文字或文档'}}); return
         runner_route = (
             path.startswith('/api/feature-runner/')
             or path.startswith('/api/moa-runner/')
         )
         coordinator_route = path.startswith('/api/feature-coordinator/')
         admin_only_route = (
-            path in (
-                '/api/messages', '/api/wechat/media', '/api/wechat/image-turn', '/api/outbox',
-                '/api/proactive/run', '/api/watch/bootstrap', '/api/watch/run',
-            )
+            (wechat_bridge_route and not app.tenant_mode)
+            or path in ('/api/proactive/run', '/api/watch/bootstrap', '/api/watch/run')
             or (self.command == 'POST' and path == '/api/watch/topics')
             or (self.command in ('POST', 'DELETE') and path.startswith('/api/watch/topics/'))
-            or path.startswith('/api/outbox/')
             or coordinator_route
             or (path.startswith('/api/v1/im/') and not im_readonly)
         )
@@ -1582,7 +1873,14 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(403, {'error': {'code': 'forbidden', 'message': 'runner 令牌无权访问该接口'}}); return
         parts = path.strip('/').split('/')
         if self.command == 'POST' and path == '/api/inbox':
-            result = app.inbox.upload(self.body(MAX_UPLOAD_BODY), role=role)
+            if role == 'bridge' and app.agent.managed_billing:
+                app.query_managed_billing_account(require_active=True)
+            allow_bridge_ctx = (
+                bool(app.tenant_wechat_enabled and is_loopback and role == 'bridge')
+                if app.tenant_mode
+                else (role == 'admin')
+            )
+            result = app.inbox.upload(self.body(MAX_UPLOAD_BODY), role=role, allow_bridge_context=allow_bridge_ctx)
         elif self.command == 'GET' and path == '/api/inbox':
             result = app.inbox.list()
         elif self.command == 'GET' and len(parts) == 3 and parts[:2] == ['api', 'inbox']:
@@ -2110,7 +2408,7 @@ class Handler(BaseHTTPRequestHandler):
             }
             if exc.retry_after_seconds is not None:
                 err['retry_after_seconds'] = exc.retry_after_seconds
-            self.json_response(502, {'error': err})
+            self.json_response(402 if exc.kind == 'billing_exhausted' else 502, {'error': err})
         except HarnessError as exc:
             err = {
                 'code': 'harness_error', 'message': str(exc),
@@ -2309,9 +2607,18 @@ def main(argv=None):
     parser.add_argument('--demo', action='store_true')
     args = parser.parse_args(argv)
     tenant_mode, tenant_id = resolve_tenant_runtime_env()
-    if tenant_mode and args.command == 'metrics-token':
-        raise SystemExit('租户模式禁用 metrics-token')
-    app = Application(args.state_dir, demo=args.demo, tenant_mode=tenant_mode, tenant_id=tenant_id)
+    tenant_wechat_enabled = resolve_tenant_wechat_env(tenant_mode=tenant_mode)
+    if tenant_mode and args.command in ('metrics-token', 'runner-token'):
+        raise SystemExit('租户模式禁用 metrics-token 与 runner-token')
+    if args.command == 'runner-token':
+        rpath, tok, created = provision_runner_token(args.state_dir)
+        action = '已新建' if created else '已校验现有'
+        print(f'隔离 runner 令牌{action}并保存在 {rpath}（0600，长度 {len(tok)}）', flush=True)
+        return
+    app = Application(
+        args.state_dir, demo=args.demo, tenant_mode=tenant_mode, tenant_id=tenant_id,
+        tenant_wechat_enabled=tenant_wechat_enabled,
+    )
     if args.command == 'metrics-token':
         tok = app.ensure_metrics_token()
         print('私有监控只读令牌已保存在 %s（0600，长度 %d）' % (app.state_dir / 'metrics.token', len(tok)), flush=True)

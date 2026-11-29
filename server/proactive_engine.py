@@ -684,6 +684,12 @@ class ProactiveEngine:
                     quota = self.store.proactive_quota_state(now_dt)
                     tstate = self.store.get_proactive_thread(cand['topic_key'])
                     last_act = self.store.proactive_last_owner_activity()
+                    tenant_mode = getattr(self.agent, 'tenant_mode', False)
+                    if tenant_mode:
+                        ws_row = self.store.db.execute("SELECT value FROM meta WHERE key='wechat_sender'").fetchone()
+                        l2_ok = bool(getattr(self.agent, 'tenant_wechat_enabled', False) and ws_row and (ws_row['value'] or '').strip())
+                    else:
+                        l2_ok = True
                     gate = policy.evaluate_l2_gate(
                         now=now_dt,
                         config=cfg_now,
@@ -694,7 +700,7 @@ class ProactiveEngine:
                         novelty=novelty,
                         actionability=actionability,
                         verified_owner_evidence=bool(cand.get('verified_owner')),
-                        l2_delivery_enabled=not getattr(self.agent, 'tenant_mode', False),
+                        l2_delivery_enabled=l2_ok,
                         source_fresh=source_fresh,
                     )
                     dedupe_key = f"research:{cand['topic_key']}:{res['content_hash']}"

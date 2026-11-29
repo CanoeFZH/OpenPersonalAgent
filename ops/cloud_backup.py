@@ -96,6 +96,9 @@ PROHIBITED_SERVICE_TOKEN_NAMES = frozenset({
     'metrics.token',
     'runner.token',
     'mcp.token',
+    'bridge.token',
+    'billing.key',
+    'backup.key',
     'mcp_policy.json',
     'model.json',
     'harnesses.json',
@@ -1516,6 +1519,16 @@ def _tenant_owner_roots(tenant_id):
     return (DEFAULT_BACKUP_DIR, DEFAULT_META_DIR, DEFAULT_STATE_DIR) if tenant_id is not None else ()
 
 
+def _billing_roots(active, tid):
+    if tid is None or active is None:
+        return ()
+    path = Path(active).expanduser().resolve()
+    tenant = path.parent if path.name == 'runtime' else path
+    if tenant.name == tid and tenant.parent.name == 'tenants':
+        return (tenant.parent.parent / 'billing',)
+    return ()
+
+
 def _restore_revocations(tenant_id, registry_path):
     """Use the operator's registry, outside the archive, as the revocation authority."""
     if tenant_id is None:
@@ -1539,6 +1552,10 @@ def _restore_revocations(tenant_id, registry_path):
             raise ValueError()
     except (ValueError, KeyError, TypeError) as exc:
         raise BackupError('无法从租户注册表验证吊销记录') from exc
+    key_path = Path(registry_path).parent / 'tenants' / tid / 'runtime' / 'billing.key'
+    if os.path.lexists(key_path):
+        token = _read_role_token(key_path, 'billing.key')
+        revoked = [*revoked, hashlib.sha256(token.encode('ascii')).hexdigest()]
     return revoked
 
 
@@ -1824,7 +1841,10 @@ def verify_staged_state(
 
     if 'runtime/model.json' in disk_files:
         if expected_tid is not None:
-            _validate_model_json(_read_config_json(root / 'runtime/model.json', 65536), tenant_mode=True)
+            model_config = _read_config_json(root / 'runtime/model.json', 65536)
+            _validate_model_json(model_config, tenant_mode=True)
+            if hashlib.sha256(model_config['api_key'].strip().encode()).hexdigest() in revoked_hashes:
+                raise BackupError('租户模型凭据与禁用或隔离凭据冲突')
         else:
             mcfg = json.loads(read_regular_bytes(root / 'runtime/model.json', max_bytes=65536)[0].decode('utf-8'))
             _validate_model_json(mcfg, tenant_mode=False)
@@ -1942,7 +1962,7 @@ def verify_staged_state(
                 imported_verified += 1
         else:
             pending_files = []
-            if wx_bindings and wechat_scope != 'remote_excluded':
+            if wx_bindings and expected_tid is None and wechat_scope != 'remote_excluded':
                 raise BackupError('数据库存在已绑定的微信连接器，但归档未包含微信状态且未标记 remote_excluded')
 
     pending_cached = 0
@@ -2104,8 +2124,15 @@ def capture_hot_consistent_stage(
         if wechat_explicit or wechat_dir is not None or allow_remote_wechat:
             raise BackupError('租户模式备份不支持微信状态目录')
         _check_not_overlapping(runtime, _tenant_owner_roots(expected_tid), '租户 runtime 目录')
-    wechat = _resolve_wechat_capture_dir(wechat_dir, explicit=wechat_explicit)
-    forbidden = tuple(p for p in (runtime, wechat, REPO_ROOT, *_tenant_owner_roots(expected_tid)) if p is not None)
+        wechat = None
+        sibling_wechat = runtime.parent / 'wechat'
+    else:
+        wechat = _resolve_wechat_capture_dir(wechat_dir, explicit=wechat_explicit)
+        sibling_wechat = None
+    forbidden = tuple(
+        p for p in (runtime, wechat, sibling_wechat, REPO_ROOT, *_tenant_owner_roots(expected_tid), *_billing_roots(runtime, expected_tid))
+        if p is not None
+    )
     _check_not_overlapping(stage_parent, forbidden, '备份暂存目录')
     sparent = ensure_private_dir(stage_parent)
 
@@ -2266,6 +2293,9 @@ def capture_hot_consistent_stage(
 
                 if include_wechat:
                     wechat_scope = 'included'
+                elif expected_tid is not None:
+                    # Tenant backups intentionally capture runtime only (never sibling wechat/ credentials).
+                    wechat_scope = 'absent'
                 elif wx_bindings:
                     if not allow_remote_wechat:
                         raise BackupError(
@@ -3205,6 +3235,54 @@ def _publish_restored_directory(stage, destination):
         raise OSError(err, os.strerror(err), str(destination))
 
 
+def _quarantine_restored_tenant_deliveries(db_path):
+    """Mark pre-restore queued/in-flight WeChat deliveries as `uncertain` so re-scanning never causes duplicate sends."""
+    reason = '从备份恢复后投递结果不明，已隔离不自动重发'
+    now_s = format_utc(utc_now())
+    counts = {'outbox': 0, 'routine_deliveries': 0, 'system_notifications': 0, 'proactive_deliveries': 0}
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        conn.row_factory = sqlite3.Row
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        with conn:
+            if 'outbox' in tables:
+                rows = conn.execute("SELECT id FROM outbox WHERE status='queued'").fetchall()
+                for row in rows:
+                    conn.execute(
+                        "UPDATE outbox SET status='uncertain', error=?, updated_at=? WHERE id=?",
+                        (reason, now_s, row['id']),
+                    )
+                    if 'delivery_events' in tables:
+                        conn.execute(
+                            "INSERT INTO delivery_events(id,outbox_id,status,error,created_at) VALUES (?,?,?,?,?)",
+                            (secrets.token_hex(16), row['id'], 'uncertain', reason, now_s),
+                        )
+                counts['outbox'] = len(rows)
+            if 'routine_deliveries' in tables:
+                cur = conn.execute(
+                    "UPDATE routine_deliveries SET status='uncertain', error=?, updated_at=? WHERE status='queued'",
+                    (reason, now_s),
+                )
+                counts['routine_deliveries'] = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+            if 'system_notifications' in tables:
+                cur = conn.execute(
+                    "UPDATE system_notifications SET status='uncertain', error=?, updated_at=? WHERE status='queued'",
+                    (reason, now_s),
+                )
+                counts['system_notifications'] = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+            if 'proactive_deliveries' in tables:
+                cur = conn.execute(
+                    "UPDATE proactive_deliveries SET status='uncertain', error=?, updated_at=? "
+                    "WHERE status IN ('pending','reserved','dispatched','watch_pending','watch_reserved','watch_dispatched')",
+                    (reason, now_s),
+                )
+                counts['proactive_deliveries'] = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    for sidecar in (db_path.with_name(db_path.name + '-wal'), db_path.with_name(db_path.name + '-shm')):
+        if sidecar.exists() and sidecar.stat().st_size == 0:
+            sidecar.unlink(missing_ok=True)
+    return counts
+
+
 def restore_archive(
     archive_path,
     destination,
@@ -3225,7 +3303,13 @@ def restore_archive(
     parent = real_dir(dest.parent, '恢复目标父目录')
     _check_backup_markers(parent, expected_tenant_id)
     target = parent / dest.name
-    _check_not_overlapping(target, (*forbidden_roots, active_state_dir, REPO_ROOT,
+    active_p = Path(active_state_dir).expanduser() if active_state_dir is not None else None
+    extra_wechat_roots = (
+        (active_p / 'wechat', active_p.parent / 'wechat')
+        if (active_p is not None and expected_tenant_id is not None)
+        else ()
+    )
+    _check_not_overlapping(target, (*forbidden_roots, active_state_dir, *extra_wechat_roots, *_billing_roots(active_p, expected_tenant_id), REPO_ROOT,
                                     *_tenant_owner_roots(expected_tenant_id)), '恢复目标目录')
     if revoked_token_hashes is None:
         revoked_token_hashes = _restore_revocations(expected_tenant_id, None)
@@ -3243,15 +3327,22 @@ def restore_archive(
             expected_tenant_id=expected_tenant_id,
             revoked_token_hashes=revoked_token_hashes,
         )
+        quarantined = None
+        if expected_tenant_id is not None:
+            quarantined = _quarantine_restored_tenant_deliveries(stage_state / 'runtime' / 'state.sqlite3')
         _publish_restored_directory(stage_state, target)
         _fsync_dir(parent)
-        return {
+        res = {
             **verify_res,
             'destination': str(target),
             'key_id': dec['matched_key_id'],
             'archive_sha256': dec['archive_sha256'],
             'archive_bytes': dec['archive_bytes'],
         }
+        if expected_tenant_id is not None:
+            res['quarantined_deliveries'] = quarantined
+            res['wechat_channel_disabled_until_reverified'] = True
+        return res
     finally:
         shutil.rmtree(stage_root, ignore_errors=True)
 
@@ -3401,8 +3492,12 @@ def run_backup(
         rt_dir = real_dir(state_root / 'runtime', 'runtime 目录')
         wx_candidate = None if expected_tid is not None else (Path(wechat_dir).expanduser() if wechat_dir is not None else (state_root / 'wechat'))
         wx_explicit = wechat_dir is not None
+    sibling_wechat = (rt_dir.parent / 'wechat') if expected_tid is not None else None
     wx_resolved = None if expected_tid is not None else _resolve_wechat_capture_dir(wx_candidate, explicit=wx_explicit)
-    forbidden = tuple(p for p in (state_root, rt_dir, wx_resolved, REPO_ROOT, *owner_roots) if p is not None)
+    forbidden = tuple(
+        p for p in (state_root, rt_dir, wx_resolved, sibling_wechat, REPO_ROOT, *owner_roots, *_billing_roots(rt_dir, expected_tid))
+        if p is not None
+    )
     _check_not_overlapping(backup_dir, forbidden, '备份输出目录')
     _check_not_overlapping(meta_dir, forbidden, '备份元数据目录')
     for directory in (backup_dir, meta_dir):
@@ -4287,10 +4382,14 @@ def main(argv=None):
             res['registry_revocations_checked'] = True
     elif args.command == 'restore':
         forbidden = (args.active_state_dir, REPO_ROOT, *_tenant_owner_roots(args.tenant_id))
+        if args.tenant_id is not None:
+            registry = Path(args.tenant_registry or (Path.home() / 'personal-agent-tenants' / 'registry.json'))
+            forbidden += (registry.parent / 'billing',)
         ring = load_key_ring(args.key_file, old_key_files=args.old_key_file, key_dir=args.key_dir, forbidden_roots=forbidden)
         res = restore_archive(
             args.archive, args.destination, ring,
             active_state_dir=args.active_state_dir,
+            forbidden_roots=forbidden,
             expected_tenant_id=args.tenant_id,
             revoked_token_hashes=_restore_revocations(args.tenant_id, args.tenant_registry),
         )

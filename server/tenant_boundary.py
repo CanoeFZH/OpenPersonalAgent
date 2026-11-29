@@ -86,6 +86,28 @@ _TENANT_PATTERN_ROUTES: dict[str, tuple[re.Pattern[str], ...]] = {
 }
 
 
+_TENANT_BRIDGE_EXACT_ROUTES: dict[str, frozenset[str]] = {
+    'GET': frozenset({
+        '/api/outbox',
+    }),
+    'POST': frozenset({
+        '/api/messages',
+        '/api/inbox',
+        '/api/wechat/media',
+        '/api/wechat/image-turn',
+    }),
+}
+
+_TENANT_BRIDGE_PATTERN_ROUTES: dict[str, tuple[re.Pattern[str], ...]] = {
+    'GET': (
+        re.compile(rf'^/api/outbox/{_SEGMENT_RE}$'),
+    ),
+    'POST': (
+        re.compile(rf'^/api/outbox/{_SEGMENT_RE}/result$'),
+    ),
+}
+
+
 def validate_tenant_id(value: str) -> str:
     if not isinstance(value, str):
         raise ValueError('tenant_id 必须为字符串')
@@ -116,8 +138,68 @@ def resolve_tenant_runtime_env(env: Mapping[str, str] | None = None) -> tuple[bo
     return True, validate_tenant_id(raw_id)
 
 
-def is_tenant_route_allowed(method: str, raw_path: str) -> bool:
-    """Strict pre-body, pre-DB method-and-path allowlist for tenant containers."""
+def resolve_tenant_wechat_env(
+    env: Mapping[str, str] | None = None,
+    *,
+    tenant_mode: bool | None = None,
+) -> bool:
+    """Return whether opt-in per-tenant isolated WeChat bridge is enabled (fail-closed)."""
+    source = os.environ if env is None else env
+    values = {source[key] for key in ('OPA_TENANT_WECHAT', 'PA_TENANT_WECHAT') if source.get(key)}
+    if len(values) > 1:
+        raise ValueError('PA_TENANT_WECHAT 与 OPA_TENANT_WECHAT 不一致')
+    raw = next(iter(values), '')
+    if raw and raw not in ('0', '1'):
+        raise ValueError('PA_TENANT_WECHAT / OPA_TENANT_WECHAT 仅支持 0 或 1')
+    enabled = raw == '1'
+    if enabled:
+        eff_tenant = resolve_tenant_runtime_env(source)[0] if tenant_mode is None else bool(tenant_mode)
+        if not eff_tenant:
+            raise ValueError('非租户模式禁止启用 PA_TENANT_WECHAT / OPA_TENANT_WECHAT')
+    return enabled
+
+
+MANAGED_BILLING_GATEWAY_URL = 'http://pa-billing-gateway:8790/v1'
+_LOOPBACK_BILLING_RE = re.compile(r'^http://127\.0\.0\.1:[1-9][0-9]{0,4}/v1$')
+
+
+def resolve_tenant_billing_env(
+    env: Mapping[str, str] | None = None,
+    *,
+    tenant_mode: bool | None = None,
+    allow_loopback: bool = False,
+) -> dict[str, str] | None:
+    """Resolve optional trusted managed-billing gateway config strictly from control-plane env."""
+    source = os.environ if env is None else env
+
+    def setting(name: str) -> str:
+        values = {source[key].strip() for key in ('OPA_' + name, 'PA_' + name) if source.get(key, '').strip()}
+        if len(values) > 1:
+            raise ValueError(f'PA_{name} 与 OPA_{name} 不一致')
+        return next(iter(values), '')
+
+    raw_url = setting('TENANT_BILLING_URL')
+    raw_model = setting('TENANT_BILLING_MODEL')
+    raw_key_file = setting('TENANT_BILLING_KEY_FILE')
+    if not any((raw_url, raw_model, raw_key_file)):
+        return None
+    eff_tenant = resolve_tenant_runtime_env(source)[0] if tenant_mode is None else bool(tenant_mode)
+    if not eff_tenant:
+        raise ValueError('非租户模式禁止启用 PA_TENANT_BILLING_*')
+    if not all((raw_url, raw_model, raw_key_file)):
+        raise ValueError('启用托管计费时必须同时设置 BILLING_URL、BILLING_MODEL 与 BILLING_KEY_FILE')
+    canon_url = raw_url.rstrip('/')
+    allowed = canon_url == MANAGED_BILLING_GATEWAY_URL or (
+        allow_loopback and _LOOPBACK_BILLING_RE.fullmatch(canon_url) is not None
+    )
+    if not allowed:
+        raise ValueError(f'不允许的托管计费网关地址：{raw_url!r}')
+    if len(raw_model) > 160 or any(ord(c) < 32 or ord(c) == 127 for c in raw_model):
+        raise ValueError('托管计费模型名称无效')
+    return {'url': canon_url, 'model': raw_model, 'key_file': raw_key_file}
+
+
+def _raw_path_is_clean(method: str, raw_path: str) -> bool:
     if not isinstance(method, str) or not isinstance(raw_path, str):
         return False
     if (
@@ -130,6 +212,35 @@ def is_tenant_route_allowed(method: str, raw_path: str) -> bool:
         or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path)
     ):
         return False
+    return True
+
+
+def is_tenant_bridge_route(method: str, raw_path: str) -> bool:
+    """Strict allowlist for the isolated tenant WeChat sidecar (`bridge` role over loopback only)."""
+    if not _raw_path_is_clean(method, raw_path):
+        return False
+    exact = _TENANT_BRIDGE_EXACT_ROUTES.get(method)
+    if exact and raw_path in exact:
+        return True
+    for pat in _TENANT_BRIDGE_PATTERN_ROUTES.get(method, ()):
+        if pat.fullmatch(raw_path):
+            parts = raw_path.strip('/').split('/')
+            if any(p in ('.', '..') for p in parts):
+                return False
+            return True
+    return False
+
+
+def is_tenant_route_allowed(
+    method: str,
+    raw_path: str,
+    *,
+    wechat_enabled: bool = False,
+    is_loopback: bool = False,
+) -> bool:
+    """Strict pre-body, pre-DB method-and-path allowlist for tenant containers."""
+    if not _raw_path_is_clean(method, raw_path):
+        return False
     exact = _TENANT_EXACT_ROUTES.get(method)
     if exact and raw_path in exact:
         return True
@@ -139,6 +250,8 @@ def is_tenant_route_allowed(method: str, raw_path: str) -> bool:
             if any(p in ('.', '..') for p in parts):
                 return False
             return True
+    if wechat_enabled and is_loopback and is_tenant_bridge_route(method, raw_path):
+        return True
     return False
 
 
