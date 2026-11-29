@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import ctypes
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -320,7 +320,12 @@ def _is_candidate_custom_service_token_member(name):
     return True
 
 
-def is_allowed_archive_member(name):
+TENANT_REQUIRED_FILES = frozenset({
+    'runtime/state.sqlite3', 'runtime/admin.token', 'runtime/mcp.token', 'runtime/mcp_policy.json',
+})
+
+
+def is_allowed_archive_member(name, *, tenant=False):
     if not isinstance(name, str) or not name or '\x00' in name:
         return False
     if name.startswith('/') or name.startswith('./') or '\\' in name or '//' in name:
@@ -328,6 +333,12 @@ def is_allowed_archive_member(name):
     parts = name.split('/')
     if any(p in ('', '.', '..') for p in parts):
         return False
+    if tenant:
+        return (
+            name in TENANT_REQUIRED_FILES
+            or name in ('runtime/model.json', MANIFEST_NAME)
+            or INBOX_BLOB_RE.fullmatch(name) is not None
+        )
     return (
         name in REQUIRED_FILES
         or name == WECHAT_STATE_RELPATH
@@ -656,6 +667,7 @@ def load_key_ring(primary_key_file, *, old_key_files=(), key_dir=None, forbidden
     extra_paths = [Path(p).expanduser() for p in (old_key_files or ())]
     if key_dir is not None:
         kd = Path(key_dir).expanduser()
+        _check_not_inside(kd, forbidden_roots, '历史密钥目录')
         if kd.exists() or kd.is_symlink():
             kd_real = real_dir(kd, '历史密钥目录')
             for candidate in sorted(kd_real.glob('*.key')):
@@ -741,9 +753,10 @@ def _parse_ustar_header(block):
 class _StreamingUstarExtractor:
     """Strictly validates and extracts a single POSIX USTAR stream into a private staging dir."""
 
-    def __init__(self, stage_dir, limits: ArchiveLimits):
+    def __init__(self, stage_dir, limits: ArchiveLimits, *, tenant=False):
         self.stage_dir = Path(stage_dir)
         self.limits = limits
+        self.tenant = tenant
         self._buf = bytearray()
         self._state = 'header'  # header | data | pad | zero_tail
         self._current_name = None
@@ -804,7 +817,7 @@ class _StreamingUstarExtractor:
                 name, size = parsed
                 if self._manifest_seen:
                     raise ArchiveFormatError('backup-manifest.json 必须是归档最后一个成员')
-                if not is_allowed_archive_member(name):
+                if not is_allowed_archive_member(name, tenant=self.tenant):
                     raise ArchiveFormatError(f'归档包含不在白名单内的路径：{name}')
                 if name in self._seen:
                     raise ArchiveFormatError(f'归档中存在重复文件路径：{name}')
@@ -1101,7 +1114,7 @@ def _validate_header_json(header_bytes):
     return header
 
 
-def decrypt_and_extract_archive(archive_path, stage_dir, key_ring, *, limits=ArchiveLimits()):
+def decrypt_and_extract_archive(archive_path, stage_dir, key_ring, *, limits=ArchiveLimits(), tenant=False):
     """Perform all three independent end checks: AEAD+EOF, single gzip+caps, strict USTAR+manifest."""
     if not key_ring:
         raise BackupError('密钥环为空')
@@ -1118,7 +1131,7 @@ def decrypt_and_extract_archive(archive_path, stage_dir, key_ring, *, limits=Arc
         bytes_read += len(raw)
         return raw
 
-    extractor = _StreamingUstarExtractor(stage_dir, limits)
+    extractor = _StreamingUstarExtractor(stage_dir, limits, tenant=tenant)
     decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
     total_expanded = 0
     try:
@@ -1414,7 +1427,7 @@ def _validate_service_token_ref(token_file):
     return 'runtime/' + leaf
 
 
-def _read_config_json(path, max_bytes):
+def _strict_json(raw, label):
     def reject_constant(_value):
         raise ValueError('Invalid JSON number')
 
@@ -1424,11 +1437,15 @@ def _read_config_json(path, max_bytes):
             raise ValueError('Duplicate JSON field')
         return fields
 
-    raw, _ = read_regular_bytes(path, max_bytes=max_bytes)
     try:
         return json.loads(raw.decode('utf-8'), parse_constant=reject_constant, object_pairs_hook=unique_fields)
     except (ValueError, RecursionError) as exc:
-        raise BackupError(f'runtime/{path.name} JSON 损坏') from exc
+        raise BackupError(f'{label} JSON 损坏') from exc
+
+
+def _read_config_json(path, max_bytes):
+    raw, _ = read_regular_bytes(path, max_bytes=max_bytes)
+    return _strict_json(raw, f'runtime/{path.name}')
 
 
 def _staged_service_config(runtime_dir):
@@ -1487,13 +1504,19 @@ def _validate_backup_tenant_id(value):
 
 
 def _check_db_tenant(db, expected_tid):
-    row = db.execute("SELECT value FROM meta WHERE key='tenant_id'").fetchone()
-    db_tid = None if row is None else _validate_backup_tenant_id(row[0])
+    rows = db.execute("SELECT value FROM meta WHERE key='tenant_id' LIMIT 2").fetchall()
+    if len(rows) > 1:
+        raise BackupError('数据库 tenant_id 标识重复')
+    db_tid = _validate_backup_tenant_id(rows[0][0]) if rows else None
     if db_tid != expected_tid:
         raise BackupError(f'数据库 tenant_id 不匹配（期望 {expected_tid or "主实例"}，实际 {db_tid or "主实例"}）')
 
 
-def _restore_revocations(tenant_id, registry_path, *, required=False):
+def _tenant_owner_roots(tenant_id):
+    return (DEFAULT_BACKUP_DIR, DEFAULT_META_DIR, DEFAULT_STATE_DIR) if tenant_id is not None else ()
+
+
+def _restore_revocations(tenant_id, registry_path):
     """Use the operator's registry, outside the archive, as the revocation authority."""
     if tenant_id is None:
         if registry_path is not None:
@@ -1503,15 +1526,15 @@ def _restore_revocations(tenant_id, registry_path, *, required=False):
     if registry_path is None:
         registry_path = Path.home() / '.open-personal-agent' / 'tenants' / 'registry.json'
         if not os.path.lexists(registry_path):
-            if required:
-                raise BackupError('租户恢复需要当前注册表以核验已吊销的凭据，请提供 --tenant-registry')
-            return None
-    raw = open_strict_private_file(registry_path, max_bytes=512 * 1024, label='租户注册表')
+            raise BackupError('租户恢复演练及恢复需要当前注册表以核验已吊销的凭据，请提供 --tenant-registry')
+    raw = open_strict_private_file(registry_path, forbidden_roots=_tenant_owner_roots(tid),
+                                   max_bytes=512 * 1024, label='租户注册表')
     try:
-        registry = json.loads(raw)
+        registry = _strict_json(raw, '租户注册表')
         entry = registry['tenants'][tid]
         revoked = entry['revoked_token_hashes']
-        if (registry['version'] != 1 or entry['id'] != tid or not isinstance(revoked, list)
+        if (type(registry['version']) is not int or registry['version'] != 1
+                or entry['id'] != tid or not isinstance(revoked, list)
                 or any(not isinstance(h, str) or not HEX64_RE.fullmatch(h) for h in revoked)):
             raise ValueError()
     except (ValueError, KeyError, TypeError) as exc:
@@ -1538,8 +1561,11 @@ def _validate_model_json(mcfg, *, tenant_mode=False):
         raise BackupError('runtime/model.json 的 base_url 格式无效')
     if tenant_mode:
         url = base.strip().rstrip('/')
+        clean_host = host.rstrip('.')
         if (parsed.scheme != 'https' or not url.isascii() or not url.isprintable() or ' ' in url
-                or '\\' in url or parsed.port == 0 or host.rstrip('.') == 'localhost'
+                or '\\' in url or parsed.port == 0
+                or clean_host in ('localhost', 'localhost.localdomain')
+                or clean_host.endswith(('.local', '.localhost', '.internal'))
                 or '/..' in parsed.path or parsed.path.endswith('..') or len(url) > 1024
                 or not re.fullmatch(r'(?:\[[a-fA-F0-9:.]+\]|[A-Za-z0-9._-]+)(?::[0-9]+)?', parsed.netloc)):
             raise BackupError('租户 runtime/model.json 的 base_url 不是有效的公网 HTTPS 地址')
@@ -1587,12 +1613,14 @@ def _valid_mcp_origin(origin):
     )
 
 
-def _validate_mcp_policy(doc):
+def _validate_mcp_policy(doc, *, tenant=False):
     # The independently installed backup executable must verify the file without
     # importing application code or consulting deployment-specific env overrides.
     fields = {'grants', 'allowed_origins', 'allow_admin_access', 'external_model_target', 'max_concurrency'}
     if not isinstance(doc, dict) or set(doc) - fields:
         raise BackupError('runtime/mcp_policy.json 结构无效')
+    if tenant and set(doc) != fields:
+        raise BackupError('租户 runtime/mcp_policy.json 缺少显式策略字段')
     known_grants = {
         'chat', 'memory:read', 'memory:write', 'items:read', 'items:write', 'items:write_all',
         'reminders:schedule', 'inbox:read', 'proactive:read', 'watch:read', 'notify:send',
@@ -1668,7 +1696,9 @@ def verify_staged_state(
 ):
     """Verify full OpenPersonalAgent integrity (39 tables, optional WeChat reconciliation, tokens & blobs)."""
     expected_tid = _validate_backup_tenant_id(expected_tenant_id) if expected_tenant_id is not None else None
-    revoked_hashes = {str(h).strip().lower() for h in (revoked_token_hashes or ()) if str(h).strip()}
+    revoked_hashes = set(revoked_token_hashes)
+    if any(not isinstance(h, str) or not HEX64_RE.fullmatch(h) for h in revoked_hashes):
+        raise BackupError('租户吊销记录格式无效')
     root = real_dir(stage_dir, '恢复暂存目录')
     manifest_raw, _ = read_regular_bytes(root / MANIFEST_NAME, max_bytes=DEFAULT_MAX_MANIFEST_BYTES)
     try:
@@ -1709,15 +1739,18 @@ def verify_staged_state(
 
     # Re-inventory disk directly (never trust extracted_files blindly)
     disk_files = {}
+    allowed_dirs = {'runtime', 'runtime/inbox-files'}
+    if expected_tid is None:
+        allowed_dirs.update(('wechat', 'wechat/attachments'))
     for item in root.rglob('*'):
         rel = item.relative_to(root).as_posix()
         if item.is_symlink():
             raise BackupError(f'恢复目录不允许符号链接：{rel}')
         if item.is_dir():
-            if rel not in {'runtime', 'runtime/inbox-files', 'wechat', 'wechat/attachments'}:
+            if rel not in allowed_dirs:
                 raise BackupError(f'恢复目录包含非预期子目录：{rel}')
             continue
-        if not is_allowed_archive_member(rel) or not item.is_file():
+        if not is_allowed_archive_member(rel, tenant=expected_tid is not None) or not item.is_file():
             raise BackupError(f'恢复目录包含非预期文件：{rel}')
         if rel != MANIFEST_NAME:
             disk_files[rel], _ = sha256_and_size(item)
@@ -1785,13 +1818,16 @@ def verify_staged_state(
 
     if 'runtime/mcp_policy.json' in disk_files:
         policy_doc = _read_config_json(root / 'runtime/mcp_policy.json', 32 * 1024)
-        _validate_mcp_policy(policy_doc)
+        _validate_mcp_policy(policy_doc, tenant=expected_tid is not None)
         if expected_tid is not None and policy_doc.get('external_model_target', 'default').strip().lower() != 'default':
             raise BackupError('租户归档的 runtime/mcp_policy.json 禁止指向非 default 模型目标')
 
     if 'runtime/model.json' in disk_files:
-        mcfg = json.loads(read_regular_bytes(root / 'runtime/model.json', max_bytes=65536)[0].decode('utf-8'))
-        _validate_model_json(mcfg, tenant_mode=expected_tid is not None)
+        if expected_tid is not None:
+            _validate_model_json(_read_config_json(root / 'runtime/model.json', 65536), tenant_mode=True)
+        else:
+            mcfg = json.loads(read_regular_bytes(root / 'runtime/model.json', max_bytes=65536)[0].decode('utf-8'))
+            _validate_model_json(mcfg, tenant_mode=False)
 
     # Reject any non-standard file under runtime/ that is NOT explicitly referenced by harnesses.json/gemini_api.json!
     for rel in disk_files:
@@ -1850,6 +1886,8 @@ def verify_staged_state(
 
         # Role tokens must never collide with any paired device token hash
         device_hashes = {r[0] for r in db.execute('SELECT token_hash FROM devices').fetchall()}
+        if revoked_hashes and (device_hashes & revoked_hashes):
+            raise BackupError('归档中的配对设备凭据已被吊销')
         for rname, rtok in role_tokens.items():
             if hashlib.sha256(rtok.encode('utf-8')).hexdigest() in device_hashes:
                 raise BackupError(f'runtime/{rname}.token 与已配对设备令牌冲突')
@@ -2062,10 +2100,12 @@ def capture_hot_consistent_stage(
     """Capture a consistent hot WAL SQLite + optional WeChat state + attachments snapshot."""
     expected_tid = _validate_backup_tenant_id(tenant_id) if tenant_id is not None else None
     runtime = real_dir(runtime_dir, 'runtime 目录')
-    if expected_tid is not None and (wechat_explicit or wechat_dir is not None or allow_remote_wechat):
-        raise BackupError('租户模式备份不支持微信状态目录')
+    if expected_tid is not None:
+        if wechat_explicit or wechat_dir is not None or allow_remote_wechat:
+            raise BackupError('租户模式备份不支持微信状态目录')
+        _check_not_overlapping(runtime, _tenant_owner_roots(expected_tid), '租户 runtime 目录')
     wechat = _resolve_wechat_capture_dir(wechat_dir, explicit=wechat_explicit)
-    forbidden = tuple(p for p in (runtime, wechat, REPO_ROOT) if p is not None)
+    forbidden = tuple(p for p in (runtime, wechat, REPO_ROOT, *_tenant_owner_roots(expected_tid)) if p is not None)
     _check_not_overlapping(stage_parent, forbidden, '备份暂存目录')
     sparent = ensure_private_dir(stage_parent)
 
@@ -2886,9 +2926,11 @@ def prune_local_destination(
     keep_weekly=DEFAULT_KEEP_WEEKLY,
     recoverable_key_ids=None,
     protected_name=None,
+    expected_tenant_id=None,
 ):
     """Prune excess verified local archives ONLY after confirming verified survivors exist on disk."""
     bdir = real_dir(backup_dir, '备份目录')
+    _check_prune_scope((bdir, Path(ledger_path).parent), expected_tenant_id)
     ledger = load_verified_ledger(ledger_path)
     gens = ledger.get('generations', {})
 
@@ -2965,8 +3007,10 @@ def prune_s3_destination(
     keep_weekly=DEFAULT_KEEP_WEEKLY,
     recoverable_key_ids=None,
     freshly_verified=None,
+    expected_tenant_id=None,
 ):
     """Prune S3 ONLY after complete ListObjectsV2 AND confirmed verified survivors."""
+    _check_prune_scope((Path(s3_ledger_path).parent,), expected_tenant_id)
     prefix = s3_client.cfg['prefix']
     # Must finish ENTIRE valid paginated listing before selecting ANY deletion!
     remote_objects = s3_client.list_objects(prefix)
@@ -3100,21 +3144,27 @@ def restore_drill(
     limits=ArchiveLimits(),
     forbidden_roots=(),
     expected_tenant_id=None,
-    revoked_token_hashes=(),
+    revoked_token_hashes=None,
 ):
     """Offline restore drill into a fresh private directory; always cleans up staging."""
     if stage_prefix not in ('.pa-drill-', '.pa-backup-drill-', '.pa-pull-drill-'):
         raise BackupError('无效的演练暂存目录前缀')
+    _check_not_inside(archive_path, _tenant_owner_roots(expected_tenant_id), '租户归档')
+    _check_backup_markers(Path(archive_path).expanduser().parent, expected_tenant_id)
+    if revoked_token_hashes is None:
+        revoked_token_hashes = _restore_revocations(expected_tenant_id, None)
+    forbidden_roots = (*forbidden_roots, *_tenant_owner_roots(expected_tenant_id))
     if stage_parent is None:
         parent = Path(tempfile.gettempdir())
         _check_not_inside(parent, forbidden_roots, '演练临时目录')
     else:
         _check_not_overlapping(stage_parent, forbidden_roots, '演练临时目录')
+        _check_backup_markers(stage_parent, expected_tenant_id)
         parent = ensure_private_dir(stage_parent)
     drill_dir = Path(tempfile.mkdtemp(prefix=stage_prefix, dir=str(parent)))
     os.chmod(drill_dir, 0o700)
     try:
-        dec = decrypt_and_extract_archive(archive_path, drill_dir, key_ring, limits=limits)
+        dec = decrypt_and_extract_archive(archive_path, drill_dir, key_ring, limits=limits, tenant=expected_tenant_id is not None)
         verify_res = verify_staged_state(
             drill_dir,
             expected_created_at=dec['header']['created_at'],
@@ -3164,22 +3214,28 @@ def restore_archive(
     active_state_dir=DEFAULT_STATE_DIR,
     forbidden_roots=(),
     expected_tenant_id=None,
-    revoked_token_hashes=(),
+    revoked_token_hashes=None,
 ):
     """Decrypt, fully verify, and atomically publish restored state into a new private directory."""
+    _check_not_inside(archive_path, _tenant_owner_roots(expected_tenant_id), '租户归档')
+    _check_backup_markers(Path(archive_path).expanduser().parent, expected_tenant_id)
     dest = Path(destination).expanduser().absolute()
     if dest.exists() or dest.is_symlink():
         raise BackupError(f'恢复目标已存在或为符号链接，拒绝覆盖：{dest}')
     parent = real_dir(dest.parent, '恢复目标父目录')
+    _check_backup_markers(parent, expected_tenant_id)
     target = parent / dest.name
-    _check_not_overlapping(target, (*forbidden_roots, active_state_dir, REPO_ROOT), '恢复目标目录')
+    _check_not_overlapping(target, (*forbidden_roots, active_state_dir, REPO_ROOT,
+                                    *_tenant_owner_roots(expected_tenant_id)), '恢复目标目录')
+    if revoked_token_hashes is None:
+        revoked_token_hashes = _restore_revocations(expected_tenant_id, None)
 
     stage_root = Path(tempfile.mkdtemp(prefix='.pa-restore-', dir=str(parent)))
     os.chmod(stage_root, 0o700)
     stage_state = stage_root / 'state'
     stage_state.mkdir(mode=0o700)
     try:
-        dec = decrypt_and_extract_archive(archive_path, stage_state, key_ring, limits=limits)
+        dec = decrypt_and_extract_archive(archive_path, stage_state, key_ring, limits=limits, tenant=expected_tenant_id is not None)
         verify_res = verify_staged_state(
             stage_state,
             expected_created_at=dec['header']['created_at'],
@@ -3225,7 +3281,7 @@ def _recover_local_publication(bdir, ledger_path, pending_path, key_ring, clock,
     if path.exists():
         report = restore_drill(
             path, key_ring, stage_parent=ledger_path.parent, stage_prefix='.pa-backup-drill-',
-            expected_tenant_id=expected_tenant_id,
+            expected_tenant_id=expected_tenant_id, revoked_token_hashes=(),
         )
         if ((report['archive_sha256'], report['archive_bytes']) != (digest, size)
                 or archive_basename(parse_utc(report['created_at']), digest) != name):
@@ -3248,22 +3304,50 @@ def _cleanup_partial_backups(bdir):
                 entry.unlink()
 
 
+@contextmanager
+def _backup_directory_locks(archive_dir, meta_dir):
+    # A directory can be named as either destination on a concurrent invocation.
+    # Use the same lock for that directory in both roles, retaining the legacy
+    # metadata lock for compatibility with existing owner jobs.
+    with ExitStack() as stack:
+        for directory in sorted({archive_dir, meta_dir}):
+            stack.enter_context(exclusive_lock(directory / '.pa-pull.lock', label='归档目录互斥锁'))
+        stack.enter_context(exclusive_lock(meta_dir / '.pa-backup.lock', label='备份互斥锁'))
+        yield
+
+
 def _check_backup_scope(directory, tenant_id):
     """Called under both destination locks, before recovery, status writes or pruning."""
-    marker = directory / '.pa-backup-tenant'
-    try:
-        saved = open_strict_private_file(marker, max_bytes=64, label='备份租户标识')
-    except FileNotFoundError:
-        if tenant_id is not None and any(
-            ARCHIVE_NAME_RE.fullmatch(p.name) or p.name in (
-                'verified_generations.json', 's3_verified_generations.json', 'backup_status.json',
-            ) or p.name.startswith('.pa-local-publication-') for p in directory.iterdir()
-        ):
-            raise BackupError(f'既有备份目录缺少租户绑定，请为 {tenant_id} 指定新的独立目录：{directory}')
-        return False
-    if tenant_id is None or saved != (tenant_id + '\n').encode('ascii'):
-        raise BackupError(f'备份目录已绑定到其他租户：{directory}')
-    return True
+    if _check_backup_markers(directory, tenant_id):
+        return True
+    if tenant_id is not None and any(
+        ARCHIVE_NAME_RE.fullmatch(p.name) or p.name in (
+            'verified_generations.json', 's3_verified_generations.json', 'backup_status.json',
+        ) or p.name.startswith(('.pa-local-publication-', '.pa-backup-', '.pa-pull-')) for p in directory.iterdir()
+    ):
+        raise BackupError(f'既有备份目录缺少租户绑定，请为 {tenant_id} 指定新的独立目录：{directory}')
+    return False
+
+
+def _check_backup_markers(directory, tenant_id):
+    """A nested path inherits its enclosing backup scope, even before it is created."""
+    path = Path(directory).expanduser().resolve()
+    bound = False
+    for parent in (path, *path.parents):
+        marker = parent / '.pa-backup-tenant'
+        if os.path.lexists(marker):
+            saved = open_strict_private_file(marker, max_bytes=64, label='备份租户标识')
+            if tenant_id is None or saved != (tenant_id + '\n').encode('ascii'):
+                raise BackupError(f'备份目录已绑定到其他租户：{parent}')
+            if parent == path:
+                bound = True
+    return bound
+
+
+def _check_prune_scope(directories, tenant_id):
+    for directory in directories:
+        if not _check_backup_markers(directory, tenant_id) and tenant_id is not None:
+            raise BackupError(f'轮转目录缺少租户绑定：{directory}')
 
 
 def run_backup(
@@ -3295,13 +3379,16 @@ def run_backup(
 ):
     """Run hot capture -> encrypt -> offline drill on ciphertext -> publish -> ledger -> S3 -> prune."""
     expected_tid = _validate_backup_tenant_id(tenant_id) if tenant_id is not None else None
+    owner_roots = _tenant_owner_roots(expected_tid)
     if expected_tid is not None:
-        owner_roots = (DEFAULT_BACKUP_DIR, DEFAULT_META_DIR, DEFAULT_STATE_DIR)
         _check_not_overlapping(backup_dir, owner_roots, '租户归档目录')
         _check_not_overlapping(meta_dir, owner_roots, '租户备份元数据目录')
         if key_file is None:
             raise BackupError('租户备份必须显式指定租户专属 --key-file，不得隐式复用主实例密钥')
-        _check_not_inside(key_file, owner_roots, '租户备份密钥')
+        for path in (key_file, *(old_key_files or ()), key_dir, s3_config_file):
+            if path is not None:
+                _check_not_inside(path, owner_roots, '租户备份配置或密钥')
+        _check_not_overlapping(runtime_dir if runtime_dir is not None else state_dir, owner_roots, '租户源目录')
         if wechat_dir is not None or allow_remote_wechat:
             raise BackupError('租户备份不支持微信参数')
     if runtime_dir is not None:
@@ -3315,9 +3402,16 @@ def run_backup(
         wx_candidate = None if expected_tid is not None else (Path(wechat_dir).expanduser() if wechat_dir is not None else (state_root / 'wechat'))
         wx_explicit = wechat_dir is not None
     wx_resolved = None if expected_tid is not None else _resolve_wechat_capture_dir(wx_candidate, explicit=wx_explicit)
-    forbidden = tuple(p for p in (state_root, rt_dir, wx_resolved, REPO_ROOT) if p is not None)
+    forbidden = tuple(p for p in (state_root, rt_dir, wx_resolved, REPO_ROOT, *owner_roots) if p is not None)
     _check_not_overlapping(backup_dir, forbidden, '备份输出目录')
     _check_not_overlapping(meta_dir, forbidden, '备份元数据目录')
+    for directory in (backup_dir, meta_dir):
+        _check_backup_markers(directory, expected_tid)
+    for path in (key_file, *(old_key_files or ()), s3_config_file):
+        if path is not None:
+            _check_backup_markers(Path(path).expanduser().parent, expected_tid)
+    if key_dir is not None:
+        _check_backup_markers(key_dir, expected_tid)
     bdir = ensure_private_dir(backup_dir)
     mdir = ensure_private_dir(meta_dir)
 
@@ -3332,9 +3426,7 @@ def run_backup(
     s3_cfg_path = Path(s3_config_file) if s3_config_file else (mdir / 's3_config.json')
 
     attempt_iso = format_utc(clock())
-    with exclusive_lock(bdir / '.pa-pull.lock', label='归档目录互斥锁'), exclusive_lock(
-        mdir / '.pa-backup.lock', label='备份互斥锁'
-    ):
+    with _backup_directory_locks(bdir, mdir):
         unbound = [d for d in {bdir, mdir} if not _check_backup_scope(d, expected_tid)]
         if expected_tid is not None and unbound:
             db_path = rt_dir / 'state.sqlite3'
@@ -3392,6 +3484,8 @@ def run_backup(
                 forbidden_roots=forbidden,
                 stage_prefix='.pa-backup-drill-',
                 expected_tenant_id=expected_tid,
+                # Capture-time integrity check; operator recovery checks the current registry.
+                revoked_token_hashes=(),
             )
             if drill_report['archive_sha256'] != enc_info['sha256'] or drill_report['archive_bytes'] != enc_info['size']:
                 raise BackupError('演练校验摘要与加密输出不一致')
@@ -3428,6 +3522,7 @@ def run_backup(
                 keep_weekly=keep_weekly,
                 recoverable_key_ids=recoverable_kids,
                 protected_name=final_name,
+                expected_tenant_id=expected_tid,
             )
             update_backup_status(
                 status_path,
@@ -3497,6 +3592,7 @@ def run_backup(
                         keep_weekly=keep_weekly,
                         recoverable_key_ids=recoverable_kids,
                         freshly_verified=(final_name, enc_info['sha256'], enc_info['size']),
+                        expected_tenant_id=expected_tid,
                     )
                 update_backup_status(
                     status_path,
@@ -3594,6 +3690,8 @@ def pull_from_ssh(
     all_forbidden = (*forbidden_roots, REPO_ROOT)
     _check_not_overlapping(local_backup_dir, all_forbidden, '本地拉取目录')
     _check_not_overlapping(local_meta_dir, all_forbidden, '本地元数据目录')
+    for directory in (local_backup_dir, local_meta_dir):
+        _check_backup_markers(directory, None)
     ldir = ensure_private_dir(local_backup_dir)
     mdir = ensure_private_dir(local_meta_dir)
 
@@ -3621,9 +3719,7 @@ def pull_from_ssh(
             raise BackupError('远端归档名与已验证捕获时间或摘要不一致')
         return report
 
-    with exclusive_lock(ldir / '.pa-pull.lock', label='Mac 拉取锁'), exclusive_lock(
-        mdir / '.pa-backup.lock', label='备份互斥锁'
-    ):
+    with _backup_directory_locks(ldir, mdir):
         for directory in (ldir, mdir):
             _check_backup_scope(directory, None)
         try:
@@ -4180,22 +4276,23 @@ def main(argv=None):
             update_lock_path=None if args.no_update_lock else DEFAULT_UPDATE_LOCK,
         )
     elif args.command == 'restore-drill':
-        ring = load_key_ring(args.key_file, old_key_files=args.old_key_file, key_dir=args.key_dir, forbidden_roots=(REPO_ROOT,))
+        forbidden = (REPO_ROOT, *_tenant_owner_roots(args.tenant_id))
+        ring = load_key_ring(args.key_file, old_key_files=args.old_key_file, key_dir=args.key_dir, forbidden_roots=forbidden)
         revocations = _restore_revocations(args.tenant_id, args.tenant_registry)
         res = restore_drill(
             args.archive, ring, forbidden_roots=(REPO_ROOT,), expected_tenant_id=args.tenant_id,
             revoked_token_hashes=revocations,
         )
         if args.tenant_id is not None:
-            res['registry_revocations_checked'] = revocations is not None
+            res['registry_revocations_checked'] = True
     elif args.command == 'restore':
-        forbidden = (args.active_state_dir, REPO_ROOT)
+        forbidden = (args.active_state_dir, REPO_ROOT, *_tenant_owner_roots(args.tenant_id))
         ring = load_key_ring(args.key_file, old_key_files=args.old_key_file, key_dir=args.key_dir, forbidden_roots=forbidden)
         res = restore_archive(
             args.archive, args.destination, ring,
             active_state_dir=args.active_state_dir,
             expected_tenant_id=args.tenant_id,
-            revoked_token_hashes=_restore_revocations(args.tenant_id, args.tenant_registry, required=True),
+            revoked_token_hashes=_restore_revocations(args.tenant_id, args.tenant_registry),
         )
     elif args.command == 'pull':
         res = pull_from_ssh(

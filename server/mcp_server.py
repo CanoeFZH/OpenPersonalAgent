@@ -117,12 +117,12 @@ def parse_config_json(raw: bytes) -> Any:
     return json.loads(raw.decode('utf-8'), parse_constant=_invalid_json_constant, object_pairs_hook=unique_fields)
 
 
-def load_mcp_policy(state_dir: Path, *, env: dict[str, str] | None = None, ignore_env: bool = False) -> McpPolicy:
-    """Load optional `runtime/mcp_policy.json` and env overrides (fail-closed on corrupt config)."""
-    src = {} if ignore_env else (os.environ if env is None else env)
+def load_mcp_policy(state_dir: Path, *, env: dict[str, str] | None = None, tenant_mode: bool = False) -> McpPolicy:
+    """Tenants require their complete provisioned policy. Owners may use environment overrides."""
+    src = {} if tenant_mode else (os.environ if env is None else env)
     file_doc: dict[str, Any] = {}
     policy_path = Path(state_dir) / 'mcp_policy.json'
-    if policy_path.exists() or policy_path.is_symlink():
+    if tenant_mode or policy_path.exists() or policy_path.is_symlink():
         flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
         try:
             fd = os.open(str(policy_path), flags)
@@ -132,6 +132,8 @@ def load_mcp_policy(state_dir: Path, *, env: dict[str, str] | None = None, ignor
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_POLICY_BYTES:
                 raise ValueError('mcp_policy.json 不是受限普通文件')
+            if tenant_mode and stat.S_IMODE(st.st_mode) != 0o600:
+                raise ValueError('租户 mcp_policy.json 权限必须为 0600')
             with os.fdopen(fd, 'rb') as stream:
                 fd = -1
                 raw = stream.read(MAX_POLICY_BYTES + 1)
@@ -147,6 +149,8 @@ def load_mcp_policy(state_dir: Path, *, env: dict[str, str] | None = None, ignor
         allowed_keys = {'grants', 'allowed_origins', 'allow_admin_access', 'external_model_target', 'max_concurrency'}
         if not isinstance(parsed, dict) or set(parsed) - allowed_keys:
             raise ValueError('mcp_policy.json 包含不支持的字段')
+        if tenant_mode and set(parsed) != allowed_keys:
+            raise ValueError('租户 mcp_policy.json 缺少授权策略字段')
         file_doc = parsed
 
     # Validate the complete file even when an environment setting overrides a field.

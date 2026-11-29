@@ -819,6 +819,7 @@ class TestCaddyComposeFirewallLifecycleAndBackup(unittest.TestCase):
         self.assertIn('admin unix//tmp/caddy-admin.sock', caddy)
         self.assertIn('header_down -Set-Cookie', caddy)
         self.assertIn('flush_interval -1', caddy)
+        self.assertLess(caddy.index('\n\troute {'), caddy.index('@bad_uri'))
         self.assertLess(caddy.index('@bad_uri'), caddy.index('@tenant_alice'))
         self.assertLess(caddy.index('@tenant_alice'), caddy.index('@tenant_bob'))
         self.assertLess(caddy.index('@tenant_bob'), caddy.index('@unknown_tenant'))
@@ -988,7 +989,7 @@ class TestCaddyComposeFirewallLifecycleAndBackup(unittest.TestCase):
             with self.assertRaises(cloud_backup.BackupError):
                 cloud_backup.restore_archive(
                     archive_path, base / 'restore-bob', ring,
-                    active_state_dir=rt_a, expected_tenant_id='bob',
+                    active_state_dir=rt_a, expected_tenant_id='bob', revoked_token_hashes=[],
                 )
             with self.assertRaises(cloud_backup.BackupError):
                 cloud_backup.restore_archive(
@@ -1009,6 +1010,7 @@ class TestCaddyComposeFirewallLifecycleAndBackup(unittest.TestCase):
             restored = cloud_backup.restore_archive(
                 archive_path, base / 'restore-alice-ok', ring,
                 active_state_dir=rt_a, expected_tenant_id='alice',
+                revoked_token_hashes=tenants.load_registry(troot)['tenants']['alice']['revoked_token_hashes'],
             )
             self.assertEqual(restored['tenant_id'], 'alice')
             self.assertEqual(restored['mandatory_inbox_files'], 1)
@@ -1036,6 +1038,8 @@ class _ApplyDocker:
         self.events = []
         self.fail_event = None
         self.edit_model = None
+        self.edit_inspection = None
+        self.image_id = 'sha256:' + 'a' * 64
 
     def event(self, name):
         self.events.append(name)
@@ -1058,6 +1062,8 @@ class _ApplyDocker:
         for sub in ('data', 'config'):
             service['volumes'].append({'type': 'bind', 'source': str(self.data_dir / ('caddy-' + sub)),
                                        'target': '/' + sub})
+        service['volumes'].append({'type': 'bind', 'source': str(tenants.REPO_ROOT / 'ops/Caddyfile'),
+                                   'target': '/etc/caddy/Caddyfile', 'read_only': True})
         if self.edit_model:
             self.edit_model(config, service)
         return config
@@ -1082,7 +1088,12 @@ class _ApplyDocker:
                 record = self.networks.get(name)
             if record is None:
                 return CompletedProcess(cmd, 1, '', 'No such ' + kind + ': ' + name)
+            record = json.loads(json.dumps(record))
+            if self.edit_inspection:
+                self.edit_inspection(kind, name, record)
             response = json.dumps([record])
+        elif args[:2] == ['image', 'inspect']:
+            response = self.image_id
         elif args[:2] == ['inspect', '--format']:
             response = 'true' if args[-1] in self.containers else 'false'
         elif args[0] == 'run':
@@ -1092,6 +1103,7 @@ class _ApplyDocker:
             response = json.dumps(self.model())
         elif args[0] == 'compose' and 'up' in args:
             if 'https-gateway' in args:
+                self.test.assertEqual(args[args.index('-p') + 1], tenants.DEFAULT_HTTPS_PROJECT)
                 self.event('handover')
                 model = self.model()
                 service = model['services']['https-gateway']
@@ -1102,6 +1114,8 @@ class _ApplyDocker:
                         for p in service['ports']
                     }},
                     'Config': {'Cmd': service['command'], 'Image': service['image'],
+                               'Labels': {'com.docker.compose.project': model['name'],
+                                          'com.docker.compose.service': 'https-gateway'},
                                'Env': ['PA_PUBLIC_DOMAIN=' + service['environment']['PA_PUBLIC_DOMAIN']]},
                     'NetworkSettings': {'Networks': {n['name']: {} for n in model['networks'].values()}},
                     'Mounts': [{'Type': v['type'], 'Source': v['source'], 'Destination': v['target'],
@@ -1113,25 +1127,44 @@ class _ApplyDocker:
                 self.test.assertEqual(args[args.index('-p') + 1], tenants.DEFAULT_TENANTS_PROJECT)
                 doc = json.loads(Path(args[args.index('-f') + 1]).read_text())
                 for network in doc['networks'].values():
+                    subnet = network['ipam']['config'][0]['subnet']
                     for name, existing in self.networks.items():
                         if name != network['name']:
-                            self.test.assertNotEqual(existing['IPAM'], network['ipam'])
-                    self.networks[network['name']] = {'Labels': network['labels'], 'IPAM': network['ipam']}
+                            self.test.assertNotIn(subnet, [config['Subnet'] for config in existing['IPAM']['Config']])
+                    self.networks[network['name']] = {
+                        'Labels': network['labels'], 'IPAM': {'Config': [{'Subnet': subnet}]},
+                        'Driver': 'bridge', 'Containers': {},
+                    }
                 for service in doc['services'].values():
                     self.test.assertIn('$$tenant', service['volumes'][0]['source'])
-                    self.containers[service['container_name']] = {'Config': {'Labels': service['labels']}}
+                    name = service['container_name']
+                    tid = service['labels']['pa.tenant_id']
+                    network = tenants.tenant_network_name(tid)
+                    self.networks[network]['Containers'][name] = {'Name': name}
+                    self.containers[name] = {
+                        'Config': {'Labels': {**service['labels'], 'com.docker.compose.project': doc['name']},
+                                   'User': service['user'], 'Image': service['image']},
+                        'State': {'Running': True},
+                        'HostConfig': {'ReadonlyRootfs': service['read_only'], 'Privileged': False,
+                                       'CapDrop': service['cap_drop'], 'SecurityOpt': service['security_opt']},
+                        'Mounts': [{'Type': 'bind', 'RW': True, 'Destination': '/data/runtime',
+                                    'Source': service['volumes'][0]['source'].replace('$$', '$')}],
+                        'NetworkSettings': {'Networks': {network: {'Aliases': [tenants.tenant_service_name(tid)]}}},
+                    }
         elif args[0] == 'exec' and args[1] in self.containers:
             self.event('health ' + args[1])
         elif args[:2] == ['network', 'connect']:
             self.event('connect ' + args[2])
             self.test.assertIn(args[2], self.networks)
             self.gateway['NetworkSettings']['Networks'][args[2]] = {}
+            self.networks[args[2]]['Containers'][self.gateway_name] = {'Name': self.gateway_name}
         elif args[:2] == ['exec', self.gateway_name]:
             self.event('reload')
             self.switch(Path(args[args.index('--config') + 1]).name)
         elif args[:2] == ['network', 'disconnect']:
             self.event('disconnect ' + args[2])
             del self.gateway['NetworkSettings']['Networks'][args[2]]
+            self.networks[args[2]]['Containers'].pop(self.gateway_name, None)
         elif args[:2] == ['rm', '-f']:
             self.event('rm ' + args[2])
             del self.containers[args[2]]
@@ -1247,10 +1280,102 @@ class TestTenantApply(unittest.TestCase):
         self.assertEqual(result['handover_mode'], 'initial_handover')
         self.assertEqual(self.docker.gateway['HostConfig']['PortBindings']['443/tcp'][0]['HostPort'], '443')
 
+    def test_apply_checks_live_container_and_bridge_before_routing(self):
+        _bootstrap_tenant(self.root, 'alice')
+        name = 'pa-tenant-alice'
+        net = 'pa-tenant-net-alice'
+        mutations = [
+            (name, lambda r: r['NetworkSettings']['Networks'].update(extra={})),
+            (name, lambda r: r['Mounts'][0].update(Source=str(self.env.parent))),
+            (name, lambda r: r['HostConfig'].update(Privileged=True)),
+            (name, lambda r: r['HostConfig'].update(PortBindings={'8765/tcp': [{'HostPort': '8765'}]})),
+            (net, lambda r: r['IPAM']['Config'][0].update(Subnet='172.31.1.0/24')),
+            (net, lambda r: r['Containers'].update(other={'Name': 'unrelated'})),
+        ]
+        for resource, change in mutations:
+            with self.subTest(resource=resource, change=change):
+                self.docker.edit_inspection = lambda _, n, record: change(record) if n == resource else None
+                with self.assertRaisesRegex(tenants.TenantError, '隔离配置'):
+                    self.apply('alice')
+                self.assertFalse(self.docker.routes)
+                self.assertFalse((self.root / 'generated/Caddyfile').exists())
+        self.docker.edit_inspection = None
+        self.apply('alice')
+
+    def test_first_apply_pins_offline_image_across_owner_tag_updates(self):
+        _bootstrap_tenant(self.root, 'alice')
+        self.apply('alice')
+        pinned = self.docker.image_id
+        self.docker.image_id = 'sha256:' + 'b' * 64
+        self.assertEqual(self.apply('alice')['handover_mode'], 'live_reload')
+        self.assertEqual(tenants.load_registry(self.root)['tenants']['alice']['image'], pinned)
+        self.assertEqual(self.docker.containers['pa-tenant-alice']['Config']['Image'], pinned)
+
+    def test_deferred_model_change_applies_without_publishing_provider_key(self):
+        runtime = Path(_bootstrap_tenant(self.root, 'alice')['runtime_dir'])
+        self.apply('alice')
+        path = runtime / 'model.json'
+        path.write_text(json.dumps({'api_key': 'fixture-without-provider'}))
+        path.chmod(0o600)
+        settings = dict(base_url='https://model.example.org/v1', model='test', restart_if_running=False)
+        with self.assertRaisesRegex(tenants.TenantError, '重新提供'):
+            tenants.set_tenant_model(self.root, 'alice', **settings)
+        tenants.set_tenant_model(self.root, 'alice', **settings, api_key='fixture-new-provider-key')
+        self.apply('alice')
+        label = self.docker.containers['pa-tenant-alice']['Config']['Labels']['pa.model_revision']
+        tenants.set_tenant_model(self.root, 'alice', **settings, api_key='fixture-next-provider-key')
+        self.apply('alice')
+        self.assertNotEqual(self.docker.containers['pa-tenant-alice']['Config']['Labels']['pa.model_revision'], label)
+        for config in (self.root / 'registry.json', self.root / 'generated/compose.tenants.yaml'):
+            self.assertNotIn('fixture-next-provider-key', config.read_text())
+
+    def test_apply_refuses_an_unrelated_gateway_before_changing_services(self):
+        _bootstrap_tenant(self.root, 'alice')
+        self.apply('alice')
+        self.docker.gateway['Config']['Labels']['com.docker.compose.project'] = 'open-personal-agent'
+        self.docker.events.clear()
+        with self.assertRaisesRegex(tenants.TenantError, 'Compose'):
+            self.apply('alice')
+        self.assertEqual(self.docker.events, ['validate caddy', 'config'])
+
+    def test_activation_rechecks_owner_peer_and_revoked_credentials(self):
+        alice = Path(_bootstrap_tenant(self.root, 'alice')['runtime_dir'])
+        bob = Path(_bootstrap_tenant(self.root, 'bob')['runtime_dir'])
+        owner = self.env.parent / 'runtime'
+        owner.mkdir()
+        (owner / 'admin.token').write_text('synthetic-owner-' * 3)
+        current = bob / 'admin.token'
+        saved = current.read_bytes()
+        for path in (owner / 'admin.token', alice / 'mcp.token'):
+            current.write_bytes(path.read_bytes())
+            with self.assertRaisesRegex(tenants.TenantError, '冲突'):
+                self.apply('alice', 'bob')
+        current.write_bytes(saved)
+        current.chmod(0o644)
+        with self.assertRaisesRegex(tenants.TenantError, '0600'):
+            self.apply('alice', 'bob')
+        current.chmod(0o600)
+        reg = tenants.load_registry(self.root)
+        reg['tenants']['alice']['revoked_token_hashes'] = [tenants.sha256_text(saved.decode().strip())]
+        tenants.save_registry(self.root, reg)
+        with self.assertRaisesRegex(tenants.TenantError, '吊销'):
+            self.apply('alice', 'bob')
+        self.assertEqual(self.docker.events, [])
+
+    def test_https_data_overlap_rejected_before_lock_creation(self):
+        data_dir = self.env.parent
+        data_dir.chmod(0o750)
+        with self.assertRaisesRegex(tenants.TenantError, '重叠'):
+            tenants.apply_tenants(data_dir, https_env_file=self.env)
+        self.assertFalse((data_dir / '.tenants.lock').exists())
+        self.assertEqual(stat.S_IMODE(data_dir.stat().st_mode), 0o750)
+
     def test_validate_resolved_https_model_before_mutation(self):
         _bootstrap_tenant(self.root, 'alice')
         mutations = {
             'wrong compose project': lambda m, g: m.update(name='different-project'),
+            'unexpected host mount': lambda m, g: g['volumes'].append({'type': 'bind', 'target': '/extra',
+                                                                       'source': str(self.env.parent)}),
             'duplicate generated mount': lambda m, g: g['volumes'].append(g['volumes'][0]),
             'writable generated mount': lambda m, g: g['volumes'][0].update(read_only=False),
             'wrong generated source': lambda m, g: g['volumes'][0].update(source='/unexpected'),
@@ -1417,13 +1542,13 @@ class TestTenantCloudCommands(unittest.TestCase):
                 self.assertEqual(drill['tenant_id'], 'alice')
                 self.assertTrue(drill['registry_revocations_checked'])
                 with mock.patch.object(Path, 'home', return_value=base / 'empty-home'):
-                    cloud_backup.main(['restore-drill', *args, '--tenant-id', 'alice'])
-                    self.assertFalse(json.loads(output.call_args.args[0])['registry_revocations_checked'])
+                    with self.assertRaisesRegex(cloud_backup.BackupError, 'tenant-registry'):
+                        cloud_backup.main(['restore-drill', *args, '--tenant-id', 'alice'])
                     orphan = base / 'without-registry'
                     with self.assertRaisesRegex(cloud_backup.BackupError, 'tenant-registry'):
                         cloud_backup.main(['restore', *args, '--tenant-id', 'alice', '--destination', str(orphan)])
                     self.assertFalse(orphan.exists())
-                for identity in ([], ['--tenant-id', 'bob']):
+                for identity in ([], ['--tenant-id', 'bob', '--tenant-registry', str(registry / 'registry.json')]):
                     with self.subTest(identity=identity), self.assertRaises(cloud_backup.BackupError):
                         cloud_backup.main(['restore-drill', *args, *identity])
                 restored = base / 'restored'
@@ -1582,6 +1707,11 @@ class TestTenantProvisioningRegressions(unittest.TestCase):
             with mock.patch.object(tenants, 'save_registry', side_effect=OSError('disk full')), self.assertRaises(OSError):
                 tenants.rotate_tenant_mcp_token(root, 'alice', restart_if_running=False)
             self.assertEqual((runtime / 'mcp.token').read_bytes(), old)
+            policy = runtime / 'mcp_policy.json'
+            previous_policy = policy.read_bytes()
+            with mock.patch.object(tenants, 'save_registry', side_effect=OSError('disk full')), self.assertRaises(OSError):
+                tenants.set_tenant_policy(root, 'alice', grants=['chat'], restart_if_running=False)
+            self.assertEqual(policy.read_bytes(), previous_policy)
 
     def test_reserve_deleting_legacy_subnet_and_protect_pending_purge(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1716,6 +1846,246 @@ class TestTenantOfflinePairing(unittest.TestCase):
                 run.side_effect = PermissionError('inaccessible')
                 with self.assertRaisesRegex(tenants.TenantError, '--offline'):
                     tenants.issue_tenant_pair_code(root, 'alice', offline=True)
+
+
+class TestTenantBackupBoundaries(unittest.TestCase):
+    def test_recreated_tenant_rejects_archives_from_retired_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / 'control'
+            runtime = Path(_bootstrap_tenant(root, 'alice')['runtime_dir'])
+            key = base / 'backup.key'
+            cloud_backup.generate_key_file(key)
+            archive = cloud_backup.run_backup(tenant_id='alice', runtime_dir=runtime, backup_dir=base / 'archives',
+                                              meta_dir=base / 'meta', key_file=key, update_lock_path=None)['archive_path']
+            tenants.rotate_tenant_mcp_token(root, 'alice', restart_if_running=False)
+            tenants.delete_tenant(root, 'alice')
+            with mock.patch.object(tenants.shutil, 'rmtree', side_effect=OSError('interrupted')), self.assertRaises(OSError):
+                tenants.purge_tenant_data(root, 'alice', confirm_tenant_id='alice')
+            with self.assertRaisesRegex(tenants.TenantError, 'purge'):
+                _bootstrap_tenant(root, 'alice')
+            tenants.purge_tenant_data(root, 'alice', confirm_tenant_id='alice')
+            _bootstrap_tenant(root, 'alice')
+            with mock.patch.object(os, 'umask'), self.assertRaisesRegex(cloud_backup.BackupError, '吊销'):
+                cloud_backup.main(['restore', '--tenant-id', 'alice', '--tenant-registry', str(root / 'registry.json'),
+                                   '--archive', archive, '--key-file', str(key), '--destination', str(base / 'restored')])
+            self.assertFalse((base / 'restored').exists())
+
+    def test_all_tenant_backup_inputs_and_restore_destination_exclude_owner_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            owner = base / 'owner'
+            owner.mkdir()
+            args = dict(tenant_id='alice', backup_dir=base / 'archives', meta_dir=base / 'meta',
+                        key_file=base / 'key', runtime_dir=base / 'runtime')
+            with mock.patch.object(cloud_backup, 'DEFAULT_STATE_DIR', owner):
+                for override in ({'runtime_dir': owner}, {'old_key_files': [owner / 'old.key']},
+                                 {'key_dir': owner}, {'s3_config_file': owner / 's3_config.json'}):
+                    with self.subTest(arg=override), self.assertRaisesRegex(cloud_backup.BackupError, '禁目录|重叠'):
+                        cloud_backup.run_backup(**(args | override))
+                with self.assertRaisesRegex(cloud_backup.BackupError, '重叠'):
+                    cloud_backup.restore_archive(base / 'archive', owner / 'fresh', [],
+                                                 active_state_dir=base / 'other', expected_tenant_id='alice',
+                                                 revoked_token_hashes=[])
+                self.assertFalse((base / 'meta').exists())
+                self.assertEqual(list(owner.iterdir()), [])
+
+    def test_interrupted_unbound_history_and_interchanged_directory_locks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            first, second, third = [base / name for name in ('first', 'second', 'third')]
+            for directory in (first, second, third):
+                directory.mkdir(mode=0o700)
+            prior_stage = second / '.pa-backup-stage-interrupted'
+            prior_stage.mkdir()
+            with cloud_backup._backup_directory_locks(first, second):
+                with self.assertRaisesRegex(cloud_backup.BackupError, '占用'):
+                    with cloud_backup._backup_directory_locks(second, third):
+                        self.fail('shared backup directory must be locked in both roles')
+                with self.assertRaisesRegex(cloud_backup.BackupError, '缺少租户绑定'):
+                    cloud_backup._check_backup_scope(second, 'alice')
+            self.assertTrue(prior_stage.is_dir())
+
+    def test_tenant_backup_matches_runtime_policy_and_model_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            runtime = Path(_bootstrap_tenant(base / 'tenants', 'alice')['runtime_dir'])
+            policy = runtime / 'mcp_policy.json'
+            saved = policy.read_bytes()
+            policy.write_text('{}')
+            with self.assertRaisesRegex(cloud_backup.BackupError, 'mcp_policy.json'):
+                cloud_backup.capture_hot_consistent_stage(runtime, None, base / 'stages',
+                                                          tenant_id='alice', update_lock_path=None)
+            policy.write_bytes(saved)
+            model = runtime / 'model.json'
+            model.touch(mode=0o600)
+            for raw in ('{"base_url":"https://catalog.internal./v1","model":"test","api_key":"fixture"}',
+                        '{"base_url":"https://api.example.org","model":"a","model":"b","api_key":"fixture"}'):
+                model.write_text(raw)
+                with self.subTest(raw=raw), self.assertRaisesRegex(cloud_backup.BackupError, 'model.json'):
+                    cloud_backup.capture_hot_consistent_stage(runtime, None, base / 'stages',
+                                                              tenant_id='alice', update_lock_path=None)
+
+    def test_revoked_device_hash_is_checked_on_drill_and_publish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            runtime = Path(_bootstrap_tenant(base / 'tenants', 'alice')['runtime_dir'])
+            device_hash = hashlib.sha256(b'synthetic previous device').hexdigest()
+            with closing(sqlite3.connect(runtime / 'state.sqlite3')) as db:
+                db.execute("INSERT INTO devices(token_hash,created_at) VALUES (?, 'now')", (device_hash,))
+                db.commit()
+            key = base / 'key'
+            cloud_backup.generate_key_file(key)
+            backup = cloud_backup.run_backup(runtime_dir=runtime, tenant_id='alice', backup_dir=base / 'archives',
+                                             meta_dir=base / 'meta', key_file=key, update_lock_path=None)
+            archive, ring = backup['archive_path'], cloud_backup.load_key_ring(key)
+            with self.assertRaisesRegex(cloud_backup.BackupError, '配对设备凭据已被吊销'):
+                cloud_backup.restore_drill(archive, ring, expected_tenant_id='alice', revoked_token_hashes=[device_hash])
+            with self.assertRaisesRegex(cloud_backup.BackupError, '配对设备凭据已被吊销'):
+                cloud_backup.restore_archive(archive, base / 'destination', ring, expected_tenant_id='alice',
+                                             revoked_token_hashes=[device_hash])
+            self.assertFalse((base / 'destination').exists())
+
+
+class TestTenantRuntimeAdmission(unittest.TestCase):
+    def test_startup_requires_provisioned_tenant_policy_and_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            runtime = Path(_bootstrap_tenant(base / 'tenants', 'alice', grants=['items:read'])['runtime_dir'])
+            for name in ('mcp_policy.json', 'mcp.token'):
+                path = runtime / name
+                saved = path.read_bytes()
+                path.unlink()
+                with self.subTest(missing=name), self.assertRaisesRegex(ValueError, re.escape(name)):
+                    Application(runtime, tenant_id='alice')
+                path.write_bytes(saved)
+                path.chmod(0o600)
+            policy = runtime / 'mcp_policy.json'
+            doc = json.loads(policy.read_bytes())
+            policy.write_text(json.dumps({k: v for k, v in doc.items() if k != 'grants'}))
+            with self.assertRaisesRegex(ValueError, 'mcp_policy.json'):
+                Application(runtime, tenant_id='alice')
+            policy.write_text(json.dumps(doc))
+            for name in ('admin.token', 'mcp.token', 'mcp_policy.json'):
+                path = runtime / name
+                path.chmod(0o644)
+                with self.subTest(mode=name), self.assertRaisesRegex(ValueError, re.escape(name)):
+                    Application(runtime, tenant_id='alice')
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+                path.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, 'mcp.token'):
+                Application(runtime, tenant_id='alice', mcp_token='synthetic-only-' * 3)
+            with closing(Application(runtime, tenant_id='alice')) as app:
+                self.assertEqual(app.mcp_policy.grants, frozenset({'items:read'}))
+            owner = base / 'owner'
+            with closing(Application(owner, demo=True)) as app:
+                self.assertFalse(app.external_integration_enabled())
+                self.assertEqual(app.mcp_policy.grants, frozenset({'chat'}))
+            (owner / 'admin.token').chmod(0o644)
+            with closing(Application(owner, demo=True)):
+                self.assertEqual(stat.S_IMODE((owner / 'admin.token').stat().st_mode), 0o600)
+
+    def test_saved_model_requires_private_bounded_unambiguous_tenant_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(_bootstrap_tenant(Path(tmp) / 'tenants', 'alice')['runtime_dir'])
+            path = runtime / 'model.json'
+            model = dict(base_url='https://model.example.org/v1', model='synthetic', api_key='example-only')
+            with closing(Application(runtime, tenant_id='alice')) as app:
+                app.save_model_settings(model)
+            valid = path.read_bytes()
+            path.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, 'model.json'):
+                Application(runtime, tenant_id='alice')
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+            path.chmod(0o600)
+            for raw in (valid.ljust(65537),
+                        b'{"model":"duplicate",' + valid[1:],
+                        json.dumps({**model, 'api_key': 'line1\nline2'}).encode()):
+                path.write_bytes(raw)
+                with self.subTest(length=len(raw)), self.assertRaisesRegex(ValueError, 'model.json'):
+                    Application(runtime, tenant_id='alice')
+            path.write_bytes(valid)
+            with closing(Application(runtime, tenant_id='alice')) as app:
+                self.assertEqual(app.agent.base, model['base_url'])
+                for host in ('localhost.', 'localhost.localdomain.', 'private.internal', 'test.local.'):
+                    with self.subTest(host=host), self.assertRaises(ValueError):
+                        app.save_model_settings({**model, 'base_url': 'https://' + host})
+                self.assertEqual(path.read_bytes(), valid)
+
+    def test_ambiguous_database_marker_fails_readonly_preflight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp)
+            path = runtime / 'state.sqlite3'
+            with closing(sqlite3.connect(path)) as db:
+                db.execute('CREATE TABLE meta(key TEXT, value TEXT)')
+                db.executemany("INSERT INTO meta VALUES ('tenant_id', ?)", [('alice',), ('bob',)])
+                db.commit()
+            before = path.read_bytes()
+            for tid in (None, 'alice', 'bob'):
+                with self.subTest(tid=tid), self.assertRaisesRegex(ValueError, '不唯一'):
+                    preflight_state_dir_tenant(runtime, tid)
+            self.assertEqual({p.name for p in runtime.iterdir()}, {'state.sqlite3'})
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_cloud_entry_rejects_ignored_identity_flags_before_opening_owner(self):
+        from ops import cloud_entry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'untouched'
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(os, 'umask'), \
+                    mock.patch.object(cloud_entry, 'Application') as app, mock.patch('sys.stderr'):
+                for command, options in [('serve', ['--tenant-id', 'alice']), ('pair', ['--grants', 'chat']),
+                                         ('mcp-token', ['--tenant-id', 'alice'])]:
+                    with self.subTest(command=command), self.assertRaises(SystemExit):
+                        cloud_entry.main([command, '--state-dir', str(state), *options])
+                app.assert_not_called()
+            self.assertFalse(state.exists())
+
+
+class TestTenantBackupMemberAndDirectoryScope(unittest.TestCase):
+    def test_tenant_restore_accepts_only_runtime_archive_members(self):
+        allowed = ('runtime/admin.token', 'runtime/mcp.token', 'runtime/mcp_policy.json',
+                   'runtime/state.sqlite3', 'runtime/model.json', cloud_backup.MANIFEST_NAME,
+                   'runtime/inbox-files/' + 'a' * 32 + '.bin')
+        for name in allowed:
+            with self.subTest(name=name):
+                self.assertTrue(cloud_backup.is_allowed_archive_member(name, tenant=True))
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            for name in ('wechat/state.json', 'wechat/attachments/' + 'a' * 64 + '.bin',
+                         'runtime/harnesses.json', 'runtime/gemini_api.json', 'runtime/runner.token',
+                         'runtime/metrics.token', 'runtime/fixture-service.token'):
+                with self.subTest(name=name):
+                    self.assertTrue(cloud_backup.is_allowed_archive_member(name))
+                    extractor = cloud_backup._StreamingUstarExtractor(stage, cloud_backup.ArchiveLimits(), tenant=True)
+                    with self.assertRaisesRegex(cloud_backup.ArchiveFormatError, '白名单'):
+                        extractor.feed(cloud_backup._encode_ustar_header(name, 0, 0))
+                    self.assertEqual(list(stage.iterdir()), [])
+
+    def test_owner_pull_and_tenant_backup_refuse_nested_foreign_directory_before_io(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bound = root / 'alice-archive'
+            bound.mkdir(mode=0o700)
+            cloud_backup.atomic_write_private(bound / '.pa-backup-tenant', 'alice\n')
+            nested = bound / 'new-output'
+            with self.assertRaisesRegex(cloud_backup.BackupError, '绑定'):
+                cloud_backup.pull_from_ssh(ssh_host='fixture', remote_dir='/offline-fixture',
+                                           local_backup_dir=nested, local_meta_dir=root / 'meta')
+            runtime = root / 'runtime'
+            runtime.mkdir(mode=0o700)
+            with self.assertRaisesRegex(cloud_backup.BackupError, '绑定'):
+                cloud_backup.run_backup(tenant_id='bob', runtime_dir=runtime, backup_dir=root / 'archive',
+                                        meta_dir=nested, key_file=root / 'unused', update_lock_path=None)
+            self.assertFalse(nested.exists())
+            self.assertEqual({p.name for p in bound.iterdir()}, {'.pa-backup-tenant'})
+            ledger = bound / 'verified_generations.json'
+            with self.assertRaisesRegex(cloud_backup.BackupError, '绑定'):
+                cloud_backup.prune_local_destination(bound, ledger)
+            client = mock.Mock()
+            with self.assertRaisesRegex(cloud_backup.BackupError, '绑定'):
+                cloud_backup.prune_s3_destination(client, ledger, expected_tenant_id='bob')
+            client.list_objects.assert_not_called()
 
 
 if __name__ == '__main__':

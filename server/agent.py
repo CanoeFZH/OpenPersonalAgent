@@ -83,9 +83,13 @@ def validate_model_url(value, *, allow_loopback_http=True):
     if not allow_loopback_http:
         from .net_security import OutboundNetworkError, validate_outbound_url
         try:
-            return validate_outbound_url(value, allow_loopback_http=False, label='模型地址')
+            base = validate_outbound_url(value, allow_loopback_http=False, label='模型地址')
         except OutboundNetworkError as exc:
             raise ValueError(str(exc)) from None
+        host = parsed.hostname.lower().rstrip('.')
+        if host in ('localhost', 'localhost.localdomain') or host.endswith(('.local', '.localhost', '.internal')):
+            raise ValueError('租户模型地址禁止指向回环或内网主机名')
+        return base
     loopback = parsed.hostname == 'localhost'
     try:
         loopback = loopback or ipaddress.ip_address(parsed.hostname).is_loopback

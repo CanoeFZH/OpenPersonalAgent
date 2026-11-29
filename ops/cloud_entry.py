@@ -33,19 +33,22 @@ def main(argv=None):
     parser.add_argument('command', choices=('serve', 'pair', 'metrics-token', 'runner-token', 'mcp-token', 'init-tenant'))
     parser.add_argument('--state-dir', type=Path, default=Path('/data/runtime'))
     parser.add_argument('--tenant-id', default=None, help='仅 init-tenant 使用：要初始化的租户 ID')
-    parser.add_argument('--grants', default='chat', help='仅 init-tenant 使用：逗号分隔的 MCP 授权范围（默认 chat）')
+    parser.add_argument('--grants', help='仅 init-tenant 使用：逗号分隔的 MCP 授权范围（默认 chat）')
     parser.add_argument('--host', default='0.0.0.0')
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--metrics-host', default='0.0.0.0')
     parser.add_argument('--metrics-port', type=int, default=8766)
     args = parser.parse_args(argv)
+    if args.command != 'init-tenant' and (args.tenant_id is not None or args.grants is not None):
+        parser.error('--tenant-id 与 --grants 仅用于 init-tenant；其他命令从容器环境读取租户身份')
     os.umask(0o077)
     tenant_mode, expected_tenant_id = resolve_tenant_runtime_env()
     if args.command == 'init-tenant':
         tid = validate_tenant_id(args.tenant_id or '')
         if tenant_mode and expected_tenant_id != tid:
             parser.exit(1, '待初始化的租户与容器租户身份不匹配。\n')
-        grants = sorted({g.strip() for g in (args.grants or '').split(',') if g.strip()})
+        raw_grants = 'chat' if args.grants is None else args.grants
+        grants = sorted({g.strip() for g in raw_grants.split(',') if g.strip()})
         if not grants or (set(grants) - ALL_GRANTS):
             parser.exit(2, f'未知的 MCP 授权范围：{sorted(set(grants) - ALL_GRANTS)}\n')
         sdir = args.state_dir
@@ -126,6 +129,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         pass
     finally:
+        app.proactive.stop_scheduler()
         if metrics_server is not None:
             metrics_server.shutdown()
             metrics_server.server_close()

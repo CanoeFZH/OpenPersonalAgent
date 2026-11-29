@@ -101,7 +101,7 @@ def _read_runner_token(path):
     return _read_strict_role_token(path, 'runner.token')
 
 
-def _read_optional_service_config(path, limit):
+def _read_optional_service_config(path, limit, *, require_private=False):
     # Only ENOENT means unconfigured. Check both the open descriptor and the bytes
     # actually read, since a regular file can grow between fstat and read.
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
@@ -117,6 +117,8 @@ def _read_optional_service_config(path, limit):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise ValueError(f'{path.name} 必须是大小受限的普通文件')
+        if require_private and stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError(f'{path.name} 权限必须为 0600')
         with open(fd, 'rb', closefd=False) as source:
             raw = source.read(limit + 1)
         if len(raw) > limit:
@@ -316,6 +318,8 @@ class Application:
                     raise ValueError(f'租户模式禁止存在宿主配置文件或令牌：{forbidden_file}')
             if runner_token is not None or metrics_token is not None:
                 raise ValueError('租户模式禁止启用 runner_token 或 metrics_token')
+            if mcp_token is not None:
+                raise ValueError('租户 MCP 凭据必须从运行目录的 mcp.token 加载')
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.chmod(0o700)
         token_path = self.state_dir / 'admin.token'
@@ -344,10 +348,12 @@ class Application:
                 raise ValueError('admin.token 无效，请恢复安全的管理令牌')
         self.metrics_token = None if self.tenant_mode else self._load_metrics_token(metrics_token)
         self.runner_token = None if self.tenant_mode else self._load_runner_token(runner_token)
-        self.mcp_policy = load_mcp_policy(self.state_dir, ignore_env=self.tenant_mode)
+        self.mcp_policy = load_mcp_policy(self.state_dir, tenant_mode=self.tenant_mode)
         if self.tenant_mode and self.mcp_policy.external_model_target != 'default':
             raise ValueError('租户模式仅支持 external_model_target=default')
         self.mcp_token = self._load_mcp_token(mcp_token)
+        if self.tenant_mode and not allow_tenant_bootstrap and self.mcp_token is None:
+            raise ValueError('租户缺少 mcp.token')
         self.metrics = MetricsRegistry('backend')
         self._remote_metrics_lock = threading.Lock()
         self._remote_metrics = {}
@@ -380,18 +386,27 @@ class Application:
         self.model_verified = False
         self._model_revision = 0
         self.model_path = self.state_dir / 'model.json'
-        if self.model_path.is_file():
-            try:
+        try:
+            saved = None
+            if self.tenant_mode:
+                saved = _read_optional_service_config(self.model_path, 65536, require_private=True)
+            elif self.model_path.is_file():
                 saved = json.loads(self.model_path.read_text())
+                if not isinstance(saved, dict):
+                    raise ValueError('模型配置必须为对象')
+            if saved is not None:
                 self.agent.base = validate_model_url(saved['base_url'], allow_loopback_http=not self.tenant_mode)
                 self.agent.model = string(saved['model'], 'model', 160)
                 self.agent.key = string(saved['api_key'], 'api_key', 4096)
+                if self.tenant_mode and any(c in saved['api_key'] for c in '\r\n'):
+                    raise ValueError('API Key 不能包含换行')
                 self.agent.mode = 'model'
                 self.model_verified = saved.get('verified') is True
-                self.model_path.chmod(0o600)
-            except (ValueError, KeyError, TypeError):
-                self.store.close()
-                raise ValueError('本机模型配置文件无效，请检查 model.json')
+                if not self.tenant_mode:
+                    self.model_path.chmod(0o600)
+        except (ValueError, KeyError, TypeError, OSError):
+            self.store.close()
+            raise ValueError('本机模型配置文件无效，请检查 model.json') from None
         self.store.db.execute('CREATE TABLE IF NOT EXISTS devices(token_hash TEXT PRIMARY KEY,created_at TEXT NOT NULL)')
         try:
             for role, token in (

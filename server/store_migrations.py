@@ -616,7 +616,10 @@ def verify_tenant_marker(db, expected_tenant_id, *, allow_bootstrap=False):
     if has_meta:
         if not {'key', 'value'} <= _table_columns(db, 'meta'):
             raise RuntimeError('数据库架构损坏：meta 缺少 key 或 value 字段')
-        row = db.execute("SELECT value FROM meta WHERE key='tenant_id'").fetchone()
+        markers = db.execute("SELECT value FROM meta WHERE key='tenant_id' LIMIT 2").fetchall()
+        if len(markers) > 1:
+            raise PermissionError('数据库的租户标识不唯一')
+        row = markers[0] if markers else None
     if row is not None:
         try:
             actual_tid = validate_tenant_id(row['value'])

@@ -242,7 +242,7 @@ def validate_tenant_model_url(value: str) -> str:
         raise TenantError('模型地址为空、过长或包含非法空白字符')
     try:
         parsed = urlsplit(cleaned)
-        host = (parsed.hostname or '').lower()
+        host = (parsed.hostname or '').lower().rstrip('.')
         port = parsed.port
     except ValueError as exc:
         raise TenantError('模型地址格式无效') from exc
@@ -265,7 +265,8 @@ def validate_tenant_model_url(value: str) -> str:
     else:
         mapped = getattr(ip, 'ipv4_mapped', None)
         check_ip = mapped if mapped is not None else ip
-        if not check_ip.is_global or check_ip.is_private or check_ip.is_loopback or check_ip.is_link_local or check_ip.is_multicast or check_ip.is_reserved:
+        if (not check_ip.is_global or check_ip.is_multicast or check_ip.is_reserved
+                or getattr(check_ip, 'is_site_local', False)):
             raise TenantError('租户模型地址禁止指向私有、回环或链路本地 IP')
     return cleaned.rstrip('/')
 
@@ -395,8 +396,8 @@ def read_regular_file_bounded(path: Path, *, max_bytes: int, label: str, mode: i
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise TenantError(f'{label}必须是普通文件：{path}')
-        if mode is not None and stat.S_IMODE(st.st_mode) != mode:
-            raise TenantError(f'{label}权限须为 {mode:04o}：{path}')
+        if mode is not None and (stat.S_IMODE(st.st_mode) != mode or st.st_nlink != 1):
+            raise TenantError(f'{label}须为独立文件且权限为 {mode:04o}：{path}')
         if st.st_size > max_bytes:
             raise TenantError(f'{label}超过大小限制（{max_bytes} 字节）：{path}')
         with os.fdopen(fd, 'rb') as stream:
@@ -410,8 +411,8 @@ def read_regular_file_bounded(path: Path, *, max_bytes: int, label: str, mode: i
             os.close(fd)
 
 
-def read_strict_token_file(path: Path, label: str) -> str:
-    raw = read_regular_file_bounded(path, max_bytes=4096, label=label)
+def read_strict_token_file(path: Path, label: str, *, mode: int | None = None) -> str:
+    raw = read_regular_file_bounded(path, max_bytes=4096, label=label, mode=mode)
     try:
         tok = raw.decode('utf-8').strip()
     except UnicodeDecodeError as exc:
@@ -486,18 +487,17 @@ def verify_sqlite_tenant_marker(db_path: Path, expected_tenant_id: str) -> dict[
     try:
         with _readonly_runtime_db(db_path) as conn:
             uv = int(conn.execute('PRAGMA user_version').fetchone()[0])
-            row = conn.execute("SELECT value FROM meta WHERE key='tenant_id'").fetchone()
-            owner_row = conn.execute("SELECT value FROM meta WHERE key='owner'").fetchone()
+            tenants = conn.execute("SELECT value FROM meta WHERE key='tenant_id' LIMIT 2").fetchall()
+            owners = conn.execute("SELECT value FROM meta WHERE key='owner' LIMIT 2").fetchall()
     except sqlite3.Error as exc:
         raise TenantError(f'无法校验租户数据库 {db_path}：{exc}') from exc
-    actual_tid = row[0] if row else None
     if uv != 4:
         raise TenantError(f'租户数据库 schema user_version={uv}，期望 4')
-    if not owner_row or owner_row[0] != 'single-local-owner':
+    if owners != [('single-local-owner',)]:
         raise TenantError('租户数据库缺少预期属主标识')
-    if actual_tid != expected_tenant_id:
-        raise TenantError(f'数据库 tenant_id 不匹配：期望 {expected_tenant_id}，实际 {actual_tid or "空"}')
-    return {'user_version': uv, 'tenant_id': actual_tid}
+    if tenants != [(expected_tenant_id,)]:
+        raise TenantError(f'数据库 tenant_id 未唯一绑定到 {expected_tenant_id}')
+    return {'user_version': uv, 'tenant_id': expected_tenant_id}
 
 
 def _read_db_device_hashes(db_path: Path) -> set[str]:
@@ -525,14 +525,20 @@ def _collect_state_dir_credentials(runtime_dir: Path, *, tenant: bool) -> tuple[
     hashes: set[str] = set()
     if runtime_dir.is_symlink() or not runtime_dir.is_dir():
         raise TenantError(f'状态目录无效或为符号链接：{runtime_dir}')
+    if tenant:
+        for name in ('harnesses.json', 'gemini_api.json', 'runner.token', 'metrics.token'):
+            if os.path.lexists(runtime_dir / name):
+                raise TenantError(f'租户运行目录含有主实例配置：{name}')
     for fname in ('admin.token', 'mcp.token', 'runner.token', 'metrics.token'):
         fpath = runtime_dir / fname
         try:
-            tok = read_strict_token_file(fpath, f'{runtime_dir.name}/{fname}')
+            tok = read_strict_token_file(fpath, f'{runtime_dir.name}/{fname}', mode=0o600 if tenant else None)
         except FileNotFoundError:
             if tenant and fname in ('admin.token', 'mcp.token'):
                 raise TenantError(f'租户缺少凭据文件：{fpath}') from None
             continue
+        if tenant and tok in tokens:
+            raise TenantError('租户角色凭据重复')
         tokens.add(tok)
     if not tenant:
         for config, limit in (('harnesses.json', 256 * 1024), ('gemini_api.json', 64 * 1024)):
@@ -561,7 +567,10 @@ def _collect_state_dir_credentials(runtime_dir: Path, *, tenant: bool) -> tuple[
     db_path = runtime_dir / 'state.sqlite3'
     if tenant and not db_path.is_file():
         raise TenantError(f'租户缺少数据库：{db_path}')
-    hashes.update(_read_db_device_hashes(db_path))
+    device_hashes = _read_db_device_hashes(db_path)
+    if tenant and device_hashes & hashes:
+        raise TenantError('租户设备与角色凭据重复')
+    hashes.update(device_hashes)
     return tokens, hashes
 
 
@@ -600,7 +609,7 @@ def validate_roots_disjoint(
 
 @contextmanager
 def tenants_lock(tenants_root: Path):
-    validate_roots_disjoint(tenants_root)
+    validate_roots_disjoint(tenants_root, https_data_dir=DEFAULT_HTTPS_DATA_DIR)
     root = ensure_private_dir(tenants_root, '多租户根目录')
     lock_path = root / '.tenants.lock'
     if os.path.lexists(lock_path) and lock_path.is_symlink():
@@ -624,8 +633,15 @@ def tenants_lock(tenants_root: Path):
 
 
 def _validate_registry_doc(doc: Any) -> dict[str, Any]:
-    if not isinstance(doc, dict) or doc.get('version') != 1:
+    if not isinstance(doc, dict) or type(doc.get('version')) is not int or doc['version'] != 1:
         raise TenantError('registry.json 版本或结构无效')
+    retired = doc.get('retired_token_hashes', {})
+    if not isinstance(retired, dict):
+        raise TenantError('registry.json 的退役凭据记录格式无效')
+    for tid, hashes in retired.items():
+        validate_tenant_id(tid)
+        if not isinstance(hashes, list) or any(not isinstance(h, str) or not HEX64_RE.fullmatch(h) for h in hashes):
+            raise TenantError(f'租户 {tid} 的退役凭据记录格式无效')
     tenants = doc.get('tenants')
     if not isinstance(tenants, dict):
         raise TenantError('registry.json 缺少 tenants 对象')
@@ -638,7 +654,9 @@ def _validate_registry_doc(doc: Any) -> dict[str, Any]:
         status = entry.get('status')
         if status not in ('active', 'suspended'):
             raise TenantError(f'租户 {tid} 状态无效：{status!r}')
-        grants = validate_grants(entry.get('grants'))
+        if not isinstance(entry.get('grants'), list):
+            raise TenantError(f'租户 {tid} 缺少有效的 grants 授权列表')
+        grants = validate_grants(entry['grants'])
         origins_raw = entry.get('allowed_origins', [])
         if not isinstance(origins_raw, list):
             raise TenantError(f'租户 {tid} allowed_origins 无效')
@@ -666,7 +684,10 @@ def _validate_registry_doc(doc: Any) -> dict[str, Any]:
         sched = entry.get('proactive_scheduler', False)
         if type(sched) is not bool:
             raise TenantError(f'租户 {tid} proactive_scheduler 必须为布尔值')
-        revoked = entry.get('revoked_token_hashes', [])
+        model_revision = entry.get('model_revision', 0)
+        if type(model_revision) is not int or model_revision < 0:
+            raise TenantError(f'租户 {tid} model_revision 无效')
+        revoked = entry.get('revoked_token_hashes')
         if not isinstance(revoked, list) or any(not isinstance(h, str) or not HEX64_RE.fullmatch(h) for h in revoked):
             raise TenantError(f'租户 {tid} revoked_token_hashes 格式无效')
         validated[tid] = {
@@ -682,30 +703,30 @@ def _validate_registry_doc(doc: Any) -> dict[str, Any]:
             'cpus': cpus,
             'pids_limit': pids_limit,
             'proactive_scheduler': sched,
+            'model_revision': model_revision,
             'grants': grants,
             'allowed_origins': origins,
             'allow_admin_access': allow_admin,
             'max_concurrency': max_conc,
             'revoked_token_hashes': sorted(set(revoked)),
         }
-    return {'version': 1, 'tenants': validated}
+    return {'version': 1, 'tenants': validated, 'retired_token_hashes': retired}
 
 
 def load_registry(tenants_root: Path) -> dict[str, Any]:
     reg_path = tenants_root / 'registry.json'
     if not os.path.lexists(reg_path):
-        return {'version': 1, 'tenants': {}}
+        return {'version': 1, 'tenants': {}, 'retired_token_hashes': {}}
     raw = read_regular_file_bounded(reg_path, max_bytes=512 * 1024, label='registry.json')
     return _validate_registry_doc(parse_strict_json(raw, 'registry.json'))
 
 
 def save_registry(tenants_root: Path, reg: dict[str, Any]) -> None:
     validated = _validate_registry_doc(reg)
-    atomic_write_private(
-        tenants_root / 'registry.json',
-        json.dumps(validated, ensure_ascii=False, indent=2, sort_keys=True) + '\n',
-        mode=0o600,
-    )
+    raw = (json.dumps(validated, ensure_ascii=False, indent=2, sort_keys=True) + '\n').encode('utf-8')
+    if len(raw) > 512 * 1024:
+        raise TenantError('registry.json 超过 512 KiB 大小限制')
+    atomic_write_private(tenants_root / 'registry.json', raw, mode=0o600)
 
 
 def load_applied(tenants_root: Path) -> dict[str, Any]:
@@ -777,7 +798,7 @@ def _collect_all_forbidden_credentials(
 ) -> tuple[set[str], set[str], bool]:
     """Collect credentials across peers + owner for collision checks."""
     tokens: set[str] = set()
-    hashes: set[str] = set()
+    hashes = {h for retired in reg.get('retired_token_hashes', {}).values() for h in retired}
     # The previous gateway configuration remains live between delete and apply.
     applied = load_applied(tenants_root)
     peer_ids = set(reg['tenants']) | set(applied.get('active_tenants', [])) | set(applied.get('managed_subnets', {}))
@@ -856,21 +877,22 @@ def _registry_policy(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _verify_activation(runtime: Path, entry: dict[str, Any]) -> None:
+def _verify_activation(runtime: Path, entry: dict[str, Any]) -> set[str]:
     tid = entry['id']
     verify_sqlite_tenant_marker(runtime / 'state.sqlite3', tid)
     try:
-        token = read_strict_token_file(runtime / 'mcp.token', 'mcp.token')
-        raw = read_regular_file_bounded(runtime / 'mcp_policy.json', max_bytes=32768, label='mcp_policy.json')
+        _, hashes = _collect_state_dir_credentials(runtime, tenant=True)
+        raw = read_regular_file_bounded(runtime / 'mcp_policy.json', max_bytes=32768, label='mcp_policy.json', mode=0o600)
     except FileNotFoundError as exc:
         raise TenantError(f'租户 {tid} 缺少 MCP 凭据或策略') from exc
-    if sha256_text(token) in entry['revoked_token_hashes']:
+    if hashes.intersection(entry['revoked_token_hashes']):
         raise TenantError(f'租户 {tid} 的 MCP 凭据已吊销，请先轮换令牌')
     policy = parse_strict_json(raw, 'mcp_policy.json')
     expected = _registry_policy(entry)
     if (not isinstance(policy, dict) or type(policy.get('allow_admin_access')) is not bool
             or type(policy.get('max_concurrency')) is not int or policy != expected):
         raise TenantError(f'租户 {tid} 的 MCP 策略与注册表不一致，请先执行 set-policy 同步当前授权')
+    return hashes
 
 
 def _write_policy_file(
@@ -965,6 +987,8 @@ def create_tenant(
             raise TenantError(f'租户 {tid} 已存在')
         tenants_dir = ensure_private_dir(root / 'tenants', '租户集合目录')
         final_tenant_dir = tenants_dir / tid
+        if os.path.lexists(tenants_dir / ('.purging-' + tid)):
+            raise TenantError(f'租户 {tid} 有未完成的 purge，请先重试清理')
         if os.path.lexists(final_tenant_dir):
             raise TenantError(f'租户目录已存在，拒绝覆盖（如需清理请先明确处理）：{final_tenant_dir}')
 
@@ -1060,7 +1084,7 @@ def create_tenant(
             'allowed_origins': origins_clean,
             'allow_admin_access': allow_admin_access,
             'max_concurrency': max_concurrency,
-            'revoked_token_hashes': [],
+            'revoked_token_hashes': reg['retired_token_hashes'].pop(tid, []),
         }
         try:
             save_registry(root, reg)
@@ -1119,7 +1143,7 @@ def set_tenant_model(
                 existing = {}
         prev_base = str(existing.get('base_url') or '').strip().rstrip('/')
         supplied_key = (api_key or '').strip()
-        if prev_base and canon_base != prev_base and not supplied_key:
+        if canon_base != prev_base and not supplied_key:
             raise TenantError('修改模型服务地址时必须重新提供 API Key，避免将旧密钥发送至新地址')
         eff_key = supplied_key or str(existing.get('api_key') or '').strip()
         if not eff_key or len(eff_key) > 4096 or any(c in eff_key for c in '\r\n'):
@@ -1131,9 +1155,11 @@ def set_tenant_model(
             'api_key': eff_key,
             'verified': False,
         }
-        atomic_write_private(mpath, json.dumps(data, ensure_ascii=False) + '\n', mode=0o600)
+        # Persist a non-secret revision so a deferred change is picked up by Compose.
+        entry['model_revision'] += 1
         entry['updated_at'] = utc_now_iso()
         save_registry(root, reg)
+        atomic_write_private(mpath, json.dumps(data, ensure_ascii=False) + '\n', mode=0o600)
 
         if container_id:
             _restart_tenant(container_id, docker_bin=docker_bin)
@@ -1172,19 +1198,12 @@ def set_tenant_policy(
         new_conc = int(max_concurrency) if max_concurrency is not None else entry['max_concurrency']
         if not 1 <= new_conc <= 16:
             raise TenantError('max_concurrency 必须为 1..16 的整数')
-        doc = _write_policy_file(
-            rdir,
-            grants=new_grants,
-            allowed_origins=new_origins,
-            allow_admin_access=new_admin,
-            max_concurrency=new_conc,
-        )
-        entry['grants'] = doc['grants']
-        entry['allowed_origins'] = doc['allowed_origins']
-        entry['allow_admin_access'] = doc['allow_admin_access']
-        entry['max_concurrency'] = doc['max_concurrency']
+        entry.update(grants=new_grants, allowed_origins=new_origins, allow_admin_access=new_admin,
+                     max_concurrency=new_conc)
         entry['updated_at'] = utc_now_iso()
         save_registry(root, reg)
+        doc = _write_policy_file(rdir, grants=new_grants, allowed_origins=new_origins,
+                                 allow_admin_access=new_admin, max_concurrency=new_conc)
 
         if container_id:
             _restart_tenant(container_id, docker_bin=docker_bin)
@@ -1238,6 +1257,42 @@ def _running_tenant_container(tenant_id: str, runtime: Path, *, docker_bin: str)
             or mounts[0].get('Source') != str(runtime.resolve()) or not HEX64_RE.fullmatch(container_id)):
         raise TenantError(f'容器未绑定到目标租户运行目录：{name}')
     return container_id if (info.get('State') or {}).get('Running') is True else None
+
+
+def _verify_live_isolation(entry: dict[str, Any], runtime: Path, *, gateway_name: str, docker_bin: str) -> None:
+    tid = entry['id']
+    name, network = tenant_container_name(tid), tenant_network_name(tid)
+    info = _inspect_resource('container', name, docker_bin=docker_bin) or {}
+    config = info.get('Config') or {}
+    labels = config.get('Labels') or {}
+    host = info.get('HostConfig') or {}
+    mounts = [m for m in info.get('Mounts', ()) if (m.get('Type'), m.get('Destination')) != ('tmpfs', '/tmp')]
+    nets = (info.get('NetworkSettings') or {}).get('Networks') or {}
+    if not (
+        (info.get('State') or {}).get('Running') is True
+        and labels.get('pa.managed_by') == 'pa-tenants' and labels.get('pa.tenant_id') == tid
+        and labels.get('com.docker.compose.project') == DEFAULT_TENANTS_PROJECT
+        and config.get('User') == f"{entry['uid']}:{entry['gid']}" and config.get('Image') == entry['image']
+        and host.get('ReadonlyRootfs') is True and host.get('Privileged') is False
+        and 'ALL' in (host.get('CapDrop') or ()) and not host.get('CapAdd')
+        and any(opt in ('no-new-privileges', 'no-new-privileges:true', 'no-new-privileges=true')
+                for opt in (host.get('SecurityOpt') or ()))
+        and not host.get('PortBindings') and not host.get('PublishAllPorts')
+        and len(mounts) == 1 and mounts[0].get('Type') == 'bind' and mounts[0].get('RW') is True
+        and mounts[0].get('Destination') == '/data/runtime' and mounts[0].get('Source') == str(runtime.resolve())
+        and set(nets) == {network} and tenant_service_name(tid) in (nets[network].get('Aliases') or ())
+    ):
+        raise TenantError(f'运行中的租户容器与登记的隔离配置不符：{name}')
+
+    bridge = _inspect_resource('network', network, docker_bin=docker_bin) or {}
+    labels = bridge.get('Labels') or {}
+    subnets = [item.get('Subnet') for item in (bridge.get('IPAM') or {}).get('Config') or ()]
+    members = {c.get('Name') for c in (bridge.get('Containers') or {}).values()}
+    if not (bridge.get('Driver') == 'bridge' and not bridge.get('EnableIPv6')
+            and labels.get('pa.managed_by') == 'pa-tenants' and labels.get('pa.tenant_id') == tid
+            and labels.get('pa.tenant_network') == 'true' and subnets == [tenant_subnet(entry['subnet_index'])]
+            and name in members and members <= {name, gateway_name}):
+        raise TenantError(f'运行中的租户网桥与登记的隔离配置不符：{network}')
 
 
 def _restart_tenant(container_id: str, *, docker_bin: str) -> None:
@@ -1369,7 +1424,8 @@ def delete_tenant(tenants_root: Path, tenant_id: str) -> dict[str, Any]:
         if tid in applied.get('active_tenants', []) or tenant_network_name(tid) in applied.get('managed_networks', []):
             applied.setdefault('managed_subnets', {})[tid] = reg['tenants'][tid]['subnet_index']
             save_applied(root, applied)
-        del reg['tenants'][tid]
+        entry = reg['tenants'].pop(tid)
+        reg['retired_token_hashes'][tid] = entry['revoked_token_hashes']
         save_registry(root, reg)
         return {
             'ok': True,
@@ -1394,13 +1450,30 @@ def purge_tenant_data(tenants_root: Path, tenant_id: str, *, confirm_tenant_id: 
                 or tenant_container_name(tid) in (applied.get('managed_containers') or [])
                 or tenant_network_name(tid) in (applied.get('managed_networks') or [])):
             raise TenantError(f'租户 {tid} 仍处于已应用状态，请先执行 apply 下线容器后再 purge')
-        tdir = root / 'tenants' / tid
+        tdir = tenant_runtime_dir(root, tid).parent
+        retiring = tdir.with_name('.purging-' + tid)
+        if os.path.lexists(retiring):
+            if retiring.is_symlink() or not retiring.is_dir() or os.path.lexists(tdir) or tid not in reg['retired_token_hashes']:
+                raise TenantError(f'未完成的租户清理目录与登记状态不匹配：{retiring}')
+            shutil.rmtree(retiring)
+            _fsync_dir(tdir.parent)
+            return {'ok': True, 'tenant_id': tid, 'purged': True}
         if not os.path.lexists(tdir):
             return {'ok': True, 'tenant_id': tid, 'purged': False, 'reason': 'already_absent'}
         if tdir.is_symlink():
             raise TenantError(f'拒绝删除符号链接：{tdir}')
-        shutil.rmtree(tdir)
-        _fsync_dir(root / 'tenants')
+        # Preserve credential revocation across an explicit purge and later ID reuse.
+        runtime = tenant_runtime_dir(root, tid)
+        verify_sqlite_tenant_marker(runtime / 'state.sqlite3', tid)
+        _, hashes = _collect_state_dir_credentials(runtime, tenant=True)
+        retired = reg['retired_token_hashes']
+        hashes.update(retired.get(tid, ()))
+        retired[tid] = sorted(hashes)
+        save_registry(root, reg)
+        os.rename(tdir, retiring)
+        _fsync_dir(tdir.parent)
+        shutil.rmtree(retiring)
+        _fsync_dir(tdir.parent)
         return {'ok': True, 'tenant_id': tid, 'purged': True}
 
 
@@ -1483,6 +1556,9 @@ def render_caddyfile(active_tenants: list[dict[str, Any]], *, admin_socket: str 
         '\t\tmax_size 12MB',
         '\t}',
         '',
+    ]
+    # A Caddy route preserves literal handler order across matcher types.
+    handlers = [
         '\t# Pre-normalization raw-URI guard BEFORE any tenant or owner dispatch.',
         '\t@bad_uri expression `{http.request.orig_uri}.matches("' + RAW_URI_BAD_REGEX.replace('\\', '\\\\') + '")`',
         '\thandle @bad_uri {',
@@ -1496,7 +1572,7 @@ def render_caddyfile(active_tenants: list[dict[str, Any]], *, admin_socket: str 
         tid = validate_tenant_id(entry['id'])
         safe = tid.replace('-', '_')
         svc = tenant_service_name(tid)
-        lines.extend([
+        handlers.extend([
             f'\t@tenant_{safe} expression `{{http.request.orig_uri}}.startsWith("/t/{tid}/")`',
             f'\thandle @tenant_{safe} {{',
             f'\t\turi strip_prefix /t/{tid}',
@@ -1533,7 +1609,7 @@ def render_caddyfile(active_tenants: list[dict[str, Any]], *, admin_socket: str 
         ])
 
     owner_blocked_str = ' '.join(OWNER_BLOCKED_PATHS)
-    lines.extend([
+    handlers.extend([
         '\t# Terminal catch-all for bare, unknown, suspended, or mixed-case /t namespace BEFORE owner routes.',
         '\t@unknown_tenant expression `{http.request.orig_uri}.matches("' + UNKNOWN_TENANT_REGEX.replace('\\', '\\\\') + '")`',
         '\thandle @unknown_tenant {',
@@ -1558,9 +1634,10 @@ def render_caddyfile(active_tenants: list[dict[str, Any]], *, admin_socket: str 
         '\thandle {',
         '\t\trespond "Not Found" 404',
         '\t}',
-        '}',
-        '',
     ])
+    lines.append('\troute {')
+    lines.extend('\t' + line if line else '' for line in handlers)
+    lines.extend(['\t}', '}', ''])
     return '\n'.join(lines)
 
 
@@ -1623,6 +1700,7 @@ def render_tenants_compose(tenants_root: Path, active_tenants: list[dict[str, An
             'labels': {
                 'pa.managed_by': 'pa-tenants',
                 'pa.tenant_id': tid,
+                **({'pa.model_revision': str(entry['model_revision'])} if entry.get('model_revision') else {}),
                 # The backend loads these settings at startup. Let Compose detect deferred changes.
                 'pa.access_revision': sha256_text(json.dumps(
                     [_registry_policy(entry), entry['revoked_token_hashes']], sort_keys=True,
@@ -1790,7 +1868,7 @@ def _inspect_resource(kind: str, name: str, *, docker_bin: str) -> dict[str, Any
 
 def _validate_gateway_model(
     raw: str, *, generated_dir: Path, data_dir: Path, domain: str, owner_network: str,
-    active_ids: list[str], caddy_image: str, gateway_container: str,
+    active_ids: list[str], caddy_image: str, gateway_container: str, base_caddyfile: Path,
 ) -> dict[str, Any]:
     """Check Compose's resolved JSON, including interpolated values and merged lists."""
     model = parse_strict_json(raw.encode(), 'HTTPS Compose')
@@ -1798,6 +1876,7 @@ def _validate_gateway_model(
     expected_nets.update({'net_' + tid.replace('-', '_'): tenant_network_name(tid) for tid in active_ids})
     required_mounts = {
         '/etc/caddy/generated': (generated_dir, True),
+        '/etc/caddy/Caddyfile': (base_caddyfile, True),
         '/data': (data_dir / 'caddy-data', False),
         '/config': (data_dir / 'caddy-config', False),
     }
@@ -1808,12 +1887,12 @@ def _validate_gateway_model(
         ports = [(str(p['published']), p['target'], p.get('protocol', 'tcp')) for p in gw['ports']]
         definitions = model['networks']
         valid = (
-            (gw.get('container_name') or model['name'] + '-https-gateway-1') == gateway_container
+            model['name'] == DEFAULT_HTTPS_PROJECT and set(model['services']) == {'https-gateway'}
+            and (gw.get('container_name') or model['name'] + '-https-gateway-1') == gateway_container
             and gw['image'] == caddy_image
             and gw['command'] == ['caddy', 'run', '--config', '/etc/caddy/generated/Caddyfile', '--adapter', 'caddyfile']
             and gw['environment']['PA_PUBLIC_DOMAIN'] == domain
-            and len(volumes) == len(mounts)
-            and not any(target.startswith('/etc/caddy/generated/') for target in mounts)
+            and len(volumes) == len(mounts) and mounts.keys() == required_mounts.keys()
             and all(mounts[target]['type'] == 'bind' and Path(mounts[target]['source']).resolve() == source.resolve()
                     and mounts[target].get('read_only', False) is read_only
                     for target, (source, read_only) in required_mounts.items())
@@ -1922,6 +2001,7 @@ def apply_tenants(
     tenants_root: Path,
     *,
     https_env_file: Path | None = None,
+    owner_state_dir: Path | None = None,
     base_https_compose: Path | None = None,
     owner_network: str | None = None,
     gateway_container: str = 'personal-agent-https-https-gateway-1',
@@ -1935,43 +2015,56 @@ def apply_tenants(
         raise TenantError(f'缺少基础 HTTPS Compose 文件：{base_compose}')
     validate_docker_name(gateway_container, 'HTTPS 网关容器名')
 
+    # Validate operator paths before the lock can create files or change permissions.
+    env_path = Path(https_env_file).expanduser() if https_env_file else (DEFAULT_HTTPS_DATA_DIR / 'https.env')
+    if not env_path.is_file():
+        raise TenantError(f'缺少 HTTPS 配置文件：{env_path}（请通过 --https-env 指定）')
+    env_vals = parse_env_file(env_path)
+    domain = validate_domain(env_vals.get('PA_PUBLIC_DOMAIN', ''))
+    data_dir = Path(env_vals.get('PA_DATA_DIR', '')).expanduser()
+    if not data_dir.is_absolute():
+        raise TenantError('https.env 的 PA_DATA_DIR 必须是绝对路径')
+    validate_roots_disjoint(tenants_root, owner_state_dir=owner_state_dir, https_data_dir=data_dir)
+
     with tenants_lock(tenants_root) as root:
         reg = load_registry(root)
         applied = load_applied(root)
         active = sorted((t for t in reg['tenants'].values() if t['status'] == 'active'), key=lambda x: x['id'])
         active_ids = [t['id'] for t in active]
-        for t in active:
-            _verify_activation(tenant_runtime_dir(root, t['id']), t)
-
-        # Resolve HTTPS env file and effective domain + owner network
-        env_path = Path(https_env_file).expanduser() if https_env_file else (DEFAULT_HTTPS_DATA_DIR / 'https.env')
-        if not env_path.is_file():
-            raise TenantError(f'缺少 HTTPS 配置文件：{env_path}（请通过 --https-env 指定）')
-        env_vals = parse_env_file(env_path)
-        domain = validate_domain(env_vals.get('PA_PUBLIC_DOMAIN', ''))
-        eff_owner_net = owner_network or env_vals.get('OPA_DOCKER_NETWORK') or DEFAULT_OWNER_NETWORK
+        unavailable = {h for entry in reg['tenants'].values() for h in entry['revoked_token_hashes']}
+        unavailable.update(h for hashes in reg['retired_token_hashes'].values() for h in hashes)
+        if active:
+            owner_rt = _resolve_owner_runtime_dir(owner_state_dir or data_dir)
+            _, owner_hashes = _collect_state_dir_credentials(owner_rt, tenant=False)
+            unavailable.update(owner_hashes)
+        for entry in active:
+            credentials = _verify_activation(tenant_runtime_dir(root, entry['id']), entry)
+            if unavailable & credentials:
+                raise TenantError(f"租户 {entry['id']} 的凭据与主实例、其他租户或吊销记录冲突")
+            unavailable.update(credentials)
+        eff_owner_net = (
+            owner_network
+            or env_vals.get('PA_DOCKER_NETWORK')
+            or env_vals.get('OPA_DOCKER_NETWORK')
+            or DEFAULT_OWNER_NETWORK
+        )
         validate_docker_name(eff_owner_net, '主实例 Docker 网络名')
 
-        # Auto-detect running gateway owner network if present and owner_network wasn't forced
-        gw_info = _inspect_resource('container', gateway_container, docker_bin=docker_bin)
-        if not owner_network and not env_vals.get('OPA_DOCKER_NETWORK') and gw_info:
-            gw_nets = (gw_info.get('NetworkSettings') or {}).get('Networks') or {}
-            candidates = [name for name in gw_nets if not name.startswith('pa-tenant-net-')]
-            if len(candidates) > 1:
-                raise TenantError('网关有多个非租户网络，请使用 --owner-network 指定主实例网络')
-            if candidates:
-                eff_owner_net = candidates[0]
         if eff_owner_net.startswith('pa-tenant-net-'):
             raise TenantError('主实例网络不能使用租户网络')
-        data_dir = Path(env_vals.get('PA_DATA_DIR', '')).expanduser()
-        if not data_dir.is_absolute():
-            raise TenantError('https.env 的 PA_DATA_DIR 必须是绝对路径')
-        validate_roots_disjoint(root, https_data_dir=data_dir)
 
         running_ids = {tid for tid in active_ids if _container_running(tenant_container_name(tid), docker_bin=docker_bin)}
         admission = None
         if not skip_admission_check:
             admission = check_admission_headroom(root, active, running_tenant_ids=running_ids)
+
+        # Offline bootstrap can record a local tag. Pin it before the first deployment.
+        pinned_new_image = False
+        for entry in active:
+            pinned = _resolve_pinned_image(entry['image'], docker_bin=docker_bin)
+            if pinned != entry['image']:
+                entry['image'] = pinned
+                pinned_new_image = True
 
         # Render candidate files into staging-validated generated directory
         gen_dir = ensure_private_dir(root / 'generated', '生成配置目录', mode=0o755)
@@ -1993,14 +2086,23 @@ def apply_tenants(
         atomic_write_private(gen_dir / 'compose.https.tenants.yaml', https_override_text, mode=0o600)
 
         # Validate merged HTTPS Compose model before touching gateway
-        https_compose = [docker_bin, 'compose', '-f', str(base_compose), '-f', str(gen_dir / 'compose.https.tenants.yaml'),
+        https_compose = [docker_bin, 'compose', '-p', DEFAULT_HTTPS_PROJECT,
+                         '-f', str(base_compose), '-f', str(gen_dir / 'compose.https.tenants.yaml'),
                          '--env-file', str(env_path)]
         result = _run_cmd(https_compose + ['config', '--format', 'json'], timeout=30.0)
         gateway = _validate_gateway_model(
             result.stdout, generated_dir=gen_dir, data_dir=data_dir, domain=domain,
             owner_network=eff_owner_net, active_ids=active_ids, caddy_image=caddy_image,
-            gateway_container=gateway_container,
+            gateway_container=gateway_container, base_caddyfile=base_compose.parent / 'Caddyfile',
         )
+        gw_info = _inspect_resource('container', gateway_container, docker_bin=docker_bin)
+        if gw_info is not None:
+            labels = (gw_info.get('Config') or {}).get('Labels') or {}
+            if (labels.get('com.docker.compose.project') != DEFAULT_HTTPS_PROJECT
+                    or labels.get('com.docker.compose.service') != 'https-gateway'):
+                raise TenantError('现有 HTTPS 网关容器与指定的 Compose 项目或服务不匹配')
+        if pinned_new_image:
+            save_registry(root, reg)
         inputs = [gateway, gateway_container, eff_owner_net, caddy_text, tenants_compose_text]
         digest = sha256_text(json.dumps(inputs, sort_keys=True))
         generation = int(applied.get('generation') or 0)
@@ -2030,7 +2132,10 @@ def apply_tenants(
                 ],
                 timeout=120.0,
             )
-            for tid in active_ids:
+            for entry in active:
+                tid = entry['id']
+                _verify_live_isolation(entry, tenant_runtime_dir(root, tid),
+                                       gateway_name=gateway_container, docker_bin=docker_bin)
                 _wait_container_health(tenant_container_name(tid), docker_bin=docker_bin)
 
         # A live reload reads a staged file. Until Caddy accepts it, a restart must
@@ -2252,6 +2357,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    validate_roots_disjoint(args.tenants_dir, owner_state_dir=args.owner_state_dir, https_data_dir=DEFAULT_HTTPS_DATA_DIR)
     if args.command == 'create':
         grants = validate_grants(args.grants, preset=args.preset)
         res = create_tenant(
@@ -2317,6 +2423,7 @@ def main(argv: list[str] | None = None) -> int:
         res = apply_tenants(
             args.tenants_dir,
             https_env_file=args.https_env,
+            owner_state_dir=args.owner_state_dir,
             base_https_compose=args.base_https_compose,
             owner_network=args.owner_network,
             gateway_container=args.gateway_container,
