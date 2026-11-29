@@ -26,6 +26,7 @@ from .agent import Agent, ModelError, _public_chat_result, public_item, validate
 from .gemini_api_client import GeminiAPIClient
 from .store import Store, UNSET, iso, now_iso, string, strings, uid
 from .inbox import Inbox
+from .service_tokens import read_service_token
 from .harnesses import Harnesses, HarnessError, PUBLIC_HEALTH_REASONS, TARGETS
 from . import memory as personal
 from .proactive_commands import normalize_action_id
@@ -34,6 +35,8 @@ from .watch_radar import WatchRadarEngine
 from .web_access import WebAccess
 from .wechat_media import WechatMedia
 from .im_gateway import IMGateway
+from .mcp_server import MAX_MCP_BODY, McpServer, load_mcp_policy, parse_config_json
+from .grokbot_compat import GrokBotCompatHandler, MAX_COMPAT_BODY
 from .media_payload import MAX_MEDIA_BODY
 from .telemetry import (
     MetricsRegistry,
@@ -58,27 +61,99 @@ class ForbiddenError(Exception):
     """Raised when an authenticated principal lacks permission for a route or lease."""
 
 
-def _validate_runner_token(token):
-    if len(token) < 32 or not token.isascii() or not token.isprintable() or ' ' in token:
-        raise ValueError('runner.token 无效，至少需要 32 个非空白 ASCII 字符')
+def _validate_role_token(token, name):
+    if len(token) < 32 or not token.isascii() or not token.isprintable() or any(ch.isspace() for ch in token):
+        raise ValueError(f'{name} 无效，至少需要 32 个非空白 ASCII 字符')
     return token
 
 
-def _read_runner_token(path):
+def _validate_runner_token(token):
+    return _validate_role_token(token, 'runner.token')
+
+
+def _read_strict_role_token(path, name):
     if path.is_symlink():
-        raise ValueError('runner.token 不能是符号链接')
+        raise ValueError(f'{name} 不能是符号链接')
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
     except FileNotFoundError:
         return None
     try:
-        mode = os.fstat(fd).st_mode
-        if not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o600:
-            raise ValueError('runner.token 必须是权限为 0600 的普通文件')
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 4096:
+            raise ValueError(f'{name} 必须是权限为 0600 且不超过 4 KiB 的普通文件')
         with open(fd, encoding='utf-8', closefd=False) as source:
-            return _validate_runner_token(source.read().strip())
+            raw = source.read(4097)
+        if len(raw) > 4096:
+            raise ValueError(f'{name} 超过 4 KiB 上限')
+        return _validate_role_token(raw.strip(), name)
     finally:
         os.close(fd)
+
+
+def _read_runner_token(path):
+    return _read_strict_role_token(path, 'runner.token')
+
+
+def _read_optional_service_config(path, limit):
+    # Only ENOENT means unconfigured. Check both the open descriptor and the bytes
+    # actually read, since a regular file can grow between fstat and read.
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        if path.is_symlink():
+            raise ValueError(f'{path.name} 不能是符号链接')
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(f'{path.name} 无法安全打开') from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError(f'{path.name} 必须是大小受限的普通文件')
+        with open(fd, 'rb', closefd=False) as source:
+            raw = source.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError(f'{path.name} 超过大小上限')
+        doc = parse_config_json(raw)
+        if not isinstance(doc, dict):
+            raise ValueError('expected object')
+        return doc
+    except (ValueError, OSError, RecursionError) as exc:
+        raise ValueError(f'{path.name} 配置文件无效或不可读') from exc
+    finally:
+        os.close(fd)
+
+
+def _referenced_service_tokens(state_dir, role_file):
+    directory = Path(state_dir).resolve()
+    harnesses = _read_optional_service_config(directory / 'harnesses.json', 256 * 1024)
+    gemini = _read_optional_service_config(directory / 'gemini_api.json', 64 * 1024)
+    specs = []
+    if harnesses is not None:
+        targets = harnesses.get('targets')
+        if not isinstance(targets, dict):
+            raise ValueError('harnesses.json 的 targets 必须为对象')
+        specs.extend(targets.values())
+    if gemini is not None:
+        specs.append(gemini)
+    tokens = set()
+    for spec in specs:
+        if not isinstance(spec, dict) or not isinstance(spec.get('token_file'), str):
+            raise ValueError('服务配置缺少有效的 token_file')
+        name = spec['token_file']
+        if role_file == 'mcp.token' and Path(name.strip()).name.casefold() == 'mcp.token':
+            raise ValueError(
+                '迁移冲突：harnesses.json 或 gemini_api.json 正在将 mcp.token 用作外部服务令牌；'
+                '请先将其改名（如 custom-harness.token）后再启用 MCP 角色令牌。'
+            )
+        try:
+            tokens.add(read_service_token(directory, name))
+        except FileNotFoundError:
+            continue  # The operator may provision the credential after registering the service.
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ValueError('服务令牌文件无效、无法安全读取或与角色令牌冲突') from exc
+    return tokens
 
 
 def _paired_device_uses_token(state_dir, token):
@@ -93,49 +168,65 @@ def _paired_device_uses_token(state_dir, token):
         return bool(db.execute('SELECT 1 FROM devices WHERE token_hash=?', (digest(token),)).fetchone())
 
 
-def provision_runner_token(state_dir):
-    """Provision only runtime/runner.token, without creating or migrating a database."""
+def _collect_other_tokens(state_dir, exclude_name):
     sdir = Path(state_dir)
-    if sdir.is_symlink() or not sdir.is_dir():
-        raise ValueError('state_dir 不存在或为符号链接')
-    sdir.chmod(0o700)
-    other_tokens = set()
-    for name in ('admin.token', 'metrics.token'):
+    others = set()
+    for name in ('admin.token', 'metrics.token', 'runner.token', 'mcp.token'):
+        if name == exclude_name:
+            continue
         path = sdir / name
         if path.is_symlink():
             raise ValueError(f'{name} 不能是符号链接')
         if path.exists():
             if not path.is_file():
                 raise ValueError(f'{name} 必须是普通文件')
-            other_tokens.add(path.read_text(encoding='utf-8').strip())
+            others.add(path.read_text(encoding='utf-8').strip())
+    others.update(_referenced_service_tokens(sdir, exclude_name))
+    return others
 
-    rpath = sdir / 'runner.token'
+
+def _provision_scoped_role_token(state_dir, filename):
+    sdir = Path(state_dir)
+    if sdir.is_symlink() or not sdir.is_dir():
+        raise ValueError('state_dir 不存在或为符号链接')
+    sdir.chmod(0o700)
+    other_tokens = _collect_other_tokens(sdir, filename)
+    tpath = sdir / filename
     for _ in range(8):
-        existing = _read_runner_token(rpath)
+        existing = _read_strict_role_token(tpath, filename)
         if existing is not None:
             if existing in other_tokens or _paired_device_uses_token(sdir, existing):
-                raise ValueError('现有 runner.token 与管理、监控或已配对设备令牌冲突')
-            return rpath, existing, False
-
+                raise ValueError(f'现有 {filename} 与其他角色、服务或已配对设备令牌冲突')
+            return tpath, existing, False
         candidate = secrets.token_urlsafe(32)
         if candidate in other_tokens or _paired_device_uses_token(sdir, candidate):
             continue
-        with tempfile.NamedTemporaryFile(dir=sdir, prefix='.runner-token-', mode='w', encoding='utf-8') as tmp:
+        with tempfile.NamedTemporaryFile(dir=sdir, prefix=f'.{filename}-', mode='w', encoding='utf-8') as tmp:
             os.fchmod(tmp.fileno(), 0o600)
             tmp.write(candidate + '\n')
             tmp.flush()
             os.fsync(tmp.fileno())
             try:
-                os.link(tmp.name, rpath)
+                os.link(tmp.name, tpath)
             except FileExistsError:
                 continue
-            return rpath, candidate, True
-    raise RuntimeError('无法生成唯一 runner.token')
+            return tpath, candidate, True
+    raise RuntimeError(f'无法生成唯一 {filename}')
+
+
+def provision_runner_token(state_dir):
+    """Provision only runtime/runner.token, without creating or migrating a database."""
+    return _provision_scoped_role_token(state_dir, 'runner.token')
+
+
+def provision_mcp_token(state_dir):
+    """Provision only runtime/mcp.token, without creating or migrating a database."""
+    return _provision_scoped_role_token(state_dir, 'mcp.token')
 
 
 class Application:
     def __init__(self, state_dir, demo=False, now=None, *, media_target='deepseekharness-local',
-                 metrics_token=None, runner_token=None, proxy_metrics=None):
+                 metrics_token=None, runner_token=None, mcp_token=None, proxy_metrics=None):
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.chmod(0o700)
@@ -153,6 +244,8 @@ class Application:
             raise ValueError('admin.token 无效，请恢复安全的管理令牌')
         self.metrics_token = self._load_metrics_token(metrics_token)
         self.runner_token = self._load_runner_token(runner_token)
+        self.mcp_policy = load_mcp_policy(self.state_dir)
+        self.mcp_token = self._load_mcp_token(mcp_token)
         self.metrics = MetricsRegistry('backend')
         self._remote_metrics_lock = threading.Lock()
         self._remote_metrics = {}
@@ -190,12 +283,18 @@ class Application:
                 raise ValueError('本机模型配置文件无效，请检查 model.json')
         self.store.db.execute('CREATE TABLE IF NOT EXISTS devices(token_hash TEXT PRIMARY KEY,created_at TEXT NOT NULL)')
         try:
-            for role, token in (('admin', self.admin_token), ('metrics', self.metrics_token), ('runner', self.runner_token)):
+            for role, token in (
+                ('admin', self.admin_token),
+                ('metrics', self.metrics_token),
+                ('runner', self.runner_token),
+                ('mcp', self.mcp_token),
+            ):
                 if token:
                     self._reject_paired_token(role, token)
         except ValueError:
             self.store.close()
             raise
+        self.agent.configure_external_concurrency(self.mcp_policy.max_concurrency)
         self.inbox = Inbox(self)
         self.agent.inbox = self.inbox
         self.wechat_media = WechatMedia(
@@ -204,6 +303,8 @@ class Application:
         )
         self.agent.wechat_media = self.wechat_media
         self.im_gateway = IMGateway(self)
+        self.mcp_server = McpServer(self, server_version=VERSION)
+        self.grokbot_compat = GrokBotCompatHandler(self)
         self.proactive = ProactiveEngine(
             self.store,
             agent=self.agent,
@@ -238,8 +339,8 @@ class Application:
             tok = path.read_text().strip()
         if len(tok) < 32:
             raise ValueError('metrics.token 无效，至少需要 32 个字符')
-        if tok == self.admin_token or tok == getattr(self, 'runner_token', None):
-            raise ValueError('metrics.token 必须独立于 admin.token 与 runner.token')
+        if tok in (self.admin_token, getattr(self, 'runner_token', None), getattr(self, 'mcp_token', None)):
+            raise ValueError('metrics.token 必须独立于 admin.token、runner.token 与 mcp.token')
         return tok
 
     def _reject_paired_token(self, role, token):
@@ -259,7 +360,6 @@ class Application:
         else:
             with os.fdopen(fd, 'w') as stream:
                 stream.write(secrets.token_urlsafe(32))
-        path.chmod(0o600)
         token = self._load_metrics_token()
         self._reject_paired_token('metrics', token)
         self.metrics_token = token
@@ -276,6 +376,8 @@ class Application:
             raise ValueError('runner.token 不能与 admin.token 相同')
         if self.metrics_token and hmac.compare_digest(tok, self.metrics_token):
             raise ValueError('runner.token 不能与 metrics.token 相同')
+        if getattr(self, 'mcp_token', None) and hmac.compare_digest(tok, self.mcp_token):
+            raise ValueError('runner.token 不能与 mcp.token 相同')
         return tok
 
     def ensure_runner_token(self):
@@ -284,6 +386,37 @@ class Application:
         _, tok, _ = provision_runner_token(self.state_dir)
         self.runner_token = self._load_runner_token(tok)
         return self.runner_token
+
+    def _load_mcp_token(self, explicit=None):
+        path = self.state_dir / 'mcp.token'
+        if explicit is None and not os.path.lexists(path):
+            return None
+        service_tokens = _referenced_service_tokens(self.state_dir, 'mcp.token')
+        if explicit is not None:
+            tok = _validate_role_token(str(explicit).strip(), 'mcp.token')
+        else:
+            tok = _read_strict_role_token(path, 'mcp.token')
+            if tok is None:
+                return None
+        if hmac.compare_digest(tok, self.admin_token):
+            raise ValueError('mcp.token 不能与 admin.token 相同')
+        if self.metrics_token and hmac.compare_digest(tok, self.metrics_token):
+            raise ValueError('mcp.token 不能与 metrics.token 相同')
+        if self.runner_token and hmac.compare_digest(tok, self.runner_token):
+            raise ValueError('mcp.token 不能与 runner.token 相同')
+        if tok in service_tokens:
+            raise ValueError('mcp.token 不能与服务令牌使用相同凭据')
+        return tok
+
+    def ensure_mcp_token(self):
+        if self.mcp_token:
+            return self.mcp_token
+        _, tok, _ = provision_mcp_token(self.state_dir)
+        self.mcp_token = self._load_mcp_token(tok)
+        return self.mcp_token
+
+    def external_integration_enabled(self):
+        return bool(self.mcp_token or self.mcp_policy.allow_admin_access)
 
     def _clear_status_cache(self):
         with self._status_cache_lock:
@@ -419,6 +552,8 @@ class Application:
             return 'admin'
         if self.runner_token and hmac.compare_digest(token, self.runner_token):
             return 'runner'
+        if self.mcp_token and hmac.compare_digest(token, self.mcp_token):
+            return 'mcp'
         with self.store.read_connection() as conn:
             if conn.execute('SELECT 1 FROM devices WHERE token_hash=?', (digest(token),)).fetchone():
                 return 'device'
@@ -433,6 +568,15 @@ class Application:
             and hmac.compare_digest(header[7:], self.runner_token)
         )
 
+    def is_mcp_header(self, header):
+        return bool(
+            self.mcp_token
+            and isinstance(header, str)
+            and header.startswith('Bearer ')
+            and header.isascii()
+            and hmac.compare_digest(header[7:], self.mcp_token)
+        )
+
     def authenticate_metrics(self, header):
         if not header.startswith('Bearer '):
             raise PermissionError('需要监控访问令牌')
@@ -443,6 +587,8 @@ class Application:
             return 'metrics'
         if self.runner_token and hmac.compare_digest(token, self.runner_token):
             return 'runner'
+        if self.mcp_token and hmac.compare_digest(token, self.mcp_token):
+            return 'mcp'
         with self.store.read_connection() as conn:
             if conn.execute('SELECT 1 FROM devices WHERE token_hash=?', (digest(token),)).fetchone():
                 return 'device'
@@ -952,15 +1098,51 @@ class Handler(BaseHTTPRequestHandler):
     def parse_request(self):
         if not super().parse_request():
             return False
-        if self.command not in ('GET', 'POST', 'DELETE') and self.server.app.is_runner_header(
-                self.headers.get('Authorization', '')):
-            self.json_response(403, {'error': {'code': 'forbidden', 'message': 'runner 令牌无权使用该方法'}})
+        auth_headers = self.headers.get_all('Authorization') or []
+        if len(auth_headers) > 1:
+            self.json_response(401, {'error': {'code': 'unauthorized', 'message': '不允许重复的 Authorization 请求头'}})
             return False
+        auth_header = auth_headers[0] if auth_headers else ''
+        if self.command not in ('GET', 'POST', 'DELETE'):
+            if self.server.app.is_runner_header(auth_header):
+                self.json_response(403, {'error': {'code': 'forbidden', 'message': 'runner 令牌无权使用该方法'}})
+                return False
+            if self.server.app.is_mcp_header(auth_header):
+                self.json_response(403, {'error': {'code': 'forbidden', 'message': 'mcp 令牌无权使用该方法'}})
+                return False
         return True
 
     def log_message(self, format, *args):
         # Do not log paths containing IDs, Authorization headers, messages, or pairing codes.
         pass
+
+    def raw_response(self, status, headers, data):
+        self._last_status = status
+        payload = data or b''
+        self.send_response(status)
+        for key, val in (headers or {}).items():
+            self.send_header(key, val)
+        self.send_header('Content-Length', str(len(payload)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.end_headers()
+        if self.command != 'HEAD' and payload:
+            self.wfile.write(payload)
+
+    def raw_body(self, limit):
+        if self.headers.get_all('Transfer-Encoding'):
+            raise ValueError('不支持分块请求')
+        sizes = self.headers.get_all('Content-Length', [])
+        size = sizes[0] if sizes else '0'
+        if len(sizes) > 1 or not size.isascii() or not size.isdecimal():
+            raise ValueError('请求长度无效')
+        length = int(size)
+        if length > limit:
+            raise OverflowError(f'请求体超过 {limit} 字节上限')
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError('请求体不完整')
+        return raw
 
     def json_response(self, status, value):
         self._last_status = status
@@ -1029,11 +1211,14 @@ class Handler(BaseHTTPRequestHandler):
         parsed_url = urlparse(self.path)
         path = parsed_url.path
         query = parse_qs(parsed_url.query)
-        auth_header = self.headers.get('Authorization', '')
+        auth_headers = self.headers.get_all('Authorization') or []
+        if len(auth_headers) > 1:
+            raise PermissionError('不允许重复的 Authorization 请求头')
+        auth_header = auth_headers[0] if auth_headers else ''
+        raw_path = self.requestline.split()[1].partition('?')[0]
         if app.is_runner_header(auth_header):
             # BaseHTTPRequestHandler collapses leading slashes and urlparse strips path params.
             # Validate the raw request target BEFORE reading body or touching DB.
-            raw_path = self.requestline.split()[1].partition('?')[0]
             runner_ok = (
                 (self.command == 'GET' and raw_path in ('/health', '/api/settings/feature-dev'))
                 or (self.command == 'GET' and re.fullmatch(
@@ -1050,6 +1235,14 @@ class Handler(BaseHTTPRequestHandler):
             )
             if not runner_ok:
                 raise ForbiddenError('runner 令牌无权访问该接口')
+        if app.is_mcp_header(auth_header):
+            mcp_ok = (
+                (self.command in ('GET', 'POST', 'DELETE') and raw_path == '/api/v1/mcp')
+                or (self.command == 'GET' and raw_path == '/api/v1/grokbot/models')
+                or (self.command == 'POST' and raw_path == '/api/v1/grokbot/chat/completions')
+            )
+            if not mcp_ok:
+                raise ForbiddenError('mcp 令牌无权访问该接口')
         if self.command == 'GET' and path == '/health':
             self.json_response(200, app.health()); return
         if self.command == 'GET' and self.static(path):
@@ -1058,6 +1251,77 @@ class Handler(BaseHTTPRequestHandler):
             payload = self.body()
             self.json_response(200, app.pair(payload.get('code'))); return
         role = app.authenticate(auth_header)
+
+        # Scoped external MCP & GrokBot custom-backend endpoints (explicit activation + strict RBAC)
+        if path in ('/api/v1/mcp', '/api/v1/grokbot/models', '/api/v1/grokbot/chat/completions'):
+            if not app.external_integration_enabled():
+                self.json_response(404, {'error': {'code': 'not_found', 'message': '外部 MCP / GrokBot 接入尚未启用'}}); return
+            if role == 'admin' and not app.mcp_policy.allow_admin_access:
+                raise ForbiddenError('管理员访问外部 MCP / GrokBot 接口需显式开启 allow_admin_access')
+            if role not in ('mcp', 'admin'):
+                raise ForbiddenError('当前令牌无权访问外部 MCP / GrokBot 接口')
+            if raw_path != path:
+                raise ForbiddenError('请求路径不规范')
+            origins = self.headers.get_all('Origin', [])
+            if len(origins) > 1 or not app.mcp_policy.origin_allowed(self.headers.get('Origin')):
+                raise ForbiddenError('Origin 未在允许列表中')
+            hops = self.headers.get_all('X-OPA-Hop', [])
+            if len(hops) > 1 or (hops and not re.fullmatch(r'[0-9]+', hops[0])):
+                raise ValueError('X-OPA-Hop 必须为非负整数')
+            hop = int(hops[0]) if hops else 0
+            principal_fp = digest(auth_header[7:])[:16]
+            if path == '/api/v1/mcp':
+                if self.command in ('GET', 'DELETE'):
+                    self.raw_response(
+                        405,
+                        {'Allow': 'POST', 'Content-Type': 'application/json; charset=utf-8'},
+                        json.dumps({'error': {'code': 'method_not_allowed', 'message': 'MCP 端点仅支持 POST'}}, ensure_ascii=False).encode('utf-8'),
+                    )
+                    return
+                if self.command != 'POST':
+                    raise ForbiddenError('MCP 端点仅支持 POST')
+                st, hdrs, raw_out = app.mcp_server.handle_http(
+                    self.raw_body(MAX_MCP_BODY),
+                    content_type=self.headers.get('Content-Type', ''),
+                    accept=self.headers.get('Accept', ''),
+                    origin=self.headers.get('Origin'),
+                    principal_id=f'{role}-{principal_fp[:8]}',
+                    hop=hop,
+                )
+                self.raw_response(st, hdrs, raw_out)
+                return
+            if path == '/api/v1/grokbot/models':
+                if self.command != 'GET':
+                    self.raw_response(
+                        405,
+                        {'Allow': 'GET', 'Content-Type': 'application/json; charset=utf-8'},
+                        json.dumps({'error': {'message': 'Method not allowed', 'type': 'invalid_request_error', 'code': 'method_not_allowed'}}).encode('utf-8'),
+                    )
+                    return
+                st, hdrs, raw_out = app.grokbot_compat.list_models()
+                self.raw_response(st, hdrs, raw_out)
+                return
+            if self.command != 'POST':
+                self.raw_response(
+                    405,
+                    {'Allow': 'POST', 'Content-Type': 'application/json; charset=utf-8'},
+                    json.dumps({'error': {'message': 'Method not allowed', 'type': 'invalid_request_error', 'code': 'method_not_allowed'}}).encode('utf-8'),
+                )
+                return
+            if len(self.headers.get_all('Idempotency-Key', [])) > 1:
+                raise ValueError('不允许重复的 Idempotency-Key 请求头')
+            st, hdrs, raw_out = app.grokbot_compat.chat_completions(
+                self.raw_body(MAX_COMPAT_BODY),
+                content_type=self.headers.get('Content-Type', ''),
+                principal_fp=principal_fp,
+                idempotency_key=self.headers.get('Idempotency-Key'),
+                hop=hop,
+            )
+            self.raw_response(st, hdrs, raw_out)
+            return
+
+        if role == 'mcp':
+            raise ForbiddenError('mcp 令牌无权访问该接口')
         im_readonly = (
             self.command == 'GET'
             and (
@@ -1685,8 +1949,16 @@ class MetricsHandler(BaseHTTPRequestHandler):
     def parse_request(self):
         if not super().parse_request():
             return False
-        if self.server.app.is_runner_header(self.headers.get('Authorization', '')):
+        auth_headers = self.headers.get_all('Authorization') or []
+        if len(auth_headers) > 1:
+            self._json(401, {'error': {'code': 'unauthorized', 'message': '不允许重复的 Authorization 请求头'}})
+            return False
+        auth_header = auth_headers[0] if auth_headers else ''
+        if self.server.app.is_runner_header(auth_header):
             self._json(403, {'error': {'code': 'forbidden', 'message': 'runner 令牌无权访问观测端点'}})
+            return False
+        if self.server.app.is_mcp_header(auth_header):
+            self._json(403, {'error': {'code': 'forbidden', 'message': 'mcp 令牌无权访问观测端点'}})
             return False
         return True
 

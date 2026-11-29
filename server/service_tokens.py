@@ -6,10 +6,10 @@ import re
 import stat
 
 
-_ROLE_FILES = ('admin.token', 'metrics.token', 'runner.token')
+_ROLE_FILES = ('admin.token', 'metrics.token', 'runner.token', 'mcp.token')
 _RESERVED_FILES = {
     *_ROLE_FILES, 'model.json', 'harnesses.json',
-    'gemini_api.json', 'state.sqlite3', 'backup.key',
+    'gemini_api.json', 'mcp_policy.json', 'state.sqlite3', 'backup.key',
 }
 
 

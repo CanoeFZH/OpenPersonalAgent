@@ -37,8 +37,23 @@ CREDENTIALS = {
     'codex': 'CODEX_API_KEY',
     'deepseekharness': 'DEEPSEEK_API_KEY',
     'antigravity': 'GEMINI_API_KEY',
+    'grokbot': 'GROKBOT_API_KEY',
 }
-ADAPTER_KINDS = {'deepseekharness': 'ops/dsh_adapter.py', 'antigravity': 'ops/antigravity_adapter.py'}
+ADAPTER_KINDS = {
+    'deepseekharness': 'ops/dsh_adapter.py',
+    'antigravity': 'ops/antigravity_adapter.py',
+    'grokbot': 'ops/grokbot_adapter.py',
+}
+GROKBOT_ENV_ALLOWLIST = (
+    'PA_GROKBOT_BASE_URL',
+    'PA_GROKBOT_API_BACKEND',
+    'PA_GROKBOT_MODEL',
+    'PA_GROKBOT_CONFIG',
+    'PA_GROKBOT_EXTRA_HEADERS',
+    'PA_GROKBOT_AUTH_HEADER',
+    'PA_GROKBOT_ALLOW_LOOPBACK_HTTP',
+    'PA_GROKBOT_MAX_TOKENS',
+)
 MAX_BODY = 512 * 1024
 MAX_OUTPUT = 512 * 1024
 MAX_MOA_OUTPUT = 2 * 1024 * 1024
@@ -110,6 +125,16 @@ ADAPTER_EXIT_HOME_BUSY = 48
 ADAPTER_EXIT_WORKER_TIMEOUT = 49
 ADAPTER_EXIT_VERSION_MISMATCH = 50
 ADAPTER_EXIT_SECURITY_GUARD = 51
+
+# Translate the GrokBot subprocess contract before using the shared worker
+# classifications. The other controlled adapters keep their existing codes.
+GROKBOT_EXIT_TO_WORKER = {
+    42: ADAPTER_EXIT_PROVIDER_AUTH,
+    43: ADAPTER_EXIT_PROVIDER_QUOTA,
+    44: ADAPTER_EXIT_PROVIDER_OVERLOADED,
+    45: ADAPTER_EXIT_PROVIDER_TIMEOUT,
+    46: ADAPTER_EXIT_BAD_JSON,
+}
 
 
 def _agy_oauth_module():
@@ -214,9 +239,16 @@ def run_process(args, cwd, env, payload=b'', timeout=RUN_TIMEOUT, *, controlled_
                                   upstream_status='none', provider=provider)
             if rc:
                 is_oauth = (provider == 'agy-oauth')
-                meta_status, meta_ra = _read_error_meta(error_meta_path) if (controlled_adapter and is_oauth) else (None, None)
+                is_grokbot = (provider == 'grokbot')
+                if controlled_adapter and is_grokbot:
+                    rc = GROKBOT_EXIT_TO_WORKER.get(rc, rc)
+                meta_status, meta_ra = (
+                    _read_error_meta(error_meta_path)
+                    if (controlled_adapter and (is_oauth or is_grokbot))
+                    else (None, None)
+                )
                 if controlled_adapter and rc == ADAPTER_EXIT_BAD_JSON:
-                    bad_json_status = (meta_status or 'none') if is_oauth else '200'
+                    bad_json_status = (meta_status or 'none') if (is_oauth or is_grokbot) else '200'
                     raise WorkerError('Harness 未返回所需的 JSON 对象',
                                       stage='worker', kind='bad_json',
                                       upstream_status=bad_json_status, provider=provider)
@@ -224,9 +256,9 @@ def run_process(args, cwd, env, payload=b'', timeout=RUN_TIMEOUT, *, controlled_
                     raise WorkerError('模型服务认证失败，请检查服务密钥',
                                       stage='provider', kind='provider_auth',
                                       upstream_status=meta_status or '401', provider=provider)
-                # Extended exit codes 44..51 apply strictly to controlled `agy-oauth` adapters,
-                # preserving exact legacy exit semantics for SDK and DeepSeek adapters.
-                if controlled_adapter and is_oauth:
+                # Extended exit codes 44..47 apply to controlled `agy-oauth` and `grokbot` adapters;
+                # OAuth-only exit codes 48..51 stay strictly scoped to `agy-oauth`.
+                if controlled_adapter and (is_oauth or is_grokbot):
                     if rc == ADAPTER_EXIT_PROVIDER_QUOTA:
                         raise WorkerError('模型服务额度或速率受限，请稍后重试',
                                           stage='provider', kind='provider_quota',
@@ -243,9 +275,15 @@ def run_process(args, cwd, env, payload=b'', timeout=RUN_TIMEOUT, *, controlled_
                                           upstream_status=meta_status or '504',
                                           retry_after_seconds=meta_ra, provider=provider)
                     if rc == ADAPTER_EXIT_CONFIG_ERROR:
-                        raise WorkerError('模型或档位配置与当前账号可用选项不匹配',
-                                          stage='worker', kind='proxy_config',
-                                          upstream_status='none', provider=provider)
+                        msg = (
+                            'GrokBot 自定义后端配置无效，请检查地址、协议与参数'
+                            if is_grokbot
+                            else '模型或档位配置与当前账号可用选项不匹配'
+                        )
+                        raise WorkerError(msg, stage='worker', kind='proxy_config',
+                                          upstream_status=(meta_status or 'none') if is_grokbot else 'none',
+                                          provider=provider)
+                if controlled_adapter and is_oauth:
                     if rc == ADAPTER_EXIT_HOME_BUSY:
                         raise WorkerError('Antigravity OAuth 凭据目录正被其他进程占用，请稍后重试',
                                           stage='worker', kind='home_busy',
@@ -705,6 +743,20 @@ class Harness:
                 if self.kind in ('codex', 'cc'):
                     if not check_toolset(self.kind, str(path), self.model, cwd, env):
                         return 'CLI 的工具隔离检查未通过'
+                elif self.kind == 'grokbot':
+                    for key_name in GROKBOT_ENV_ALLOWLIST:
+                        if key_name in os.environ:
+                            env[key_name] = os.environ[key_name]
+                    try:
+                        run_process(
+                            [sys.executable, str(path), '--check'],
+                            cwd, env, timeout=12, controlled_adapter=True,
+                            kill_pgrp_on_exit=True, provider='grokbot',
+                        )
+                    except WorkerError as exc:
+                        if exc.kind == 'proxy_config':
+                            return str(exc)
+                        raise
                 else:
                     run_process([sys.executable, str(path), '--check'], cwd, env, timeout=12)
         except (OSError, WorkerError, UnicodeError):
@@ -1014,7 +1066,7 @@ class Harness:
                               stage='worker', kind='worker_not_ready', upstream_status='none')
         result = (
             self._execute(payload, media=True, skip_health=skip_health)
-            if self.kind == 'deepseekharness' or (self.kind == 'antigravity' and self.provider == 'agy-oauth')
+            if self.kind in ('deepseekharness', 'grokbot') or (self.kind == 'antigravity' and self.provider == 'agy-oauth')
             else self._execute({'messages': voice_transcript_messages(raw_bytes)}, skip_health=skip_health)
         )
         try:
@@ -1168,17 +1220,34 @@ class Harness:
                     args = [sys.executable, str(self.executable)]
                     if self.proxy_origin:
                         env['PA_GEMINI_PROXY_ORIGIN'] = self.proxy_origin
+                elif self.kind == 'grokbot':
+                    for key_name in GROKBOT_ENV_ALLOWLIST:
+                        if key_name in os.environ:
+                            env[key_name] = os.environ[key_name]
+                    err_meta = Path(directory) / 'err-meta.json'
+                    args = [sys.executable, str(self.executable), '--error-meta', str(err_meta)]
+                    if media:
+                        args.append('--media')
+                    raw = run_process(
+                        args, cwd, env, body,
+                        timeout=timeout_override or RUN_TIMEOUT,
+                        controlled_adapter=True,
+                        error_meta_path=err_meta,
+                        kill_pgrp_on_exit=True,
+                        provider='grokbot',
+                    )
                 else:
                     args = [sys.executable, str(self.executable)]
                     if media:
                         args.append('--media')
-                if self.kind not in ADAPTER_KINDS:
-                    body = PROMPT.encode() + body
-                raw = run_process(
-                    args, cwd, env, body,
-                    timeout=timeout_override or RUN_TIMEOUT,
-                    controlled_adapter=(self.kind in ADAPTER_KINDS),
-                )
+                if self.kind != 'grokbot':
+                    if self.kind not in ADAPTER_KINDS:
+                        body = PROMPT.encode() + body
+                    raw = run_process(
+                        args, cwd, env, body,
+                        timeout=timeout_override or RUN_TIMEOUT,
+                        controlled_adapter=(self.kind in ADAPTER_KINDS),
+                    )
         try:
             content = raw.decode('utf-8').strip()
             if self.kind == 'cc':
@@ -1622,7 +1691,7 @@ def main(argv=None):
             parser.error('运行服务的供应商或代理参数不完整。')
         proxy = {}
         if provider in ('gemini', 'deepseek', 'bedrock'):
-            if not args.gemini_token_file or args.kind == 'deepseekharness':
+            if not args.gemini_token_file or args.kind in ('deepseekharness', 'grokbot'):
                 parser.error('仅 Codex、Claude Code 和 Antigravity 可使用已配置的模型代理。')
             proxy = {'proxy_origin': args.gemini_origin, 'proxy_token': read_token(args.gemini_token_file).decode('ascii'),
                      'proxy_provider': provider}

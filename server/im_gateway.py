@@ -11,15 +11,13 @@ import http.client
 import ipaddress
 import json
 import re
-import socket
 import ssl
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from datetime import datetime
 
-from .agent import NoRedirect, _public_chat_result
+from .agent import _public_chat_result
+from .net_security import PinnedHTTPSConnection, pin_validated_target, validate_wire_url
 from .store import now_iso, string
 from .web_access import WebError, public_ip
 
@@ -29,66 +27,14 @@ REQUEST_ID_RE = re.compile(r'^[A-Za-z0-9._:-]{1,128}$')
 VALID_CAPABILITIES = frozenset({'text', 'voice', 'image', 'video', 'file', 'push_outbox', 'webhook'})
 DEFAULT_CAPABILITIES = ('text', 'push_outbox')
 SYSTEM_PROACTIVE_CHANNELS = frozenset({'', 'watch', 'proactive', 'dashboard', 'debug', 'web'})
-_LOOPBACK_HOSTS = frozenset({'localhost', '127.0.0.1', '::1'})
-
-
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """Connect TCP to a pre-validated IP while verifying TLS SNI/certificate against the original host."""
-
-    def __init__(self, pinned_ip, sni_host, port, *, timeout=10.0, context=None):
-        super().__init__(sni_host, port=port, timeout=timeout, context=context)
-        self._pinned_ip = pinned_ip
-        self._sni_host = sni_host
-
-    def connect(self):
-        raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
-        try:
-            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._sni_host)
-        except Exception:
-            raw_sock.close()
-            raise
 
 
 def _resolve_and_validate_webhook_target(url):
-    """Resolve and validate webhook destination at connect time (DNS pinning + explicit loopback exception)."""
     cleaned = validate_webhook_url(url)
     if not cleaned:
         raise ValueError('webhook_url 为空')
     parsed = urllib.parse.urlsplit(cleaned)
-    scheme = parsed.scheme.lower()
-    host = (parsed.hostname or '').lower()
-    port = parsed.port or (443 if scheme == 'https' else 80)
-    host_header = parsed.netloc
-    path_qs = (parsed.path or '/') + (('?' + parsed.query) if parsed.query else '')
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise ValueError(f'webhook_url 域名解析失败：{exc}') from None
-    if not infos:
-        raise ValueError('webhook_url 未解析到任何地址')
-    is_loopback_host = host in _LOOPBACK_HOSTS
-    if not is_loopback_host:
-        try:
-            is_loopback_host = ipaddress.ip_address(host).is_loopback
-        except ValueError:
-            is_loopback_host = False
-    pinned_ip = None
-    for _, _, _, _, sockaddr in infos:
-        ip_str = sockaddr[0]
-        ip = ipaddress.ip_address(ip_str)
-        if is_loopback_host:
-            if not ip.is_loopback:
-                raise ValueError('回环 webhook_url 解析到了非回环地址，已拒绝')
-        else:
-            if scheme != 'https':
-                raise ValueError('非回环 webhook_url 必须使用 HTTPS')
-            try:
-                public_ip(ip_str)
-            except WebError:
-                raise ValueError('webhook_url 解析到了非公开地址，已拒绝') from None
-        if pinned_ip is None:
-            pinned_ip = ip_str
-    return scheme, host, port, pinned_ip, host_header, path_qs
+    return pin_validated_target(parsed, loopback=_webhook_loopback(parsed.hostname), label='webhook_url')
 
 
 def _sha256(value):
@@ -130,6 +76,13 @@ def validate_capabilities(value):
     return out
 
 
+def _webhook_loopback(host):
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host.lower() == 'localhost'
+
+
 def validate_webhook_url(url):
     if not url:
         return ''
@@ -139,8 +92,9 @@ def validate_webhook_url(url):
     if not cleaned:
         return ''
     parsed = urllib.parse.urlsplit(cleaned)
-    if parsed.username or parsed.password or parsed.fragment or not parsed.hostname:
+    if parsed.username is not None or parsed.password is not None or parsed.fragment or not parsed.hostname:
         raise ValueError('webhook_url 不能包含账号密码或片段')
+    validate_wire_url(cleaned, parsed, 'webhook_url')
     host = parsed.hostname.lower()
     is_loopback = host == 'localhost'
     try:
@@ -207,6 +161,23 @@ def canonical_media_request_id(connector_id, raw_request_id):
     return 'wechat-media-' + _sha256(f'{cid}:{raw}')
 
 
+AUTOMATION_PLATFORMS = frozenset({'grokbot'})
+
+
+def is_automation_connector(rec):
+    if not isinstance(rec, dict):
+        return False
+    if str(rec.get('platform') or '').strip().lower() in AUTOMATION_PLATFORMS:
+        return True
+    meta = rec.get('metadata') if isinstance(rec.get('metadata'), dict) else {}
+    return str(meta.get('connector_kind') or '').strip().lower() == 'automation'
+
+
+def _can_receive_owner_push(connector):
+    return (connector and not is_automation_connector(connector) and connector.get('bound_sender_id')
+            and 'push_outbox' in (connector.get('capabilities') or []))
+
+
 class IMGateway:
     """Universal IM connector registry, inbound router, media/file adapter, and outbox router."""
 
@@ -230,7 +201,9 @@ class IMGateway:
             if not isinstance(payload['webhook_secret'], str) or len(payload['webhook_secret']) > 256:
                 raise ValueError('webhook_secret 必须为不超过 256 字符的字符串')
             webhook_secret = payload['webhook_secret'].strip()
-        metadata = payload.get('metadata') if isinstance(payload.get('metadata'), dict) else {}
+        metadata = dict(payload.get('metadata')) if isinstance(payload.get('metadata'), dict) else {}
+        if platform in AUTOMATION_PLATFORMS:
+            metadata['connector_kind'] = 'automation'
         if len(json.dumps(metadata, ensure_ascii=False)) > 4096:
             raise ValueError('metadata 超过 4 KiB 上限')
         rec = self.store.register_im_connector(
@@ -295,7 +268,9 @@ class IMGateway:
             self.store.set_im_primary_connector('')
         else:
             cid = validate_connector_id(raw)
-            self.store.get_im_connector(cid)
+            rec = self.store.get_im_connector(cid)
+            if is_automation_connector(rec):
+                raise ValueError('自动化连接器不能设为人类主通知通道')
             self.store.set_im_primary_connector(cid)
         return self.routing_status()
 
@@ -305,10 +280,7 @@ class IMGateway:
                 configured = self.store.im_primary_connector()
             if connectors is None:
                 connectors = self.store.list_im_connectors()
-            eligible = [
-                c for c in connectors
-                if c.get('bound_sender_id') and 'push_outbox' in (c.get('capabilities') or [])
-            ]
+            eligible = [c for c in connectors if _can_receive_owner_push(c)]
             if configured:
                 for c in eligible:
                     if c['connector_id'] == configured:
@@ -353,42 +325,69 @@ class IMGateway:
         mode_snapshot = self.app.agent.mode
         channel = channel_for(cid, sender)
 
+        is_automation = False
         with self.store.transaction():
             conn = self.store.get_im_connector(cid, required=False)
             if conn is None:
+                init_meta = {'connector_kind': 'automation'} if platform in AUTOMATION_PLATFORMS else {}
                 conn = self.store.register_im_connector(
                     cid,
                     platform=platform,
                     display_name=platform.upper(),
                     capabilities=list(DEFAULT_CAPABILITIES),
+                    metadata=init_meta,
                 )
-            previous = conn.get('bound_sender_id') or (self.app.meta_get('wechat_sender') if cid == 'wechat' else '')
-            if previous and previous != sender:
-                raise PermissionError(f'连接器 {cid} 已绑定其他主人身份，拒绝外部消息')
-            if modality == 'voice' and previous != sender:
-                raw, duplicate = self.store.ingest(channel, message_id, text)
-                if duplicate and raw['result']:
-                    out = _public_chat_result(raw['result'], replayed=True)
+            if is_automation_connector(conn) or platform in AUTOMATION_PLATFORMS:
+                is_automation = True
+            else:
+                previous = conn.get('bound_sender_id') or (self.app.meta_get('wechat_sender') if cid == 'wechat' else '')
+                if previous and previous != sender:
+                    raise PermissionError(f'连接器 {cid} 已绑定其他主人身份，拒绝外部消息')
+                if (modality == 'voice' or not direct_msg or quoted_assistant or pending_file_import) and previous != sender:
+                    raw, duplicate = self.store.ingest(channel, message_id, text)
+                    if duplicate and raw['result']:
+                        out = _public_chat_result(raw['result'], replayed=True)
+                        out['connector_id'] = cid
+                        return out
+                    bind_hint = (
+                        '首次绑定请先发送一条独立文字消息（例如“你好”），绑定完成后即可直接发语音交流。'
+                        if modality == 'voice'
+                        else '首次绑定请发送一条直接私聊文字消息，转发或回复消息不能建立主人身份绑定。'
+                    )
+                    result = {
+                        'reply': bind_hint,
+                        'mode': mode_snapshot, 'items': [], 'replayed': False,
+                        'control_turn': 'bind_required', 'modality': modality,
+                    }
+                    self.store.mark_memory_turn(raw['id'])
+                    self.store.finish(raw['id'], result)
+                    out = _public_chat_result(result)
                     out['connector_id'] = cid
                     return out
-                result = {
-                    'reply': '首次绑定请先发送一条独立文字消息（例如“你好”），绑定完成后即可直接发语音交流。',
-                    'mode': mode_snapshot, 'items': [], 'replayed': False,
-                    'control_turn': 'bind_required', 'modality': 'voice',
-                }
-                self.store.mark_memory_turn(raw['id'])
-                self.store.finish(raw['id'], result)
-                out = _public_chat_result(result)
-                out['connector_id'] = cid
-                return out
-            self.store.bind_im_connector_sender(cid, sender, touch_message=True)
-            if cid == 'wechat':
-                self.app.meta_set('wechat_sender', sender)
-                self.app.meta_set('wechat_last_message_at', now_iso())
-            if not previous:
-                # Persist the first turn with its binding so a restart before chat
-                # cannot reinterpret this message as one from an established owner.
-                self.store.ingest(channel, message_id, text)
+                self.store.bind_im_connector_sender(cid, sender, touch_message=True)
+                if cid == 'wechat':
+                    self.app.meta_set('wechat_sender', sender)
+                    self.app.meta_set('wechat_last_message_at', now_iso())
+                if not previous:
+                    # Persist the first turn with its binding so a restart before chat
+                    # cannot reinterpret this message as one from an established owner.
+                    self.store.ingest(channel, message_id, text)
+
+        if is_automation:
+            # Automation connectors NEVER bind human owner identity, NEVER affect primary routing,
+            # and run strictly under the isolated external chat policy (outside any DB transaction).
+            ext_res = self.app.agent.external_chat(
+                [{'role': 'user', 'content': text}],
+                target=getattr(self.app, 'mcp_policy', None).external_model_target
+                if getattr(self.app, 'mcp_policy', None) is not None else 'default',
+            )
+            return {
+                'reply': ext_res['reply'],
+                'mode': ext_res['mode'],
+                'items': [],
+                'replayed': False,
+                'connector_id': cid,
+            }
 
         bound_before = (previous == sender)
         standalone_ok = (
@@ -475,6 +474,8 @@ class IMGateway:
             conn = self.store.get_im_connector(cid, required=False)
             if conn is None:
                 conn = self.store.register_im_connector(cid, platform=platform, display_name=platform.upper())
+            if is_automation_connector(conn) or platform in AUTOMATION_PLATFORMS:
+                raise PermissionError('自动化连接器不能执行主人图片回合')
             previous = conn.get('bound_sender_id') or (self.app.meta_get('wechat_sender') if cid == 'wechat' else '')
             if previous and previous != sender:
                 raise PermissionError(f'连接器 {cid} 已绑定其他主人身份')
@@ -540,7 +541,7 @@ class IMGateway:
                 if not candidate:
                     continue
                 c = connectors.get(candidate)
-                if c and c.get('bound_sender_id') and 'push_outbox' in (c.get('capabilities') or []):
+                if _can_receive_owner_push(c):
                     return c
             return None
 
@@ -558,15 +559,14 @@ class IMGateway:
             connectors = {c['connector_id']: c for c in rows}
             if src_cid and src_hash:
                 c = connectors.get(src_cid)
-                if (c and c.get('bound_sender_id')
-                        and 'push_outbox' in (c.get('capabilities') or [])
+                if (_can_receive_owner_push(c)
                         and _sha256(c['bound_sender_id']) == src_hash):
                     return c
                 return None
             primary = self.resolve_primary_connector(connectors=rows)
             if primary:
                 c = connectors.get(primary)
-                if c and c.get('bound_sender_id') and 'push_outbox' in (c.get('capabilities') or []):
+                if _can_receive_owner_push(c):
                     return c
             return None
 
@@ -585,8 +585,7 @@ class IMGateway:
             connectors = {c['connector_id']: c for c in rows}
             if src_cid and src_hash:
                 c = connectors.get(src_cid)
-                if (c and c.get('bound_sender_id')
-                        and 'push_outbox' in (c.get('capabilities') or [])
+                if (_can_receive_owner_push(c)
                         and _sha256(c['bound_sender_id']) == src_hash):
                     return c
                 return None
@@ -595,7 +594,7 @@ class IMGateway:
             primary = self.resolve_primary_connector(connectors=rows)
             if primary:
                 c = connectors.get(primary)
-                if c and c.get('bound_sender_id') and 'push_outbox' in (c.get('capabilities') or []):
+                if _can_receive_owner_push(c):
                     return c
             return None
 
@@ -631,6 +630,8 @@ class IMGateway:
         channel = self._notification_source_channel(delivery)
         if delivery['source_type'] == 'moa_job':
             return self._target_connector_for_moa(channel)
+        if delivery['source_type'] == 'grokbot_mcp':
+            return self._target_connector_for_proactive('proactive')
         return self._target_connector_for_delivery(channel)
 
     def outbox(self, *, connector_id=None):
@@ -640,8 +641,7 @@ class IMGateway:
 
         connectors = {c['connector_id']: c for c in self.store.list_im_connectors()}
         has_any_push_target = any(
-            c.get('bound_sender_id') and 'push_outbox' in (c.get('capabilities') or [])
-            for c in connectors.values()
+            _can_receive_owner_push(c) for c in connectors.values()
         )
         if not has_any_push_target:
             with self.store.transaction():
@@ -938,7 +938,7 @@ class IMGateway:
         req_headers = {'Host': host_header, **headers}
         if scheme == 'https':
             ctx = ssl.create_default_context()
-            conn = _PinnedHTTPSConnection(pinned_ip, host, port, timeout=timeout, context=ctx)
+            conn = PinnedHTTPSConnection(pinned_ip, host, port, timeout=timeout, context=ctx)
         else:
             conn = http.client.HTTPConnection(pinned_ip, port, timeout=timeout)
         try:

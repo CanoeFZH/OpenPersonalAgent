@@ -137,7 +137,7 @@ def supports_media(worker, provider, kind):
         if provider == 'agy-oauth':
             return kind in ('image', 'voice_transcript')
         return False
-    if worker == 'deepseekharness':
+    if worker in ('deepseekharness', 'grokbot'):
         return kind != 'voice_audio'
     return worker in ('cc', 'codex') and (
         kind == 'voice_transcript'

@@ -95,6 +95,8 @@ PROHIBITED_SERVICE_TOKEN_NAMES = frozenset({
     'admin.token',
     'metrics.token',
     'runner.token',
+    'mcp.token',
+    'mcp_policy.json',
     'model.json',
     'harnesses.json',
     'gemini_api.json',
@@ -106,6 +108,8 @@ RUNTIME_OPTIONAL_FILES = frozenset({
     'runtime/harnesses.json',
     'runtime/metrics.token',
     'runtime/runner.token',
+    'runtime/mcp.token',
+    'runtime/mcp_policy.json',
     'runtime/gemini_api.json',
 })
 CUSTOM_SERVICE_TOKEN_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
@@ -1398,38 +1402,48 @@ def _validate_service_token_ref(token_file):
     return 'runtime/' + raw
 
 
-def _collect_referenced_service_tokens(runtime_dir):
-    """Inspect runtime/harnesses.json & runtime/gemini_api.json for validated referenced service token files."""
+def _read_config_json(path, max_bytes):
+    def reject_constant(_value):
+        raise ValueError('Invalid JSON number')
+
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError('Duplicate JSON field')
+        return fields
+
+    raw, _ = read_regular_bytes(path, max_bytes=max_bytes)
+    try:
+        return json.loads(raw.decode('utf-8'), parse_constant=reject_constant, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError) as exc:
+        raise BackupError(f'runtime/{path.name} JSON 损坏') from exc
+
+
+def _staged_service_config(runtime_dir):
+    """Read service references and harness names from the exact config bytes being archived."""
     referenced = set()
+    targets = {}
     hpath = Path(runtime_dir) / 'harnesses.json'
     if hpath.exists() or hpath.is_symlink():
-        hraw, _ = read_regular_bytes(hpath, max_bytes=256 * 1024)
-        try:
-            hcfg = json.loads(hraw.decode('utf-8'))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise BackupError('runtime/harnesses.json JSON 损坏') from exc
+        hcfg = _read_config_json(hpath, 256 * 1024)
         if not isinstance(hcfg, dict) or not isinstance(hcfg.get('targets'), dict):
             raise BackupError('runtime/harnesses.json 结构无效')
-        for tname, tspec in hcfg['targets'].items():
+        targets = hcfg['targets']
+        for tname, tspec in targets.items():
             if not isinstance(tspec, dict):
                 raise BackupError(f'harnesses.json 目标配置无效：{tname}')
             referenced.add(_validate_service_token_ref(tspec.get('token_file')))
 
     gpath = Path(runtime_dir) / 'gemini_api.json'
     if gpath.exists() or gpath.is_symlink():
-        graw, _ = read_regular_bytes(gpath, max_bytes=65536)
-        try:
-            gcfg = json.loads(graw.decode('utf-8'))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise BackupError('runtime/gemini_api.json JSON 损坏') from exc
+        gcfg = _read_config_json(gpath, 64 * 1024)
         if not isinstance(gcfg, dict):
             raise BackupError('runtime/gemini_api.json 配置无效')
         referenced.add(_validate_service_token_ref(gcfg.get('token_file')))
-    return sorted(referenced)
+    return sorted(referenced), targets.keys()
 
 
-def _verify_runtime_token(root, disk_files, token_file, role_tokens):
-    rel = _validate_service_token_ref(token_file)
+def _verify_runtime_token(root, disk_files, rel, role_tokens):
     if rel not in disk_files:
         raise BackupError(f'运行配置引用的令牌文件缺失：{rel}')
     raw, _ = read_regular_bytes(root / rel, max_bytes=4096)
@@ -1441,7 +1455,6 @@ def _verify_runtime_token(root, disk_files, token_file, role_tokens):
         raise BackupError('运行配置引用的令牌文件格式无效')
     if any(hmac.compare_digest(token, role_token) for role_token in role_tokens.values()):
         raise BackupError('运行配置引用的服务令牌与角色令牌冲突')
-    return rel
 
 
 def _validate_model_json(mcfg):
@@ -1474,6 +1487,55 @@ def _validate_model_json(mcfg):
         raise BackupError('runtime/model.json 缺少有效的 api_key')
 
 
+def _valid_mcp_origin(origin):
+    if not isinstance(origin, str):
+        return False
+    value = origin.strip()
+    if not re.fullmatch(r'https?://(?:\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::[0-9]+)?/?',
+                        value, re.ASCII | re.IGNORECASE):
+        return False
+    try:
+        parts = urlsplit(value)
+        host = parts.hostname
+        parts.port  # Validate the numeric port range.
+        if parts.netloc.startswith('['):
+            ipaddress.IPv6Address(host)
+            return True
+    except ValueError:
+        return False
+    domain = host.removesuffix('.')
+    return len(domain) <= 253 and all(
+        re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
+        for label in domain.split('.')
+    )
+
+
+def _validate_mcp_policy(doc):
+    # The independently installed backup executable must verify the file without
+    # importing application code or consulting deployment-specific env overrides.
+    fields = {'grants', 'allowed_origins', 'allow_admin_access', 'external_model_target', 'max_concurrency'}
+    if not isinstance(doc, dict) or set(doc) - fields:
+        raise BackupError('runtime/mcp_policy.json 结构无效')
+    known_grants = {
+        'chat', 'memory:read', 'memory:write', 'items:read', 'items:write', 'items:write_all',
+        'reminders:schedule', 'inbox:read', 'proactive:read', 'watch:read', 'notify:send',
+    }
+    grants = doc.get('grants', [])
+    if not isinstance(grants, list) or any(not isinstance(g, str) or g.strip() not in known_grants for g in grants):
+        raise BackupError('runtime/mcp_policy.json 的 grants 无效')
+    origins = doc.get('allowed_origins', [])
+    if not isinstance(origins, list) or not all(_valid_mcp_origin(origin) for origin in origins):
+        raise BackupError('runtime/mcp_policy.json 的 allowed_origins 无效')
+    if type(doc.get('allow_admin_access', False)) is not bool:
+        raise BackupError('runtime/mcp_policy.json 的 allow_admin_access 无效')
+    target = doc.get('external_model_target', 'default')
+    if not isinstance(target, str) or not re.fullmatch(r'[a-z0-9-]{1,40}', target.strip().lower()):
+        raise BackupError('runtime/mcp_policy.json 的 external_model_target 无效')
+    concurrency = doc.get('max_concurrency', 4)
+    if type(concurrency) is not int or not 1 <= concurrency <= 16:
+        raise BackupError('runtime/mcp_policy.json 的 max_concurrency 无效')
+
+
 def _db_wechat_bindings(db):
     """Include named WeChat connectors and the legacy default binding."""
     bindings = dict(db.execute(
@@ -1490,8 +1552,8 @@ def _db_wechat_bindings(db):
     return bindings
 
 
-def _db_env_secrets_needed(db):
-    """Identify external connector environment secrets operators must reprovision on a fresh host."""
+def _env_secrets_needed(db, harness_targets):
+    """Identify connector and harness environment secrets to reprovision on a fresh host."""
     secrets_needed = []
     platforms = {
         (r[0] or '').strip().lower()
@@ -1501,6 +1563,10 @@ def _db_env_secrets_needed(db):
         secrets_needed.append('TELEGRAM_BOT_TOKEN')
     if 'webhook' in platforms:
         secrets_needed.extend(['WEBHOOK_INBOUND_SECRET', 'WEBHOOK_OUTBOX_SECRET'])
+    if 'grokbot' in platforms:
+        secrets_needed.append('GROKBOT_WEBHOOK_INBOUND_SECRET')
+    if any(name.startswith('grokbot-') for name in harness_targets):
+        secrets_needed.append('GROKBOT_API_KEY')
     return sorted(set(secrets_needed))
 
 
@@ -1591,24 +1657,21 @@ def verify_staged_state(stage_dir, *, expected_created_at=None, expected_extract
         if 'metrics' in role_tokens and hmac.compare_digest(runner_token, role_tokens['metrics']):
             raise BackupError('runtime/runner.token 与 runtime/metrics.token 冲突')
         role_tokens['runner'] = runner_token
+    if 'runtime/mcp.token' in disk_files:
+        mcp_token = _read_role_token(root / 'runtime/mcp.token', 'runtime/mcp.token')
+        for rname, rtok in role_tokens.items():
+            if hmac.compare_digest(mcp_token, rtok):
+                raise BackupError(f'runtime/mcp.token 与 runtime/{rname}.token 冲突')
+        role_tokens['mcp'] = mcp_token
 
     # Optional runtime config-to-token reference checks (including custom operator-named service tokens!)
     optional_present = sorted(f for f in disk_files if f in RUNTIME_OPTIONAL_FILES)
-    referenced_tokens = set()
-    if 'runtime/harnesses.json' in disk_files:
-        hcfg = json.loads(read_regular_bytes(root / 'runtime/harnesses.json', max_bytes=256 * 1024)[0].decode('utf-8'))
-        if not isinstance(hcfg, dict) or not isinstance(hcfg.get('targets'), dict):
-            raise BackupError('runtime/harnesses.json 结构无效')
-        for tname, tspec in hcfg['targets'].items():
-            if not isinstance(tspec, dict):
-                raise BackupError(f'harnesses.json 目标配置无效：{tname}')
-            referenced_tokens.add(_verify_runtime_token(root, disk_files, tspec.get('token_file'), role_tokens))
+    referenced_tokens, harness_targets = _staged_service_config(root / 'runtime')
+    for rel in referenced_tokens:
+        _verify_runtime_token(root, disk_files, rel, role_tokens)
 
-    if 'runtime/gemini_api.json' in disk_files:
-        gcfg = json.loads(read_regular_bytes(root / 'runtime/gemini_api.json', max_bytes=65536)[0].decode('utf-8'))
-        if not isinstance(gcfg, dict):
-            raise BackupError('runtime/gemini_api.json 配置无效')
-        referenced_tokens.add(_verify_runtime_token(root, disk_files, gcfg.get('token_file'), role_tokens))
+    if 'runtime/mcp_policy.json' in disk_files:
+        _validate_mcp_policy(_read_config_json(root / 'runtime/mcp_policy.json', 32 * 1024))
 
     if 'runtime/model.json' in disk_files:
         mcfg = json.loads(read_regular_bytes(root / 'runtime/model.json', max_bytes=65536)[0].decode('utf-8'))
@@ -1700,7 +1763,7 @@ def verify_staged_state(stage_dir, *, expected_created_at=None, expected_extract
 
         # Reconcile DB WeChat binding with wechat_present / wechat_scope
         wx_bindings = _db_wechat_bindings(db)
-        env_secrets_needed = _db_env_secrets_needed(db)
+        env_secrets_needed = _env_secrets_needed(db, harness_targets)
         if wechat_present:
             if len(wx_bindings) > 1:
                 raise BackupError('检测到多个已绑定的微信连接器，单个 wechat/state.json 无法验证全部状态')
@@ -2017,20 +2080,22 @@ def capture_hot_consistent_stage(
 
                 # Copy admin.token, known optional runtime files, and validated referenced custom service tokens
                 _copy_private_regular(runtime / 'admin.token', attempt_dir / 'runtime/admin.token')
-                referenced_service_tokens = _collect_referenced_service_tokens(runtime)
-                files_to_copy = sorted(set(RUNTIME_OPTIONAL_FILES) | set(referenced_service_tokens))
-                for rel in files_to_copy:
+                for rel in sorted(RUNTIME_OPTIONAL_FILES):
                     src_opt = runtime / Path(rel).name
                     if src_opt.exists() or src_opt.is_symlink():
-                        _copy_private_regular(src_opt, attempt_dir / rel, service_token=rel in referenced_service_tokens)
-                    elif rel in referenced_service_tokens:
-                        raise BackupError(f'运行配置引用的服务令牌文件不存在：{rel}')
+                        _copy_private_regular(src_opt, attempt_dir / rel)
+                referenced_service_tokens, harness_targets = _staged_service_config(attempt_dir / 'runtime')
+                for rel in referenced_service_tokens:
+                    try:
+                        _copy_private_regular(runtime / Path(rel).name, attempt_dir / rel, service_token=True)
+                    except FileNotFoundError as exc:
+                        raise BackupError(f'运行配置引用的服务令牌文件不存在：{rel}') from exc
 
                 # Inspect staged DB: table counts, inbox blobs, and WeChat scope reconciliation!
                 with closing(sqlite3.connect(dst_db_path.as_uri() + '?mode=ro&immutable=1', uri=True)) as staged_ro:
                     table_counts = _collect_table_counts(staged_ro)
                     wx_bindings = _db_wechat_bindings(staged_ro)
-                    env_secrets_needed = _db_env_secrets_needed(staged_ro)
+                    env_secrets_needed = _env_secrets_needed(staged_ro, harness_targets)
                     inbox_rows = staged_ro.execute(
                         'SELECT private_file FROM inbox_entries WHERE private_file IS NOT NULL'
                     ).fetchall()

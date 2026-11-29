@@ -117,15 +117,16 @@ def _codex_moa_tools(*, namespace='multi_agent_v1', include_user_input=False):
 
 class TestStandaloneMoaRunner(unittest.TestCase):
     def test_deploy_targets_cover_packaged_workers(self):
-        for path, workers in (
-            ('server/harness_worker.py', {'codex', 'cc', 'gemini-proxy', 'antigravity', 'deepseekharness'}),
-            ('server/gemini_proxy.py', {'gemini-proxy'}),
-            ('ops/agy_cli_adapter.py', {'antigravity'}),
+        for path, workers, expect_app in (
+            ('server/harness_worker.py', {'codex', 'cc', 'gemini-proxy', 'antigravity', 'deepseekharness', 'grokbot'}, True),
+            ('server/gemini_proxy.py', {'gemini-proxy'}, True),
+            ('ops/agy_cli_adapter.py', {'antigravity'}, True),
+            ('ops/grokbot_adapter.py', {'grokbot'}, False),
         ):
             with self.subTest(path=path):
                 result = feature_guard.classify_deploy_targets([path])
                 self.assertEqual(set(result['harness_services']), workers)
-                self.assertTrue(result['needs_app_rollout'])
+                self.assertEqual(result['needs_app_rollout'], expect_app)
 
     def test_worker_origin_validation(self):
         for origin in ('http://127.0.0.1:8781', 'http://pa-harness-codex:8781'):

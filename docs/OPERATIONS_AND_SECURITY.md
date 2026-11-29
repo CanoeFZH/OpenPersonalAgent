@@ -25,7 +25,7 @@ The persistence layer is modularized into 6 domain repositories behind the unifi
 
 ---
 
-## 2. 5-Role RBAC & Least-Privilege Runner Boundary
+## 2. 6-Role RBAC and Scoped Service Credentials
 
 | Role | Credential | Scope |
 |---|---|---|
@@ -34,6 +34,13 @@ The persistence layer is modularized into 6 domain repositories behind the unifi
 | `admin` | `runtime/admin.token` (`0600`) | Full control plane, IM connectors, deploy coordinator (`/api/feature-coordinator/*`), metrics |
 | `runner` | `runtime/runner.token` (`0600`) | Strictly `GET /health`, `GET /api/settings/feature-dev`, `/api/feature-runner/*`, `/api/moa-runner/*` with `X-Runner-Lease` fencing & server-side stale-age recovery protection; blocked (`403`) on all user data, IM, outbox, coordinator, and metrics endpoints |
 | `metrics` | `runtime/metrics.token` (`0600`) | Read-only `/metrics` and `/api/metrics` on the private metrics port (`8766`) |
+| `mcp` | `runtime/mcp.token` (`0600`) | `POST /api/v1/mcp`, `GET /api/v1/grokbot/models`, and `POST /api/v1/grokbot/chat/completions`. The policy in `runtime/mcp_policy.json` controls tool and resource access. The default grant is `chat`. |
+
+### Provisioning the MCP credential
+
+Run `python3 -m ops.cloud_entry mcp-token --state-dir ./runtime-data/runtime` to provision or validate the scoped credential. The GrokBot bridge mounts this file read-only and has a separate writable journal volume. Set capability grants and any browser origins in `runtime/mcp_policy.json`. Admin access to these endpoints requires `allow_admin_access` to be enabled explicitly. Restart the backend after provisioning, policy changes, or token rotation. Recreate the bridge after replacing the token file so its bind mount and in-memory credential both use the new file.
+
+The sample `ops/Caddyfile` forwards `/api/*` to the backend, including both external integrations. For private-only use, add `/api/v1/mcp`, `/api/v1/grokbot`, and `/api/v1/grokbot/*` to its blocked path matcher before enabling the credential. For hosted access, expose the required endpoints over HTTPS and configure the caller with its scoped bearer token.
 
 ### Provisioning `runner.token` for `compose.yaml` (`--profile moa`)
 
@@ -64,6 +71,8 @@ The MOA daemon uses age-gated recovery on startup and while polling, including w
 - **With WeChat Showcase**: Captures one bridge state directory, including a bridge with a custom connector ID. The drill checks the bridge owner and imported file receipts against the matching connector in SQLite. If multiple WeChat connectors are bound, one local bridge directory cannot cover them all. For deployments with all bridges on separate hosts, back up the remote bridge state on those hosts and pass `--allow-remote-wechat` for the runtime-only archive.
 - **Service credentials**: Archive v1 accepts a referenced token file directly under `runtime/`, with a single filesystem link. A configuration that uses a nested token path must move the credential to a dedicated file under `runtime/` and update the configuration before backup.
 - **Restore Drill Checks**: Verifies AEAD + EOF, single gzip member, strict USTAR framing, `PRAGMA integrity_check`, `PRAGMA foreign_key_check`, `user_version=4`, `meta.owner`, all **39 tables**, role-vs-device token non-collision, `model.json` validity, inbox blob SHA-256 fingerprints, WeChat receipt linkage (`wechat-file-*` & `im-wechat-*`), and reports any external env secrets (such as `TELEGRAM_BOT_TOKEN`) to reprovision on a fresh host.
+
+When present, the encrypted runtime backup includes `runtime/mcp.token` and `runtime/mcp_policy.json`. The drill validates the policy fields and checks credential collisions. If `harnesses.json` registers a GrokBot target, the manifest and drill report list `GROKBOT_API_KEY` for the operator to reprovision on the worker after restore. The separate GrokBot bridge journal volume and publisher signing secret require their own recovery arrangements.
 
 ### Quick Commands
 

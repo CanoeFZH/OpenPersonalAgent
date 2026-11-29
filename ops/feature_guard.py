@@ -79,18 +79,20 @@ APP_ROLLOUT_EXACT = frozenset({
     'ops/feature_github.py', 'ops/feature_guard.py', 'ops/pa_diag_wrapper.py',
 })
 
-WORKER_IMAGES = ('deepseekharness', 'antigravity', 'gemini-proxy', 'codex', 'cc')
+WORKER_IMAGES = ('deepseekharness', 'antigravity', 'grokbot', 'gemini-proxy', 'codex', 'cc')
 HARNESS_REBUILD_MAP = {
     'ops/Dockerfile.harness': WORKER_IMAGES,
     'ops/dsh_adapter.py': ('deepseekharness',),
     'ops/antigravity_adapter.py': ('antigravity',),
     'ops/agy_cli_adapter.py': ('antigravity',),
     'ops/agy_oauth_settings.json': ('antigravity',),
+    'ops/grokbot_adapter.py': ('grokbot',),
     'server/__init__.py': WORKER_IMAGES,
     'server/moa_protocol.py': WORKER_IMAGES,
     'server/adapter_output.py': WORKER_IMAGES,
     'server/media_payload.py': WORKER_IMAGES,
     'server/harness_worker.py': WORKER_IMAGES,
+    'server/net_security.py': WORKER_IMAGES,
     'server/telemetry.py': WORKER_IMAGES,
     'server/gemini_api_cli.py': ('gemini-proxy',),
     'server/gemini_proxy.py': ('gemini-proxy',),

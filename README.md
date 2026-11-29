@@ -224,6 +224,17 @@ See [docs/MOA_ARCHITECTURE.md](docs/MOA_ARCHITECTURE.md) for the 4-layer archite
 
 ---
 
+## GrokBot & Custom Backend Integration
+
+OpenPersonalAgent supports GrokBot / Grok Build in **both directions** with zero extra pip dependencies:
+- **OPA → Custom Inference Backend (`grokbot-local` / `grokbot-cloud`)**: `ops/grokbot_adapter.py` supports `chat_completions`, `responses`, and `messages` wire formats plus optional Grok `config.toml` and multimodal image/transcript analysis.
+- **Hosted Grok Bot / Grok Build → OPA**: Scoped `runtime/mcp.token` + explicit capability grants (`runtime/mcp_policy.json`) powering Streamable HTTP MCP (`POST /api/v1/mcp`, protocol `2025-03-26`) and OpenAI-compatible `POST /api/v1/grokbot/chat/completions` (JSON & SSE).
+- **Signed Standard Webhooks & Grok Triggers (`connectors/grokbot`)**: Run `docker compose --profile grokbot up -d` using scoped `mcp.token` only, or invoke `GrokTriggerClient` (`grok_routine` / `grok_automation` profiles).
+
+See [docs/GROKBOT_INTEGRATION.md](docs/GROKBOT_INTEGRATION.md) for full configuration and security details.
+
+---
+
 ## Running Tests
 
 ```bash
@@ -244,6 +255,7 @@ OpenPersonalAgent/
 │   ├── wechat/             # Full production WeChat Showcase running on /api/v1/im/*
 │   ├── telegram/           # Stdlib-only Telegram Bot API connector
 │   ├── webhook/            # Universal HTTP Webhook connector (Slack/Discord/Feishu/DingTalk/custom)
+│   ├── grokbot/            # Signed Standard Webhooks ingress bridge & Grok Routine/Automation triggers
 │   └── cli/                # Interactive terminal IM connector
 ├── bridge/                 # WeChat iLink transport & audio/file codecs (#!OPUS_RAW_V1, #!SILK_V3)
 ├── web/                    # Local-first Web Management Dashboard (Tasks, Memory, Inbox, Settings)
@@ -252,9 +264,10 @@ OpenPersonalAgent/
 │   ├── IM_CONNECTOR_SPEC.md
 │   ├── MOA_ARCHITECTURE.md
 │   ├── PROACTIVE_AND_WATCH.md
+│   ├── GROKBOT_INTEGRATION.md
 │   └── OPERATIONS_AND_SECURITY.md
-├── tests/                  # Store, Proactive/Watch, IM Gateway, MOA, Security & Encrypted Backup tests
-├── compose.yaml            # Docker Compose with --profile wechat|telegram|webhook|moa
+├── tests/                  # Store, Proactive/Watch, IM Gateway, MOA, GrokBot, Security & Backup tests
+├── compose.yaml            # Docker Compose with --profile wechat|telegram|webhook|grokbot|moa
 └── Dockerfile
 ```
 

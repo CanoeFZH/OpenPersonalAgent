@@ -28,3 +28,4 @@ server/test_*.py
 !ops/antigravity_adapter.py
 !ops/agy_cli_adapter.py
 !ops/agy_oauth_settings.json
+!ops/grokbot_adapter.py

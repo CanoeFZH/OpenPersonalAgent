@@ -11,11 +11,19 @@ import urllib.request
 from .service_tokens import read_service_token
 from .telemetry import parse_retry_after, sanitize_label
 
-KINDS = {'codex': 'Codex', 'deepseekharness': 'DeepSeek Harness', 'cc': 'Claude Code (CC)', 'antigravity': 'Antigravity'}
+KINDS = {
+    'codex': 'Codex',
+    'deepseekharness': 'DeepSeek Harness',
+    'cc': 'Claude Code (CC)',
+    'antigravity': 'Antigravity',
+    'grokbot': 'GrokBot',
+}
 LOCATIONS = {'local': '本地', 'cloud': '云端'}
 TARGETS = {f'{kind}-{place}': (kind, place) for kind in KINDS for place in LOCATIONS}
-COMPOSE_ENDPOINTS = {f'{kind}-cloud': f'pa-harness-{kind}:{port}'
-                     for kind, port in (('codex', 8781), ('deepseekharness', 8782), ('cc', 8783), ('antigravity', 8785))}
+COMPOSE_ENDPOINTS = {
+    f'{kind}-cloud': f'pa-harness-{kind}:{port}'
+    for kind, port in (('codex', 8781), ('deepseekharness', 8782), ('cc', 8783), ('antigravity', 8785), ('grokbot', 8786))
+}
 SECURITY_CONFIG_HEALTH_REASONS = (
     '尚未安装或指定 Antigravity CLI 可执行程序',
     'Antigravity CLI 版本与已审计版本不一致',
@@ -33,7 +41,8 @@ PUBLIC_HEALTH_REASONS = (
     '尚未安装或指定此 Harness 的执行程序', '此 Harness 的离线安装检查未通过',
     'CLI 的工具隔离检查未通过', 'Codex CLI 的工具隔离检查未通过', 'Claude Code CLI 缺少所需的隔离选项',
     '服务未配置独立的 CODEX_API_KEY', '服务未配置独立的 ANTHROPIC_API_KEY', '服务未配置独立的 DEEPSEEK_API_KEY',
-    '服务未配置独立的 GEMINI_API_KEY',
+    '服务未配置独立的 GEMINI_API_KEY', '服务未配置独立的 GROKBOT_API_KEY',
+    'GrokBot 自定义后端配置无效，请检查地址、协议与参数',
     'Gemini 代理尚未配置 GEMINI_API_KEY', '无法验证 Gemini 代理连接',
     'DeepSeek 代理尚未配置 DEEPSEEK_API_KEY', 'AWS Bedrock 代理尚未配置 AWS_BEARER_TOKEN_BEDROCK',
     '无法验证模型代理连接', '模型代理的当前上游与服务设置不一致',
@@ -65,12 +74,17 @@ def command(text):
     if match:
         return (match[1] or 'list').lower()
     match = re.fullmatch(r'切换(?:到|至)?[ \t]*(本地|云端)[ \t]*'
-                         r'(codex|deepseek[ \t]*harness|cc|claude[ \t]*code(?:[ \t]*\(cc\))?|antigravity|agy)',
+                         r'(codex|deepseek[ \t]*harness|cc|claude[ \t]*code(?:[ \t]*\(cc\))?|antigravity|agy|grok[ \t]*bot|grok)',
                          text.strip(), re.I)
     if match:
         place = 'local' if match[1] == '本地' else 'cloud'
         name = ''.join(match[2].lower().split())
-        kind = 'cc' if name.startswith('claude') else 'antigravity' if name == 'agy' else name
+        kind = (
+            'cc' if name.startswith('claude')
+            else 'antigravity' if name == 'agy'
+            else 'grokbot' if name in ('grok', 'grokbot')
+            else name
+        )
         return kind + '-' + place
     if text.strip() in ('切换到默认', '切换到默认模型'):
         return 'default'

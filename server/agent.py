@@ -279,6 +279,7 @@ class Agent:
         self._inflight_lock = threading.Lock()
         self._inflight = {}
         self._active_turns = 0
+        self._external_sem = threading.BoundedSemaphore(4)
         self.metrics = metrics
         self.now = now or (lambda: datetime.now(ZONE))
         self.base = os.getenv('PA_MODEL_BASE_URL', '').strip().rstrip('/')
@@ -532,7 +533,7 @@ class Agent:
                 ) from exc
         return self._default_model_request(messages)
 
-    def _default_model_request(self, messages, *, timeout=None):
+    def _default_model_request(self, messages, *, timeout=None, external=False):
         with self.lock:
             raw_base, model, key = self.base, self.model, self.key
         if not all([raw_base, model, key]):
@@ -545,10 +546,12 @@ class Agent:
         body = {'model': model, 'messages': messages, 'temperature': 0.3,
                 'response_format': {'type': 'json_object'}}
         url = base if base.endswith('/chat/completions') else base + '/chat/completions'
-        req = urllib.request.Request(
-            url, data=json.dumps(body).encode(),
-            headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key},
-        )
+        headers = {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key}
+        if external:
+            if '/api/v1/grokbot' in base.lower():
+                raise PermissionError('外部对话模型地址禁止回指本机 /api/v1/grokbot 接口')
+            headers['X-OPA-Hop'] = '1'
+        req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
         effective_timeout = 40 if timeout is None else max(1.0, min(40.0, float(timeout)))
         t0 = time.monotonic()
         try:
@@ -2821,3 +2824,73 @@ class Agent:
             if self.metrics is not None:
                 self.metrics.set_gauge('pa_agent_inflight', active_now)
                 self.metrics.observe('pa_agent_stage_duration_seconds', time.monotonic() - t_total, {'stage': 'total'})
+
+    def configure_external_concurrency(self, limit):
+        cap = max(1, min(int(limit), 16))
+        with self.lock:
+            self._external_sem = threading.BoundedSemaphore(cap)
+
+    def external_chat(self, messages, *, target='default', hop=0, timeout=45.0):
+        """Strictly isolated external conversation turn (zero owner data, zero implicit writes, loop-guarded)."""
+        if int(hop or 0) >= 1:
+            raise PermissionError('检测到外部对话递归循环（X-OPA-Hop >= 1），已拒绝')
+        clean_target = str(target or 'default').strip().lower()
+        if clean_target.startswith('grokbot'):
+            raise PermissionError('外部对话目标禁止指向 grokbot Harness，防止递归自调用')
+        if clean_target != 'default' and clean_target not in harnesses.TARGETS:
+            raise ValueError(f'未知的外部对话目标：{clean_target}')
+        if not isinstance(messages, list) or not messages:
+            raise ValueError('messages 不能为空')
+        sanitized = []
+        last_user = ''
+        for m in messages:
+            if (not isinstance(m, dict) or m.get('role') not in ('system', 'user', 'assistant')
+                    or not isinstance(m.get('content'), str) or not m['content'].strip()):
+                raise ValueError('外部对话消息格式无效')
+            content = m['content'].strip()[:8000]
+            sanitized.append({'role': m['role'], 'content': content})
+            if m['role'] == 'user':
+                last_user = content
+        if not last_user:
+            raise ValueError('外部对话至少需要一条用户消息')
+
+        with self.lock:
+            sem = self._external_sem
+            harnesses_ref = self.harnesses
+            default_mode = self.default_mode
+            raw_base, model_name, api_key = self.base, self.model, self.key
+
+        if not sem.acquire(timeout=0.15):
+            raise RuntimeError('外部请求并发已达上限，请稍后重试')
+        try:
+            eff_timeout = max(2.0, min(60.0, float(timeout)))
+            if clean_target == 'default':
+                if default_mode == 'demo' or not all([raw_base, model_name, api_key]):
+                    return {
+                        'reply': f'【外部隔离演示模式】已收到你的消息：{last_user[:200]}',
+                        'mode': 'demo',
+                    }
+
+            ext_system = (
+                '你是开放个人助手的外部隔离对话接口。'
+                '严格只依据本轮对话中明确提供的信息回答，不得臆测、访问或修改任何未提供的个人私有记录、待办或长期记忆。'
+                '只输出一个合法的裸 JSON 对象：{"reply": "你的回答文本", "actions": []}，其中 actions 必须始终为空列表 []。'
+            )
+            payload_msgs = [{'role': 'system', 'content': ext_system}, *sanitized]
+
+            if clean_target == 'default':
+                plan = self._default_model_request(payload_msgs, timeout=eff_timeout, external=True)
+            else:
+                if harnesses_ref is None:
+                    raise ValueError('未启用 Harness 路由器')
+                plan = harnesses_ref.run(clean_target, payload_msgs, timeout=eff_timeout, no_fallback=True)
+
+            if not isinstance(plan, dict):
+                raise ValueError('模型输出不是合法 JSON 对象')
+            raw_reply = plan.get('reply')
+            if not isinstance(raw_reply, str) or not raw_reply.strip():
+                raise ValueError('模型未返回有效文本回复')
+            # Explicitly ignore/discard any model-proposed actions or tool_calls: external chat is strictly read-only.
+            return {'reply': raw_reply.strip()[:6000], 'mode': 'model'}
+        finally:
+            sem.release()

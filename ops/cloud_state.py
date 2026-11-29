@@ -22,10 +22,14 @@ MAC_SUPPORT = Path.home() / 'Library/Application Support/PersonalAgent'
 MANIFEST = 'migration-manifest.json'
 DB = 'runtime/state.sqlite3'
 REQUIRED = {DB, 'runtime/admin.token', 'wechat/state.json'}
-RUNTIME_SETTINGS = {'runtime/model.json', 'runtime/harnesses.json', 'runtime/metrics.token'} | {
-    f'runtime/{kind}-{location}.token' for kind in ('codex', 'deepseekharness', 'cc', 'antigravity')
+SERVICE_TOKEN_NAMES = {'gemini-api.token'} | {
+    f'{kind}-{location}.token' for kind in ('codex', 'deepseekharness', 'cc', 'antigravity', 'grokbot')
     for location in ('local', 'cloud')
 }
+RUNTIME_SETTINGS = {
+    'runtime/model.json', 'runtime/harnesses.json', 'runtime/metrics.token',
+    'runtime/runner.token', 'runtime/mcp.token', 'runtime/mcp_policy.json', 'runtime/gemini_api.json',
+} | {'runtime/' + name for name in SERVICE_TOKEN_NAMES}
 BLOB = re.compile(r'(?:runtime/inbox-files/[0-9a-f]{32}|wechat/attachments/[0-9a-f]{64})\.bin')
 MAC_LABELS = ('local.personal-agent.wechat', 'local.personal-agent.backend')
 
@@ -99,11 +103,26 @@ def stopped_worker(directory):
         os.close(fd)
 
 
-def copy_private(source, target):
+def copy_private(source, target, *, service_token=False):
     target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    with regular(source).open('rb') as reader, target.open('xb') as writer:
-        os.fchmod(writer.fileno(), 0o600)
-        shutil.copyfileobj(reader, writer)
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('迁移文件不是普通文件')
+        if service_token and (info.st_nlink != 1 or info.st_size > 4096):
+            raise ValueError('迁移服务令牌不能有其他硬链接或超过 4 KiB')
+        with open(fd, 'rb', closefd=False) as reader, target.open('xb') as writer:
+            os.fchmod(writer.fileno(), 0o600)
+            if service_token:
+                raw = reader.read(4097)
+                if len(raw) > 4096:
+                    raise ValueError('迁移服务令牌超过 4 KiB')
+                writer.write(raw)
+            else:
+                shutil.copyfileobj(reader, writer)
+    finally:
+        os.close(fd)
 
 
 def blob_index(db):
@@ -133,11 +152,45 @@ def inventory(root):
     return files
 
 
+def _migration_service_refs(runtime):
+    refs = set()
+    for name, limit in (('harnesses.json', 256 * 1024), ('gemini_api.json', 64 * 1024)):
+        path = runtime / name
+        if not path.exists() and not path.is_symlink():
+            continue
+        with regular(path).open('rb') as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError(f'{name} 超过迁移配置大小上限')
+        try:
+            config = json.loads(raw.decode('utf-8'))
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f'{name} JSON 无效') from exc
+        if not isinstance(config, dict):
+            raise ValueError(f'{name} 配置无效')
+        if name == 'harnesses.json':
+            targets = config.get('targets')
+            if not isinstance(targets, dict):
+                raise ValueError('harnesses.json 的 targets 配置无效')
+            specs = targets.values()
+        else:
+            specs = [config]
+        for spec in specs:
+            ref = spec.get('token_file') if isinstance(spec, dict) else None
+            if not isinstance(ref, str) or ref not in SERVICE_TOKEN_NAMES:
+                raise ValueError(f'{name} 引用的服务令牌不在离线迁移白名单中；自定义令牌可使用加密备份迁移')
+            refs.add(ref)
+    return refs
+
+
 def verify(root):
     root = real_directory(root)
     manifest = json.loads(regular(root / MANIFEST).read_text())
     if not isinstance(manifest, dict) or manifest.get('version') != 1 or inventory(root) != manifest.get('files'):
         raise ValueError('迁移清单或 SHA-256 文件校验失败')
+    for ref in _migration_service_refs(root / 'runtime'):
+        if 'runtime/' + ref not in manifest['files']:
+            raise ValueError(f'迁移快照缺少配置引用的服务令牌：{ref}')
     with closing(sqlite3.connect((root / DB).as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
         if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or db.execute('PRAGMA foreign_key_check').fetchone():
             raise ValueError('SQLite 完整性校验失败')
@@ -178,10 +231,12 @@ def snapshot(runtime, wechat, destination):
                     folder = real_directory(runtime / 'inbox-files')
                     copy_private(folder / name, stage / 'runtime/inbox-files' / name)
             copy_private(runtime / 'admin.token', stage / 'runtime/admin.token')
-            for relative in sorted(RUNTIME_SETTINGS):
+            for relative in sorted(RUNTIME_SETTINGS - {'runtime/gemini-api.token'}):
                 source_file = runtime / Path(relative).name
                 if source_file.exists() or source_file.is_symlink():
-                    copy_private(source_file, stage / relative)
+                    copy_private(source_file, stage / relative, service_token=source_file.name in SERVICE_TOKEN_NAMES)
+            if 'gemini-api.token' in _migration_service_refs(stage / 'runtime'):
+                copy_private(runtime / 'gemini-api.token', stage / 'runtime/gemini-api.token', service_token=True)
             copy_private(wechat / 'state.json', stage / 'wechat/state.json')
             cache = wechat / 'attachments'
             if cache.exists() or cache.is_symlink():

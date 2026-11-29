@@ -16,7 +16,7 @@ MAX_SERIES_PER_METRIC = 256
 MAX_TOTAL_SERIES = 1024
 
 LABEL_ALLOWLISTS = {
-    'component': {'backend', 'bridge', 'gemini_proxy', 'codex', 'cc', 'antigravity', 'deepseekharness', 'worker'},
+    'component': {'backend', 'bridge', 'gemini_proxy', 'codex', 'cc', 'antigravity', 'deepseekharness', 'grokbot', 'worker'},
     'method': {'GET', 'POST', 'DELETE', 'PUT', 'PATCH', 'OTHER'},
     'route': {
         '/health', '/metrics', '/api/metrics', '/api/metrics/bridge', '/api/pair',
@@ -56,11 +56,12 @@ LABEL_ALLOWLISTS = {
         '/api/v1/im/watch/state', '/api/v1/im/watch/digest', '/api/v1/im/watch/bootstrap', '/api/v1/im/watch/run',
         '/api/v1/im/watch/topics', '/api/v1/im/watch/topics/:id',
         '/api/v1/im/watch/topics/:id/mute', '/api/v1/im/watch/topics/:id/unmute',
+        '/api/v1/mcp', '/api/v1/grokbot/models', '/api/v1/grokbot/chat/completions',
         '/v1/run', '/v1/media', '/v1/moa', '/v1/moa/cancel', '/v1/moa/health', '/v1/moa/responses', '/v1/responses',
         '/v1/messages', '/v1beta/generate', '/v1/gemini-api/health', '/v1/gemini-api/chat',
         '/v1/gemini-api/media', '/v1/gemini-api/tool', '/static', '/other',
     },
-    'status': {'200', '202', '304', '400', '401', '403', '404', '408', '409', '413', '422', '429', '500', '502', '503', '504', 'none', 'unknown', 'other'},
+    'status': {'200', '202', '304', '400', '401', '403', '404', '405', '406', '408', '409', '413', '415', '422', '429', '500', '502', '503', '504', 'none', 'unknown', 'other'},
     'status_class': {'2xx', '3xx', '4xx', '5xx', 'err'},
     'stage': {
         'dedup_wait', 'rule', 'web_search', 'web_fetch', 'weather_geo', 'weather_forecast',
@@ -71,9 +72,9 @@ LABEL_ALLOWLISTS = {
     'target': {
         'default', 'codex-local', 'codex-cloud', 'cc-local', 'cc-cloud',
         'antigravity-local', 'antigravity-cloud', 'deepseekharness-local', 'deepseekharness-cloud',
-        'gemini-api', 'other',
+        'grokbot-local', 'grokbot-cloud', 'gemini-api', 'other',
     },
-    'provider': {'gemini', 'deepseek', 'bedrock', 'native', 'default', 'agy-oauth', 'other'},
+    'provider': {'gemini', 'deepseek', 'bedrock', 'grokbot', 'native', 'default', 'agy-oauth', 'other'},
     'role': {'primary', 'fallback', 'media', 'other'},
     'kind': {
         'ok', 'provider_quota', 'provider_auth', 'provider_balance', 'provider_overloaded',
@@ -87,8 +88,8 @@ LABEL_ALLOWLISTS = {
     'media_kind': {'image', 'voice_transcript', 'voice_audio', 'video', 'other'},
     'queue': {'inbox', 'outbox', 'other'},
     'state': {'pending', 'ready', 'sending', 'sent', 'failed', 'blocked', 'uncertain', 'failed_input', 'failed_backend', 'queued', 'l0', 'l1', 'l2', 'other'},
-    'source': {'backend', 'bridge', 'gemini_proxy', 'codex-cloud', 'cc-cloud', 'antigravity-cloud', 'deepseekharness-cloud',
-               'codex-local', 'cc-local', 'antigravity-local', 'deepseekharness-local', 'other'},
+    'source': {'backend', 'bridge', 'gemini_proxy', 'codex-cloud', 'cc-cloud', 'antigravity-cloud', 'deepseekharness-cloud', 'grokbot-cloud',
+               'codex-local', 'cc-local', 'antigravity-local', 'deepseekharness-local', 'grokbot-local', 'other'},
     'model': {
         'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-argon', 'gemini-4-carbon',
         'gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3-flash-preview',

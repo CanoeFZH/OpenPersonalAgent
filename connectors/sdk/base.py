@@ -138,6 +138,11 @@ class IMConnector(ABC):
         db.execute('DELETE FROM receipts WHERE id=?', (delivery_id,))
         return int(state == 'sent')
 
+    def deliver_outbox_item(self, item: OutboxMessage, *, recipient_id: str, text: str,
+                            attempt_id: str | None = None) -> None:
+        """Backwards-compatible outbox delivery hook exposing logical `item.id` & `item.kind`."""
+        self.send_text(recipient_id, text)
+
     def drain_outbox_once(self) -> int:
         """Replay saved ACKs, then deliver pending items using the revalidated payload."""
         with self._receipt_journal() as db:
@@ -168,7 +173,7 @@ class IMConnector(ABC):
                            (item.id, 'uncertain', 'Connector stopped before recording the send outcome', attempt_id))
                 state, error = 'sent', None
                 try:
-                    self.send_text(recipient_id, body_text)
+                    self.deliver_outbox_item(item, recipient_id=recipient_id, text=body_text, attempt_id=attempt_id)
                 except (ValueError, PermissionError) as exc:
                     state, error = 'failed', f'{self.platform} send rejected: {str(exc)[:200]}'
                 except Exception as exc:

@@ -28,8 +28,25 @@ from server.bedrock_protocol import (
     valid_region as valid_bedrock_region,
 )
 
-PORTS = {'codex': 8781, 'deepseekharness': 8782, 'cc': 8783, 'antigravity': 8785}
-KEYS = {'codex': 'CODEX_API_KEY', 'deepseekharness': 'DEEPSEEK_API_KEY', 'cc': 'ANTHROPIC_API_KEY', 'antigravity': 'GEMINI_API_KEY'}
+PORTS = {'codex': 8781, 'deepseekharness': 8782, 'cc': 8783, 'antigravity': 8785, 'grokbot': 8786}
+KEYS = {
+    'codex': 'CODEX_API_KEY',
+    'deepseekharness': 'DEEPSEEK_API_KEY',
+    'cc': 'ANTHROPIC_API_KEY',
+    'antigravity': 'GEMINI_API_KEY',
+    'grokbot': 'GROKBOT_API_KEY',
+}
+GROKBOT_ENV_KEYS = (
+    'GROKBOT_API_KEY',
+    'PA_GROKBOT_BASE_URL',
+    'PA_GROKBOT_API_BACKEND',
+    'PA_GROKBOT_MODEL',
+    'PA_GROKBOT_AUTH_HEADER',
+    'PA_GROKBOT_ALLOW_LOOPBACK_HTTP',
+    'PA_GROKBOT_CONFIG',
+    'PA_GROKBOT_EXTRA_HEADERS',
+    'PA_GROKBOT_MAX_TOKENS',
+)
 PROVIDERS = ('native', 'gemini', 'deepseek', 'bedrock')
 ANTIGRAVITY_MODES = ('sdk', 'oauth')
 
@@ -568,6 +585,8 @@ def serve(runtime, credentials):
                     env['PA_HARNESS_PROVIDER'] = provider
                 args += ['--gemini-origin', 'http://127.0.0.1:8784',
                          '--gemini-token-file', str(credentials / 'gemini.token')]
+            elif kind == 'grokbot':
+                env.update(_read_grokbot_env(credentials / 'grokbot.env'))
             else:
                 key = KEYS[kind]
                 entry = (credentials / (kind + '.env')).read_text().strip()
@@ -591,6 +610,53 @@ def serve(runtime, credentials):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+
+
+def _read_grokbot_env(path):
+    values = {}
+    try:
+        raw = private_bytes(path, 64 * 1024).decode('utf-8')
+    except FileNotFoundError:
+        return values
+    except (OSError, ValueError):
+        raise ValueError('grokbot.env 需要仅属主可读且不超过 64 KiB 的普通 UTF-8 文件。') from None
+    for line in raw.replace('\r\n', '\n').split('\n'):
+        if _invalid_grokbot_env_value(line):
+            raise ValueError('grokbot.env 包含非法控制字符。')
+        if '=' in line:
+            k, v = line.split('=', 1)
+            k = k.strip()
+            if k in GROKBOT_ENV_KEYS:
+                values[k] = v
+    return values
+
+
+def _invalid_grokbot_env_value(value):
+    return any(ord(ch) < 32 or ord(ch) == 127 or ch in '\x85\u2028\u2029' for ch in value)
+
+
+def _write_grokbot_env(path, updates, *, validate_backend=False):
+    with (path.parent / '.provider.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = _read_grokbot_env(path)
+        for k, v in updates.items():
+            if k not in GROKBOT_ENV_KEYS:
+                raise ValueError(f'不支持的 grokbot 配置键：{k}')
+            if v is None:
+                current.pop(k, None)
+            else:
+                if _invalid_grokbot_env_value(str(v)):
+                    raise ValueError(f'{k} 包含非法控制字符。')
+                current[k] = str(v)
+        current.setdefault('GROKBOT_API_KEY', '')
+        if validate_backend:
+            from ops import grokbot_adapter
+            grokbot_adapter.resolve_config(current)
+        lines = [f'{k}={current[k]}' for k in GROKBOT_ENV_KEYS if k in current]
+        rendered = '\n'.join(lines) + '\n'
+        if len(rendered.encode('utf-8')) > 64 * 1024:
+            raise ValueError('grokbot.env 不能超过 64 KiB。')
+        private_write(path, rendered)
 
 
 def enable_gemini_api_client(location, runtime, credentials):
@@ -628,10 +694,16 @@ def main(argv=None):
     ag_login = commands.add_parser('antigravity-login', help='在隔离 HOME 锁保护下执行官方 agy acp --login')
     en_gapi = commands.add_parser('enable-gemini-api', help='为当前后端启用 gemini-api CLI 工具与二级容灾接入')
     dis_gapi = commands.add_parser('disable-gemini-api', help='停用当前后端的 gemini-api CLI 接入')
+    gb_backend = commands.add_parser('grokbot-backend', help='配置 GrokBot Harness 的自定义后端地址、协议与模型')
     link = commands.add_parser('link', help='给当前后端登记一个可达的异地 worker')
     commands.add_parser('serve', help='在本机运行独立的开发 worker')
-    for sub in (init, key, link, provider, ag_mode, ag_login, en_gapi, dis_gapi):
+    for sub in (init, key, link, provider, ag_mode, ag_login, en_gapi, dis_gapi, gb_backend):
         sub.add_argument('--location', choices=('local', 'cloud'), default='local', help='当前后端的位置')
+    gb_backend.add_argument('--base-url', help='自定义后端 API 根地址（默认 https://api.x.ai/v1）')
+    gb_backend.add_argument('--api-backend', choices=('chat_completions', 'responses', 'messages'), help='接口协议')
+    gb_backend.add_argument('--model', help='模型 ID（例如 grok-4 或自定义模型名）')
+    gb_backend.add_argument('--auth-header', choices=('bearer', 'x-api-key'), help='认证请求头类型')
+    gb_backend.add_argument('--allow-loopback-http', choices=('0', '1'), help='是否允许本机回环 HTTP 自定义后端')
     key.add_argument('kind', choices=(*PORTS, 'gemini', 'bedrock'))
     provider.add_argument('name', choices=PROVIDERS)
     provider.add_argument('--region', help='Bedrock 区域（默认 us-east-1）')
@@ -718,9 +790,27 @@ def main(argv=None):
         elif args.kind == 'bedrock':
             update_bedrock_key(credentials, value)
             print('AWS Bedrock 凭据已保存；若当前上游已是 bedrock，代理将从下一次请求起读取新密钥。')
+        elif args.kind == 'grokbot':
+            _write_grokbot_env(credentials / 'grokbot.env', {'GROKBOT_API_KEY': value})
+            print('GrokBot 凭据已保存（保留已有自定义后端配置），重启该服务后生效。')
         else:
             private_write(credentials / (args.kind + '.env'), key_name + '=' + value + '\n')
             print('凭据已保存，重启该服务后生效。')
+    elif args.command == 'grokbot-backend':
+        env_path = credentials / 'grokbot.env'
+        updates = {}
+        if args.base_url is not None:
+            updates['PA_GROKBOT_BASE_URL'] = args.base_url.strip() or None
+        if args.api_backend is not None:
+            updates['PA_GROKBOT_API_BACKEND'] = args.api_backend
+        if args.model is not None:
+            updates['PA_GROKBOT_MODEL'] = args.model.strip() or None
+        if args.auth_header is not None:
+            updates['PA_GROKBOT_AUTH_HEADER'] = args.auth_header
+        if args.allow_loopback_http is not None:
+            updates['PA_GROKBOT_ALLOW_LOOPBACK_HTTP'] = args.allow_loopback_http
+        _write_grokbot_env(env_path, updates, validate_backend=True)
+        print('已保存 GrokBot 自定义后端配置，重启 grokbot worker 后生效。')
     elif args.command == 'serve':
         serve(runtime, credentials)
     else:

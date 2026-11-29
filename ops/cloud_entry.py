@@ -8,7 +8,7 @@ import threading
 if __name__ == '__main__' and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from server.http_server import Application, MetricsServer, Server, provision_runner_token
+from server.http_server import Application, MetricsServer, Server, provision_mcp_token, provision_runner_token
 
 
 def _env_with_fallback(primary, fallback, default):
@@ -21,7 +21,7 @@ def _env_with_fallback(primary, fallback, default):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('serve', 'pair', 'metrics-token', 'runner-token'))
+    parser.add_argument('command', choices=('serve', 'pair', 'metrics-token', 'runner-token', 'mcp-token'))
     parser.add_argument('--state-dir', type=Path, default=Path('/data/runtime'))
     parser.add_argument('--host', default='0.0.0.0')
     parser.add_argument('--port', type=int, default=8765)
@@ -33,6 +33,11 @@ def main():
         rpath, tok, created = provision_runner_token(args.state_dir)
         action = '已新建' if created else '已校验现有'
         print(f'隔离 runner 令牌{action}并保存在：{rpath}（0600，长度 {len(tok)}）', flush=True)
+        return
+    if args.command == 'mcp-token':
+        mpath, tok, created = provision_mcp_token(args.state_dir)
+        action = '已新建' if created else '已校验现有'
+        print(f'隔离 MCP / GrokBot 令牌{action}并保存在：{mpath}（0600，长度 {len(tok)}）', flush=True)
         return
     for name in ('state.sqlite3', 'admin.token'):
         path = args.state_dir / name

@@ -37,6 +37,10 @@ from .store_base import (
 )
 
 
+class ExternalMemoryDuplicate(ValueError):
+    """Let an MCP retry roll back its synthetic source and return an empty duplicate receipt."""
+
+
 class MemoryRepository:
     def _migrate_memory(self):
         from . import store_migrations
@@ -83,8 +87,12 @@ class MemoryRepository:
 
     def memory_enabled(self):
         with self.read_connection() as conn:
-            row = conn.execute("SELECT value FROM meta WHERE key='memory_enabled'").fetchone()
-            return not row or row[0] == '1'
+            return self._memory_enabled(conn)
+
+    @staticmethod
+    def _memory_enabled(conn):
+        row = conn.execute("SELECT value FROM meta WHERE key='memory_enabled'").fetchone()
+        return not row or row[0] == '1'
 
     def _reset_conversation_context(self):
         # Prior replies can paraphrase an old fact. Keep chat history for the owner,
@@ -174,20 +182,53 @@ class MemoryRepository:
                 )
                 memory_id = existing['id']
             else:
-                memory_id, stamp = uid(), now_iso()
-                imp = personal.compute_importance(text, fact.topic, kind)
-                tags_json = json.dumps(personal.extract_keywords(text, fact.topic), ensure_ascii=False)
-                self.db.execute(
-                    """INSERT INTO memories(id,text,source_message_id,created_at,kind,topic,slot,updated_at,importance,tags)
-                       VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                    (memory_id, text, source_message_id, stamp, kind, fact.topic, fact.slot, stamp, imp, tags_json),
-                )
-                self._bump_memory_context_version()
+                return self._insert_memory_row(source_message_id, fact, kind)
             return self._memory_row(self.db.execute('SELECT * FROM memories WHERE id=?', (memory_id,)).fetchone())
 
-    def list_memories(self):
+    def _insert_memory_row(self, source_message_id, fact, kind):
+        memory_id, stamp = uid(), now_iso()
+        imp = personal.compute_importance(fact.text, fact.topic, kind)
+        tags_json = json.dumps(personal.extract_keywords(fact.text, fact.topic), ensure_ascii=False)
+        self.db.execute(
+            """INSERT INTO memories(id,text,source_message_id,created_at,kind,topic,slot,updated_at,importance,tags)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (memory_id, fact.text, source_message_id, stamp, kind, fact.topic, fact.slot, stamp, imp, tags_json),
+        )
+        self._bump_memory_context_version()
+        return self._memory_row(self.db.execute('SELECT * FROM memories WHERE id=?', (memory_id,)).fetchone())
+
+    def insert_external_memory(self, source_message_id, text, topic='other'):
+        """Atomically insert an explicit external fact, honoring owner controls and preserving history."""
+        text = string(text, 'text', 1000)
+        if not isinstance(topic, str) or topic not in personal.VALID_TOPICS:
+            raise ValueError('记忆分类不支持')
+        if personal.SECRET.search(text):
+            raise ValueError('拒绝将密码、密钥或敏感号码写入长期记忆')
+        fact = personal.make_fact(text, topic)
+        with self.transaction():
+            self._source(source_message_id)
+            if not self._memory_enabled(self.db):
+                raise ValueError('长期记忆当前已暂停')
+            excluded = self.db.execute('SELECT 1 FROM memory_exclusions WHERE slot=?', (fact.slot,)).fetchone()
+            forgotten = self.db.execute(
+                """SELECT 1 FROM memory_forgotten_terms WHERE source_message_id=? OR
+                   (term != '' AND (instr(?, term) > 0 OR instr(?, term) > 0)) LIMIT 1""",
+                (source_message_id, personal.normalized(text), text.casefold()),
+            ).fetchone()
+            if excluded or forgotten:
+                raise ValueError('该内容已被用户排除或遗忘，拒绝写入')
+            outcome = self._classify_memory_candidate(self.db, fact)['outcome']
+            if outcome == 'duplicate':
+                raise ExternalMemoryDuplicate()
+            if outcome == 'conflict':
+                raise ValueError('与已有长期记忆槽位冲突，外部写入不得静默覆盖主人记忆')
+            return self._insert_memory_row(source_message_id, fact, 'explicit')
+
+    def list_memories(self, *, limit=None):
         with self.read_connection() as conn:
-            return [self._memory_row(r) for r in conn.execute("SELECT * FROM memories WHERE superseded='0' ORDER BY updated_at,rowid")]
+            rows = conn.execute("SELECT * FROM memories WHERE superseded='0' ORDER BY updated_at,rowid LIMIT ?",
+                                (-1 if limit is None else limit,))
+            return [self._memory_row(r) for r in rows]
 
     def update_memory(self, memory_id, text, topic=None):
         text = string(text, 'memory', 2000)
@@ -613,27 +654,27 @@ class MemoryRepository:
     def classify_proactive_memory_candidate(self, text, topic):
         """Classify candidate as 'new', 'duplicate', or 'conflict' WITHOUT mutating memories."""
         fact = personal.make_fact(text, topic or 'other')
-        norm_new = personal.normalized(text)
         with self.read_connection() as conn:
-            exact = conn.execute(
-                "SELECT * FROM memories WHERE superseded='0' AND (slot=? OR text=?) LIMIT 1",
-                (fact.slot, text),
-            ).fetchone()
-            if exact is not None:
-                if personal.normalized(exact['text']) == norm_new:
-                    return {'outcome': 'duplicate', 'existing_id': exact['id']}
-                return {'outcome': 'conflict', 'existing_id': exact['id']}
-            cands = conn.execute(
-                "SELECT * FROM memories WHERE superseded='0' AND topic=?",
-                (fact.topic,),
-            ).fetchall()
-            for cand in cands:
-                norm_old = personal.normalized(cand['text'])
-                if norm_old == norm_new or (norm_new in norm_old and len(norm_new) <= len(norm_old)):
-                    return {'outcome': 'duplicate', 'existing_id': cand['id']}
-                if personal.is_near_duplicate(cand['text'], text, fact.topic):
-                    return {'outcome': 'conflict', 'existing_id': cand['id']}
-            return {'outcome': 'new', 'existing_id': None}
+            return self._classify_memory_candidate(conn, fact)
+
+    @staticmethod
+    def _classify_memory_candidate(conn, fact):
+        norm_new = personal.normalized(fact.text)
+        exact = conn.execute(
+            "SELECT id, text FROM memories WHERE superseded='0' AND (slot=? OR text=?) LIMIT 1",
+            (fact.slot, fact.text),
+        ).fetchone()
+        if exact is not None:
+            if personal.normalized(exact['text']) == norm_new:
+                return {'outcome': 'duplicate', 'existing_id': exact['id']}
+            return {'outcome': 'conflict', 'existing_id': exact['id']}
+        candidates = conn.execute("SELECT id, text FROM memories WHERE superseded='0' AND topic=?", (fact.topic,))
+        for cand in candidates:
+            if norm_new in personal.normalized(cand['text']):
+                return {'outcome': 'duplicate', 'existing_id': cand['id']}
+            if personal.is_near_duplicate(cand['text'], fact.text, fact.topic):
+                return {'outcome': 'conflict', 'existing_id': cand['id']}
+        return {'outcome': 'new', 'existing_id': None}
 
     def insert_proactive_memory(self, *, source_message_id, text, topic):
         """Insert-only automatic memory capture (never overwrites existing/conflicting rows)."""
