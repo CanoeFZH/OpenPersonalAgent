@@ -105,7 +105,13 @@ def stopped_worker(directory):
 
 def copy_private(source, target, *, service_token=False):
     target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    source_path = Path(source)
+    if source_path.is_symlink():
+        raise ValueError('迁移文件不能是符号链接')
+    try:
+        fd = os.open(source_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise ValueError('迁移文件不存在或无法读取') from exc
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):

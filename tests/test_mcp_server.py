@@ -8,6 +8,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from server.agent import Agent
+from server.grokbot_compat import GrokBotCompatHandler
+from server.inbox import Inbox
 from server.mcp_server import McpPolicy, McpServer, load_mcp_policy
 from server.store import Store
 
@@ -116,8 +119,67 @@ class McpStoreTests(unittest.TestCase):
         self.assertEqual(self.call('notify_owner', text='New notice', dedupe_key='next')['code'], -32602)
         self.assertEqual(len(self.store.list_system_notifications()), 1)
 
+    def test_inbox_and_item_tools_return_bounded_store_rows(self):
+        app = self.server.app
+        app.mcp_policy = McpPolicy(grants=frozenset({'inbox:read', 'items:read', 'items:write'}))
+        app.state_dir = self.root
+        app.agent.mode = 'demo'
+        app.inbox = Inbox(app)
+        for key in ('older', 'newer'):
+            entry = app.inbox.upload({'source': 'manual', 'request_id': key, 'text': key})['entry']
+        with self.store.transaction():
+            self.store.db.execute('UPDATE inbox_entries SET summary=? WHERE id=?', ('normal summary', entry['id']))
+        self.assertEqual([row['id'] for row in self.call('list_inbox', limit=1)['entries']], [entry['id']])
+        detail = self.call('get_inbox_entry', entry_id=entry['id'])
+        self.assertEqual((detail['summary'], detail['preview']), ('normal summary', 'newer'))
+        self.assertNotIn('extracted_text', detail)
+        first = self.call('create_item', title='older task')['item']
+        self.call('create_item', title='newer task')
+        self.call('update_item', item_id=first['id'], status='done')
+        rows = self.call('list_items', status='done', limit=1)['items']
+        self.assertEqual([row['id'] for row in rows], [first['id']])
+
+    def test_compat_rejects_ambiguous_json_and_binds_request_options_on_retry(self):
+        app = self.server.app
+        app.mcp_policy = McpPolicy()
+        compat = GrokBotCompatHandler(app)
+        request = {'messages': [{'role': 'user', 'content': 'hello'}], 'user': 'one'}
+        with patch.object(app.agent, 'external_chat', create=True, return_value={'reply': 'hello'}) as chat:
+            for raw in (b'{"messages":[],"messages":[{"role":"user","content":"hi"}]}',
+                        b'{"messages":[{"role":"user","content":"hi"}],"temperature":NaN}'):
+                self.assertEqual(compat.chat_completions(raw)[0], 400)
+            chat.assert_not_called()
+            def send(**changes):
+                return compat.chat_completions(json.dumps({**request, **changes}).encode(), idempotency_key='retry')
+            self.assertEqual(send()[0], 200)
+            status, _, data = send(stream=True)
+            self.assertEqual(status, 200)
+            self.assertIn(b'[DONE]', data)
+            self.assertEqual(send(user='two')[0], 409)
+            chat.assert_called_once()
+
+    def test_external_model_turn_never_reads_owner_store_or_applies_proposed_actions(self):
+        agent = Agent(self.store, demo=True)
+        agent.base, agent.model, agent.key = 'https://fixture.invalid/v1', 'fixture', 'synthetic-key'
+        agent.mode = 'model'
+        caller = [{'role': 'user', 'content': 'fixture question'}]
+        with (patch.object(self.store, 'read_connection', side_effect=AssertionError),
+              patch.object(self.store, 'transaction', side_effect=AssertionError),
+              patch.object(agent, '_default_model_request', return_value={
+                  'reply': 'fixture answer', 'actions': [{'type': 'create_item', 'title': 'unused'}],
+              }) as provider):
+            self.assertEqual(agent.external_chat(caller), {'reply': 'fixture answer', 'mode': 'model'})
+            sent, = provider.call_args.args
+            self.assertEqual((sent[0]['role'], sent[1:]), ('system', caller))
+            self.assertTrue(provider.call_args.kwargs['external'])
+            with self.assertRaises(PermissionError):
+                agent.external_chat(caller, target='grokbot-local')
+            provider.assert_called_once()
+
     def test_malformed_jsonrpc_preserves_response_shape(self):
         rpc = self.server.handle_http
+        status, _, body = rpc(b'{"jsonrpc":"2.0","method":"ping","method":"initialize","id":1}')
+        self.assertEqual((status, json.loads(body)['error']['code']), (400, -32700))
         with patch('server.mcp_server.json.loads', side_effect=RecursionError):
             status, _, body = rpc(b'[]')
         self.assertEqual((status, json.loads(body)['error']['code']), (400, -32700))

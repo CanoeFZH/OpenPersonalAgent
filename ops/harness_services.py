@@ -19,6 +19,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from ops import agy_cli_adapter
+from server.grokbot_env import GROKBOT_ENV_KEYS, MAX_ENV_BYTES, invalid_env_value, read_grokbot_env
 from server.harnesses import TARGETS, HarnessError, validate_origin
 from server.gemini_proxy import GEMINI_MODEL_RE, private_bytes, private_text
 from server.bedrock_protocol import (
@@ -36,17 +37,6 @@ KEYS = {
     'antigravity': 'GEMINI_API_KEY',
     'grokbot': 'GROKBOT_API_KEY',
 }
-GROKBOT_ENV_KEYS = (
-    'GROKBOT_API_KEY',
-    'PA_GROKBOT_BASE_URL',
-    'PA_GROKBOT_API_BACKEND',
-    'PA_GROKBOT_MODEL',
-    'PA_GROKBOT_AUTH_HEADER',
-    'PA_GROKBOT_ALLOW_LOOPBACK_HTTP',
-    'PA_GROKBOT_CONFIG',
-    'PA_GROKBOT_EXTRA_HEADERS',
-    'PA_GROKBOT_MAX_TOKENS',
-)
 PROVIDERS = ('native', 'gemini', 'deepseek', 'bedrock')
 ANTIGRAVITY_MODES = ('sdk', 'oauth')
 
@@ -613,26 +603,7 @@ def serve(runtime, credentials):
 
 
 def _read_grokbot_env(path):
-    values = {}
-    try:
-        raw = private_bytes(path, 64 * 1024).decode('utf-8')
-    except FileNotFoundError:
-        return values
-    except (OSError, ValueError):
-        raise ValueError('grokbot.env 需要仅属主可读且不超过 64 KiB 的普通 UTF-8 文件。') from None
-    for line in raw.replace('\r\n', '\n').split('\n'):
-        if _invalid_grokbot_env_value(line):
-            raise ValueError('grokbot.env 包含非法控制字符。')
-        if '=' in line:
-            k, v = line.split('=', 1)
-            k = k.strip()
-            if k in GROKBOT_ENV_KEYS:
-                values[k] = v
-    return values
-
-
-def _invalid_grokbot_env_value(value):
-    return any(ord(ch) < 32 or ord(ch) == 127 or ch in '\x85\u2028\u2029' for ch in value)
+    return read_grokbot_env(path, missing_ok=True)
 
 
 def _write_grokbot_env(path, updates, *, validate_backend=False):
@@ -645,7 +616,7 @@ def _write_grokbot_env(path, updates, *, validate_backend=False):
             if v is None:
                 current.pop(k, None)
             else:
-                if _invalid_grokbot_env_value(str(v)):
+                if invalid_env_value(str(v)):
                     raise ValueError(f'{k} 包含非法控制字符。')
                 current[k] = str(v)
         current.setdefault('GROKBOT_API_KEY', '')
@@ -654,7 +625,7 @@ def _write_grokbot_env(path, updates, *, validate_backend=False):
             grokbot_adapter.resolve_config(current)
         lines = [f'{k}={current[k]}' for k in GROKBOT_ENV_KEYS if k in current]
         rendered = '\n'.join(lines) + '\n'
-        if len(rendered.encode('utf-8')) > 64 * 1024:
+        if len(rendered.encode('utf-8')) > MAX_ENV_BYTES:
             raise ValueError('grokbot.env 不能超过 64 KiB。')
         private_write(path, rendered)
 
@@ -814,7 +785,7 @@ def main(argv=None):
     elif args.command == 'serve':
         serve(runtime, credentials)
     else:
-        print(f'已登记三个{("本地" if where == "local" else "云端")}服务，凭据目录 {credentials}')
+        print(f'已登记 {len(PORTS)} 个{("本地" if where == "local" else "云端")}服务，凭据目录 {credentials}')
 
 
 if __name__ == '__main__':

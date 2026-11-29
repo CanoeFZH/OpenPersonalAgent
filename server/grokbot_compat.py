@@ -24,6 +24,7 @@ import threading
 import time
 from typing import Any
 
+from .mcp_server import parse_config_json
 from .store import uid
 
 MAX_COMPAT_BODY = 256 * 1024
@@ -184,7 +185,7 @@ class GrokBotCompatHandler:
         if len(raw_body) > MAX_COMPAT_BODY:
             return openai_error(413, 'Request body exceeds 256 KiB limit', code='payload_too_large')
         try:
-            doc = json.loads(raw_body.decode('utf-8')) if raw_body else None
+            doc = parse_config_json(raw_body)
             model, messages, stream = parse_chat_completion_request(doc)
         except (ValueError, RecursionError) as exc:
             return openai_error(400, str(exc))
@@ -193,11 +194,13 @@ class GrokBotCompatHandler:
         clean_idem = (idempotency_key or '').strip()
         if clean_idem and len(clean_idem) > 128:
             return openai_error(400, 'Idempotency-Key exceeds 128 characters')
-        req_hash = hashlib.sha256(
-            json.dumps({'model': model, 'messages': messages}, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-        ).hexdigest()
         cache_key = (principal_fp, clean_idem) if clean_idem else None
         if cache_key is not None:
+            # A retry may select a different wire format for the same completion.
+            request_fields = {key: value for key, value in doc.items() if key != 'stream'}
+            req_hash = hashlib.sha256(json.dumps(
+                request_fields, sort_keys=True, separators=(',', ':'),
+            ).encode('ascii')).hexdigest()
             with self._idem_lock:
                 hit = self._idem.get(cache_key)
                 if hit is not None:

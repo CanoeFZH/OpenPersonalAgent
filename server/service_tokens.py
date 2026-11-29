@@ -9,7 +9,8 @@ import stat
 _ROLE_FILES = ('admin.token', 'metrics.token', 'runner.token', 'mcp.token')
 _RESERVED_FILES = {
     *_ROLE_FILES, 'model.json', 'harnesses.json',
-    'gemini_api.json', 'mcp_policy.json', 'state.sqlite3', 'backup.key',
+    'gemini_api.json', 'mcp_policy.json', 'state.sqlite3', 'state.sqlite3-wal',
+    'state.sqlite3-shm', 'backup.key',
 }
 
 
@@ -33,6 +34,8 @@ def read_service_token(directory, relative_name):
     if path.resolve() != path:
         raise ValueError('Invalid service token path')
     token, info = _read_token_file(path)
+    if info.st_nlink != 1:
+        raise ValueError('Service token file must have a single hard link')
     if not re.fullmatch(rb'[!-~]{16,4096}', token):
         raise ValueError('Invalid service token')
     for role in _ROLE_FILES:
@@ -42,11 +45,4 @@ def read_service_token(directory, relative_name):
             continue
         if hmac.compare_digest(token, role_token):
             raise ValueError('Role credential cannot be used as a service token')
-    if info.st_nlink > 1:
-        for reserved in _RESERVED_FILES.difference(_ROLE_FILES):
-            try:
-                if os.path.samestat(info, (directory / reserved).stat()):
-                    raise ValueError('Reserved service token file')
-            except FileNotFoundError:
-                continue
     return token.decode('ascii')

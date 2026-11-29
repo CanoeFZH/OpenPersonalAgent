@@ -86,15 +86,18 @@ class ItemsRepository:
                     event['snapshot'] = json.loads(event['snapshot'])
             return item
 
-    def list_items(self, history=False, limit=None):
+    def list_items(self, history=False, limit=None, *, status=None):
         with self.read_connection() as conn:
             sql = '''SELECT i.*, m.text AS original_text, m.channel AS source_channel
-                FROM items i JOIN messages m ON m.id=i.source_message_id
-                ORDER BY i.created_at DESC, i.rowid DESC'''
-            params = ()
+                FROM items i JOIN messages m ON m.id=i.source_message_id'''
+            params = []
+            if status is not None:
+                sql += ' WHERE i.status=?'
+                params.append(status)
+            sql += ' ORDER BY i.created_at DESC, i.rowid DESC'
             if limit is not None:
                 sql += ' LIMIT ?'
-                params = (int(limit),)
+                params.append(int(limit))
             items = [self._item(r) for r in conn.execute(sql, params).fetchall()]
             if history and items:
                 by_item = {item['id']: [] for item in items}

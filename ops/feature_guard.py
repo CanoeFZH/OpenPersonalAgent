@@ -92,6 +92,7 @@ HARNESS_REBUILD_MAP = {
     'server/adapter_output.py': WORKER_IMAGES,
     'server/media_payload.py': WORKER_IMAGES,
     'server/harness_worker.py': WORKER_IMAGES,
+    'server/grokbot_env.py': WORKER_IMAGES,
     'server/net_security.py': WORKER_IMAGES,
     'server/telemetry.py': WORKER_IMAGES,
     'server/gemini_api_cli.py': ('gemini-proxy',),

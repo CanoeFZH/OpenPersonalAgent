@@ -337,9 +337,10 @@ class Inbox:
             row = conn.execute('SELECT * FROM inbox_entries WHERE id=?', (entry_id,)).fetchone()
             return self._entry(conn, row)
 
-    def list(self):
+    def list(self, *, limit=None):
         with self.store.read_connection() as conn:
-            rows = conn.execute('SELECT * FROM inbox_entries ORDER BY created_at DESC,rowid DESC').fetchall()
+            rows = conn.execute('SELECT * FROM inbox_entries ORDER BY created_at DESC,rowid DESC LIMIT ?',
+                                (-1 if limit is None else limit,))
             return {'items': [self._entry(conn, row, detail=False) for row in rows], 'mode': self.app.agent.mode}
 
     @staticmethod

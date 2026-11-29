@@ -1394,12 +1394,17 @@ def _validate_service_token_ref(token_file):
     if not isinstance(token_file, str):
         raise BackupError('运行配置缺少令牌文件引用')
     raw = token_file.strip()
-    if (not raw or raw != token_file or '/' in raw or '\\' in raw or '\x00' in raw
-            or not CUSTOM_SERVICE_TOKEN_NAME_RE.fullmatch(raw)):
+    if not raw or raw != token_file or '\\' in raw or '\x00' in raw:
         raise BackupError(f'运行配置引用了非法令牌文件名：{token_file!r}')
-    if not _is_candidate_custom_service_token_member('runtime/' + raw):
-        raise BackupError(f'运行配置禁止引用受保护的角色/系统令牌：{raw}')
-    return 'runtime/' + raw
+    p = Path(raw)
+    if p.is_absolute() or '..' in p.parts or len(p.parts) != 1:
+        raise BackupError(f'运行配置引用了非法令牌文件名：{token_file!r}')
+    leaf = p.parts[0]
+    if not CUSTOM_SERVICE_TOKEN_NAME_RE.fullmatch(leaf):
+        raise BackupError(f'运行配置引用了非法令牌文件名：{token_file!r}')
+    if not _is_candidate_custom_service_token_member('runtime/' + leaf):
+        raise BackupError(f'运行配置禁止引用受保护的角色/系统令牌：{leaf}')
+    return 'runtime/' + leaf
 
 
 def _read_config_json(path, max_bytes):

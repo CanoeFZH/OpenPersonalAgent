@@ -36,7 +36,7 @@ from .web_access import WebAccess
 from .wechat_media import WechatMedia
 from .im_gateway import IMGateway
 from .mcp_server import MAX_MCP_BODY, McpServer, load_mcp_policy, parse_config_json
-from .grokbot_compat import GrokBotCompatHandler, MAX_COMPAT_BODY
+from .grokbot_compat import GrokBotCompatHandler, MAX_COMPAT_BODY, openai_error
 from .media_payload import MAX_MEDIA_BODY
 from .telemetry import (
     MetricsRegistry,
@@ -1091,6 +1091,30 @@ class Application:
         self.im_gateway.ack_outbox(delivery_id, payload)
 
 
+def _header_values(headers, name):
+    if hasattr(headers, 'get_all'):
+        return list(headers.get_all(name) or [])
+    if isinstance(headers, dict):
+        low = name.lower()
+        values = []
+        for key, value in headers.items():
+            if isinstance(key, str) and key.lower() == low and value is not None:
+                if isinstance(value, (list, tuple)):
+                    values.extend(value)
+                else:
+                    values.append(value)
+        return values
+    val = headers.get(name) if headers is not None else None
+    return [val] if val is not None else []
+
+
+def _single_header(headers, name, default=None, *, error=ValueError):
+    values = _header_values(headers, name)
+    if len(values) > 1:
+        raise error(f'不允许重复的 {name} 请求头')
+    return values[0] if values else default
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'PersonalAgent/0.4'
     timeout = 15
@@ -1098,7 +1122,7 @@ class Handler(BaseHTTPRequestHandler):
     def parse_request(self):
         if not super().parse_request():
             return False
-        auth_headers = self.headers.get_all('Authorization') or []
+        auth_headers = _header_values(self.headers, 'Authorization')
         if len(auth_headers) > 1:
             self.json_response(401, {'error': {'code': 'unauthorized', 'message': '不允许重复的 Authorization 请求头'}})
             return False
@@ -1130,11 +1154,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
 
     def raw_body(self, limit):
-        if self.headers.get_all('Transfer-Encoding'):
+        if _header_values(self.headers, 'Transfer-Encoding'):
             raise ValueError('不支持分块请求')
-        sizes = self.headers.get_all('Content-Length', [])
-        size = sizes[0] if sizes else '0'
-        if len(sizes) > 1 or not size.isascii() or not size.isdecimal():
+        size = _single_header(self.headers, 'Content-Length', '0')
+        if not size.isascii() or not size.isdecimal():
             raise ValueError('请求长度无效')
         length = int(size)
         if length > limit:
@@ -1262,14 +1285,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise ForbiddenError('当前令牌无权访问外部 MCP / GrokBot 接口')
             if raw_path != path:
                 raise ForbiddenError('请求路径不规范')
-            origins = self.headers.get_all('Origin', [])
-            if len(origins) > 1 or not app.mcp_policy.origin_allowed(self.headers.get('Origin')):
+            origin = _single_header(self.headers, 'Origin', error=ForbiddenError)
+            if not app.mcp_policy.origin_allowed(origin):
                 raise ForbiddenError('Origin 未在允许列表中')
-            hops = self.headers.get_all('X-OPA-Hop', [])
-            if len(hops) > 1 or (hops and not re.fullmatch(r'[0-9]+', hops[0])):
+            content_type = _single_header(self.headers, 'Content-Type', '')
+            hop_header = _single_header(self.headers, 'X-OPA-Hop', '0')
+            if not re.fullmatch(r'[0-9]+', hop_header):
                 raise ValueError('X-OPA-Hop 必须为非负整数')
-            hop = int(hops[0]) if hops else 0
-            principal_fp = digest(auth_header[7:])[:16]
+            hop = int(hop_header)
+            principal_fp = digest(auth_header[7:])[:32]
             if path == '/api/v1/mcp':
                 if self.command in ('GET', 'DELETE'):
                     self.raw_response(
@@ -1282,13 +1306,18 @@ class Handler(BaseHTTPRequestHandler):
                     raise ForbiddenError('MCP 端点仅支持 POST')
                 st, hdrs, raw_out = app.mcp_server.handle_http(
                     self.raw_body(MAX_MCP_BODY),
-                    content_type=self.headers.get('Content-Type', ''),
-                    accept=self.headers.get('Accept', ''),
-                    origin=self.headers.get('Origin'),
-                    principal_id=f'{role}-{principal_fp[:8]}',
+                    content_type=content_type,
+                    accept=', '.join(_header_values(self.headers, 'Accept')),
+                    origin=origin,
+                    principal_id=f'{role}-{principal_fp}',
                     hop=hop,
                 )
                 self.raw_response(st, hdrs, raw_out)
+                return
+            if not app.mcp_policy.has_grant('chat'):
+                self.raw_response(*openai_error(
+                    403, 'Caller credential does not grant chat access', err_type='permission_error', code='forbidden',
+                ))
                 return
             if path == '/api/v1/grokbot/models':
                 if self.command != 'GET':
@@ -1308,13 +1337,12 @@ class Handler(BaseHTTPRequestHandler):
                     json.dumps({'error': {'message': 'Method not allowed', 'type': 'invalid_request_error', 'code': 'method_not_allowed'}}).encode('utf-8'),
                 )
                 return
-            if len(self.headers.get_all('Idempotency-Key', [])) > 1:
-                raise ValueError('不允许重复的 Idempotency-Key 请求头')
+            idempotency_key = _single_header(self.headers, 'Idempotency-Key')
             st, hdrs, raw_out = app.grokbot_compat.chat_completions(
                 self.raw_body(MAX_COMPAT_BODY),
-                content_type=self.headers.get('Content-Type', ''),
+                content_type=content_type,
                 principal_fp=principal_fp,
-                idempotency_key=self.headers.get('Idempotency-Key'),
+                idempotency_key=idempotency_key,
                 hop=hop,
             )
             self.raw_response(st, hdrs, raw_out)
@@ -1949,7 +1977,7 @@ class MetricsHandler(BaseHTTPRequestHandler):
     def parse_request(self):
         if not super().parse_request():
             return False
-        auth_headers = self.headers.get_all('Authorization') or []
+        auth_headers = _header_values(self.headers, 'Authorization')
         if len(auth_headers) > 1:
             self._json(401, {'error': {'code': 'unauthorized', 'message': '不允许重复的 Authorization 请求头'}})
             return False

@@ -274,7 +274,7 @@ class McpServer:
         self.server_version = server_version
 
     def _principal_channel(self, principal_id: str) -> str:
-        clean = re.sub(r'[^a-zA-Z0-9_-]', '', str(principal_id or 'mcp'))[:32] or 'mcp'
+        clean = re.sub(r'[^a-zA-Z0-9_-]', '', str(principal_id or 'mcp'))[:64] or 'mcp'
         return f'mcp:{clean}'
 
     def _effective_policy(self) -> McpPolicy:
@@ -556,10 +556,8 @@ class McpServer:
             lim = args.get('limit', 20)
             if type(lim) is not int or not 1 <= lim <= 50:
                 raise ValueError('limit 必须为 1 至 50 的整数')
-            items = self.app.store.list_items()
-            if st_filter:
-                items = [i for i in items if i['status'] == st_filter]
-            return _tool_text({'items': [_bounded_item_projection(i) for i in items[:lim]]})
+            items = self.app.store.list_items(limit=lim, status=st_filter)
+            return _tool_text({'items': [_bounded_item_projection(i) for i in items]})
 
         if name == 'create_item':
             self._require_grant(policy, 'items:write')
@@ -619,7 +617,7 @@ class McpServer:
             lim = args.get('limit', 15)
             if type(lim) is not int or not 1 <= lim <= 30:
                 raise ValueError('limit 必须为 1 至 30 的整数')
-            entries = (self.app.inbox.list().get('entries') or [])[:lim]
+            entries = self.app.inbox.list(limit=lim)['items']
             return _tool_text({
                 'entries': [
                     {
@@ -643,7 +641,7 @@ class McpServer:
                 'title': (entry.get('title') or '')[:160],
                 'filename': (entry.get('filename') or '')[:120],
                 'parse_status': entry.get('parse_status') or '',
-                'summary': (entry.get('quick_summary') or '')[:500],
+                'summary': (entry.get('quick_summary') or entry.get('summary') or '')[:500],
                 'preview': (entry.get('extracted_preview') or '')[:500],
                 'created_at': entry.get('created_at') or '',
             })
@@ -860,7 +858,7 @@ class McpServer:
             return 413, {'Content-Type': 'application/json; charset=utf-8'}, body
 
         try:
-            parsed = json.loads(raw_body.decode('utf-8'), parse_constant=_invalid_json_constant)
+            parsed = parse_config_json(raw_body)
         except (UnicodeDecodeError, ValueError, RecursionError):
             body = json.dumps(_rpc_error(None, -32700, 'Parse error'), ensure_ascii=False).encode('utf-8')
             return 400, {'Content-Type': 'application/json; charset=utf-8'}, body

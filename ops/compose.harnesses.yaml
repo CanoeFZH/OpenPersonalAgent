@@ -118,8 +118,12 @@ services:
     <<: *worker
     build: {context: .., dockerfile: ops/Dockerfile.harness, target: grokbot}
     image: personal-agent-harness-grokbot:local
-    env_file: ["${PA_HARNESS_DIR:?set PA_HARNESS_DIR}/grokbot.env"]
     volumes:
+      - type: bind
+        source: "${PA_HARNESS_DIR:?set PA_HARNESS_DIR}/grokbot.env"
+        target: /run/grokbot.env
+        read_only: true
+        bind: {create_host_path: false}
       - type: bind
         source: "${PA_RUNTIME_DIR:?set PA_RUNTIME_DIR}/grokbot-cloud.token"
         target: /run/harness.token
@@ -128,7 +132,7 @@ services:
     ports: ["127.0.0.1:8786:8786"]
     networks:
       assistant: {aliases: [pa-harness-grokbot]}
-    command: ["--kind", "grokbot", "--token-file", "/run/harness.token", "--host", "0.0.0.0", "--port", "8786"]
+    command: ["--kind", "grokbot", "--grokbot-env-file", "/run/grokbot.env", "--token-file", "/run/harness.token", "--host", "0.0.0.0", "--port", "8786"]
 
 networks:
   assistant:

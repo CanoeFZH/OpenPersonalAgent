@@ -1,6 +1,7 @@
 """GrokBot subprocess, provider protocol and TLS contracts with an offline transport."""
 from pathlib import Path
 import json
+import os
 import ssl
 import sys
 import tempfile
@@ -10,9 +11,47 @@ from unittest.mock import Mock, patch
 from ops import grokbot_adapter as adapter, harness_services
 from server import harness_worker
 from server.net_security import PinnedHTTPSConnection, pinned_request
+from server.service_tokens import read_service_token
 
 
 class GrokBotAdapterTests(unittest.TestCase):
+    def test_service_credentials_require_a_single_link_and_exclude_sqlite_sidecars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            token = root / 'fixture.token'
+            token.write_text('synthetic-worker-token')
+            self.assertEqual(read_service_token(root, './fixture.token'), 'synthetic-worker-token')
+            alias = root / 'custom.token'
+            os.link(token, alias)
+            with self.assertRaises(ValueError):
+                read_service_token(root, alias.name)
+            for name in ('state.sqlite3-shm', 'state.sqlite3-wal'):
+                with self.subTest(name=name):
+                    (root / name).write_text('synthetic-worker-token')
+                    with self.assertRaises(ValueError):
+                        read_service_token(root, name)
+
+    def test_text_plan_round_trip_for_each_upstream_protocol(self):
+        plan = {'reply': 'synthetic fixture', 'actions': []}
+        answer = json.dumps(plan)
+        cases = (
+            ('chat_completions', '/v1/chat/completions', {'choices': [{'message': {'content': answer}}]}),
+            ('responses', '/v1/responses', {'status': 'completed', 'output_text': answer}),
+            ('messages', '/v1/messages', {'content': [{'type': 'text', 'text': answer}]}),
+        )
+        for backend, path, envelope in cases:
+            with self.subTest(backend=backend):
+                config = adapter.resolve_config({'PA_GROKBOT_API_BACKEND': backend})
+                with patch.object(adapter, 'resolve_and_validate_target') as resolve, patch.object(
+                    adapter, 'pinned_request', return_value=(200, {}, json.dumps(envelope).encode())
+                ) as send:
+                    result = adapter.run_turn({'messages': [{'role': 'user', 'content': 'hello'}]},
+                                              api_key='fixture', config=config)
+                self.assertEqual(result, plan)
+                self.assertEqual(resolve.call_args.args[0], 'https://api.x.ai' + path)
+                self.assertEqual(json.loads(send.call_args.kwargs['body'])['model'], config['model'])
+                send.assert_called_once()
+
     def test_only_selected_auth_header_can_carry_the_worker_key(self):
         for header in ('Host', 'Authorization', 'Cookie', 'Proxy-Authorization', 'x-api-key', 'Connection'):
             with self.subTest(header=header), self.assertRaises(adapter.AdapterConfigError):
@@ -138,10 +177,18 @@ class GrokBotAdapterTests(unittest.TestCase):
                 '[models]\ndefault = "absent"\n[model.custom]\nmodel = "custom"',
                 '[model.one]\nmodel = "one"\n[model.two]\nmodel = "two"',
                 '[model.custom]\nbase_url = 12',
+                '[model.custom]\nmax_tokens = "64"',
+                '[model.custom]\nmax_completion_tokens = true',
+                '[model.custom]\ntemperature = "zero"',
+                '[model.custom]\ntemperature = ' + '1' * 400,
             ):
                 config.write_text(doc, encoding='utf-8')
                 with self.subTest(doc=doc), self.assertRaises(adapter.AdapterConfigError):
                     adapter.resolve_config({}, config_path=str(config))
+                self.assertEqual(adapter.main(['--check', '--config', str(config)]), adapter.EXIT_CONFIG_ERROR)
+            config.write_text('[model.custom]\nmax_tokens=64\nmax_completion_tokens=128\ntemperature=0')
+            resolved = adapter.resolve_config({}, config_path=str(config))
+            self.assertEqual((resolved['max_tokens'], resolved['temperature']), (128, 0.0))
 
     def test_noncompleted_responses_cannot_be_used_or_repaired(self):
         config = adapter.resolve_config({'PA_GROKBOT_API_BACKEND': 'responses'})

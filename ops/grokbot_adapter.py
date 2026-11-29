@@ -154,7 +154,7 @@ def _read_config_toml(config_path: str) -> dict[str, object]:
         raise AdapterConfigError('GrokBot 配置文件超过 64 KiB 上限')
     try:
         parsed = tomllib.loads(raw.decode('utf-8'))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise AdapterConfigError('GrokBot config.toml 解析失败') from exc
     if not isinstance(parsed, dict):
         raise AdapterConfigError('GrokBot config.toml 结构无效')
@@ -183,12 +183,17 @@ def _read_config_toml(config_path: str) -> dict[str, object]:
         out['model'] = default_entry.strip()
     if isinstance(selected.get('api_backend'), str) and selected['api_backend'].strip():
         out['api_backend'] = selected['api_backend'].strip().lower()
-    if isinstance(selected.get('max_completion_tokens'), int) and not isinstance(selected.get('max_completion_tokens'), bool):
-        out['max_tokens'] = selected['max_completion_tokens']
-    elif isinstance(selected.get('max_tokens'), int) and not isinstance(selected.get('max_tokens'), bool):
-        out['max_tokens'] = selected['max_tokens']
-    if isinstance(selected.get('temperature'), (int, float)) and not isinstance(selected.get('temperature'), bool):
-        out['temperature'] = float(selected['temperature'])
+    for field in ('max_tokens', 'max_completion_tokens'):
+        if field in selected:
+            value = selected[field]
+            if type(value) is not int or not 64 <= value <= 32768:
+                raise AdapterConfigError(f'GrokBot {field} 必须为 64 至 32768 的整数')
+            out['max_tokens'] = value
+    if 'temperature' in selected:
+        value = selected['temperature']
+        if type(value) not in (float, int) or not 0 <= value <= 2:
+            raise AdapterConfigError('GrokBot temperature 必须为 0 至 2 的数值')
+        out['temperature'] = float(value)
     return out
 
 
@@ -262,10 +267,6 @@ def resolve_config(env: dict[str, str] | None = None, *, config_path: str | None
     if not 64 <= max_tokens <= 32768:
         raise AdapterConfigError('GrokBot max_tokens 必须在 64 至 32768 之间')
 
-    temperature = toml_cfg.get('temperature')
-    if temperature is not None and not (0.0 <= float(temperature) <= 2.0):
-        raise AdapterConfigError('GrokBot temperature 必须在 0.0 至 2.0 之间')
-
     return {
         'base_url': base_url,
         'api_backend': api_backend,
@@ -274,7 +275,7 @@ def resolve_config(env: dict[str, str] | None = None, *, config_path: str | None
         'allow_loopback_http': allow_loopback_http,
         'extra_headers': extra_headers,
         'max_tokens': max_tokens,
-        'temperature': temperature,
+        'temperature': toml_cfg.get('temperature'),
     }
 
 

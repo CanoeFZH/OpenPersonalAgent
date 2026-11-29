@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
+from .grokbot_env import GROKBOT_ENV_KEYS, GROKBOT_OPTIONS, read_grokbot_env
 from .media_payload import (
     MAX_MEDIA_BODY,
     decode_media,
@@ -44,16 +45,7 @@ ADAPTER_KINDS = {
     'antigravity': 'ops/antigravity_adapter.py',
     'grokbot': 'ops/grokbot_adapter.py',
 }
-GROKBOT_ENV_ALLOWLIST = (
-    'PA_GROKBOT_BASE_URL',
-    'PA_GROKBOT_API_BACKEND',
-    'PA_GROKBOT_MODEL',
-    'PA_GROKBOT_CONFIG',
-    'PA_GROKBOT_EXTRA_HEADERS',
-    'PA_GROKBOT_AUTH_HEADER',
-    'PA_GROKBOT_ALLOW_LOOPBACK_HTTP',
-    'PA_GROKBOT_MAX_TOKENS',
-)
+GROKBOT_ENV_ALLOWLIST = GROKBOT_OPTIONS
 MAX_BODY = 512 * 1024
 MAX_OUTPUT = 512 * 1024
 MAX_MOA_OUTPUT = 2 * 1024 * 1024
@@ -1654,6 +1646,7 @@ class Server(ThreadingHTTPServer):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kind', choices=tuple(CREDENTIALS), required=True)
+    parser.add_argument('--grokbot-env-file', type=Path, help='GrokBot 专用的只读配置文件')
     parser.add_argument('--token-file', required=True, type=Path)
     parser.add_argument('--host', choices=('127.0.0.1', '0.0.0.0'), default='127.0.0.1')
     parser.add_argument('--port', type=int, required=True)
@@ -1668,6 +1661,13 @@ def main(argv=None):
         parser.error('请提供有效的端口和绝对程序路径')
     if (args.bin and args.kind in ADAPTER_KINDS) or (args.adapter and args.kind not in ADAPTER_KINDS):
         parser.error('程序选项与服务类型不匹配')
+    if args.grokbot_env_file is not None:
+        if args.kind != 'grokbot' or not args.grokbot_env_file.is_absolute():
+            parser.error('--grokbot-env-file 仅适用于 GrokBot，且需要绝对路径')
+        settings = read_grokbot_env(args.grokbot_env_file)
+        for key in GROKBOT_ENV_KEYS:
+            os.environ.pop(key, None)
+        os.environ.update(settings)
     os.umask(0o077)
     token = read_token(args.token_file)
     auth_mode = os.environ.get('PA_ANTIGRAVITY_AUTH', '').strip().lower()
