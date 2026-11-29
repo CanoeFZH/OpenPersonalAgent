@@ -99,12 +99,33 @@ PROHIBITED_SERVICE_TOKEN_NAMES = frozenset({
     'bridge.token',
     'billing.key',
     'backup.key',
+    'claim_seal.key',
     'mcp_policy.json',
     'model.json',
     'harnesses.json',
     'gemini_api.json',
+    'upstream.json',
+    'alipay.json',
+    'plans.json',
+    'capacity.json',
+    'registry.json',
+    'applied.json',
     'state.sqlite3',
-    'backup.key',
+    'state.sqlite3-wal',
+    'state.sqlite3-shm',
+    'billing.sqlite3',
+    'billing.sqlite3-wal',
+    'billing.sqlite3-shm',
+})
+BILLING_PAYMENT_SENTINEL_FILES = frozenset({
+    'billing.sqlite3',
+    'billing.sqlite3-wal',
+    'billing.sqlite3-shm',
+    'upstream.json',
+    'alipay.json',
+    'plans.json',
+    'capacity.json',
+    'claim_seal.key',
 })
 RUNTIME_OPTIONAL_FILES = frozenset({
     'runtime/model.json',
@@ -1492,7 +1513,7 @@ def _verify_runtime_token(root, disk_files, rel, role_tokens):
 TENANT_ID_RE = re.compile(r'^[a-z0-9](?!.*--)[a-z0-9-]{1,30}[a-z0-9]$')
 RESERVED_TENANT_IDS = frozenset({
     'admin', 'api', 'backend', 'caddy', 'default', 'gateway', 'grafana', 'grokbot',
-    'health', 'im', 'mcp', 'metrics', 'moa', 'owner', 'proxy', 'root', 'runner',
+    'health', 'im', 'mcp', 'metrics', 'moa', 'owner', 'pay', 'proxy', 'root', 'runner',
     'static', 'system', 't', 'tenant', 'tenants', 'v1', 'wechat',
 })
 
@@ -1520,13 +1541,16 @@ def _tenant_owner_roots(tenant_id):
 
 
 def _billing_roots(active, tid):
-    if tid is None or active is None:
-        return ()
-    path = Path(active).expanduser().resolve()
-    tenant = path.parent if path.name == 'runtime' else path
-    if tenant.name == tid and tenant.parent.name == 'tenants':
-        return (tenant.parent.parent / 'billing',)
-    return ()
+    roots = [
+        Path.home() / '.open-personal-agent' / 'tenants' / 'billing',
+        Path.home() / 'personal-agent-tenants' / 'billing',
+    ]
+    if active is not None:
+        path = Path(active).expanduser().resolve()
+        tenant = path.parent if path.name == 'runtime' else path
+        if tid is not None and tenant.name == tid and tenant.parent.name == 'tenants':
+            roots.append(tenant.parent.parent / 'billing')
+    return tuple(roots)
 
 
 def _restore_revocations(tenant_id, registry_path):
@@ -2133,6 +2157,9 @@ def capture_hot_consistent_stage(
         p for p in (runtime, wechat, sibling_wechat, REPO_ROOT, *_tenant_owner_roots(expected_tid), *_billing_roots(runtime, expected_tid))
         if p is not None
     )
+    for path in (runtime, wechat, stage_parent):
+        if path is not None:
+            _check_backup_markers(path, expected_tid)
     _check_not_overlapping(stage_parent, forbidden, '备份暂存目录')
     sparent = ensure_private_dir(stage_parent)
 
@@ -3425,6 +3452,9 @@ def _check_backup_markers(directory, tenant_id):
     path = Path(directory).expanduser().resolve()
     bound = False
     for parent in (path, *path.parents):
+        for sentinel in BILLING_PAYMENT_SENTINEL_FILES:
+            if os.path.lexists(parent / sentinel):
+                raise BackupError(f'拒绝将计费或支付数据目录作为备份/恢复目标：{parent}')
         marker = parent / '.pa-backup-tenant'
         if os.path.lexists(marker):
             saved = open_strict_private_file(marker, max_bytes=64, label='备份租户标识')
@@ -3500,8 +3530,9 @@ def run_backup(
     )
     _check_not_overlapping(backup_dir, forbidden, '备份输出目录')
     _check_not_overlapping(meta_dir, forbidden, '备份元数据目录')
-    for directory in (backup_dir, meta_dir):
-        _check_backup_markers(directory, expected_tid)
+    for directory in (rt_dir, wx_resolved, backup_dir, meta_dir):
+        if directory is not None:
+            _check_backup_markers(directory, expected_tid)
     for path in (key_file, *(old_key_files or ()), s3_config_file):
         if path is not None:
             _check_backup_markers(Path(path).expanduser().parent, expected_tid)

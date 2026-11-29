@@ -2299,6 +2299,8 @@ def _make_fake_linux_iptables(missing_chain: str | None = None):
         chain = cmd[-1]
         if missing_chain == chain:
             return CompletedProcess(cmd, 1, '', f'iptables: No chain/target/match by that name: {chain}')
+        if chain == 'FORWARD':
+            return CompletedProcess(cmd, 0, '-A FORWARD -j DOCKER-USER\n', '')
         if chain == 'DOCKER-USER':
             return CompletedProcess(cmd, 0, '-N DOCKER-USER\n-A DOCKER-USER -s 172.30.0.0/16 -j PA_TENANT_EGRESS\n', '')
         if chain == 'PA_TENANT_EGRESS':

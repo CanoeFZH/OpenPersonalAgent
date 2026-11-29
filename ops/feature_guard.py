@@ -32,14 +32,20 @@ FORBIDDEN_EXACT_FILES = frozenset({
     'ops/feature_github.py',
     'ops/feature_diag.py',
     'ops/moa_runner.py',
+    'ops/pa-tenant-provisioner.service',
     'ops/pa_diag_wrapper.py',
     'ops/runner_credentials.py',
+    'server/net_security.py',
     'server/billing_gateway.py',
+    'server/alipay_client.py',
+    'server/payment_store.py',
+    'server/pay_http.py',
     'server/tenant_boundary.py',
     'tests/test_security_and_backup.py',
     'tests/test_multi_tenant.py',
     'tests/test_qr_render.py',
     'tests/test_billing_gateway.py',
+    'tests/test_alipay_payment.py',
 })
 
 FORBIDDEN_PREFIXES = (

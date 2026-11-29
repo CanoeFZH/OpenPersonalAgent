@@ -74,6 +74,7 @@ class _BillingApplyDocker:
         self.events: list[str] = []
         self.image_id = 'sha256:' + 'b' * 64
         self._cid_seq = 0
+        self.domain = 'agent.example.org'
 
     def _next_cid(self, name: str) -> str:
         self._cid_seq += 1
@@ -94,7 +95,7 @@ class _BillingApplyDocker:
         service = config['services']['https-gateway']
         service['volumes'][0]['source'] = service['volumes'][0]['source'].replace('$$', '$')
         service['image'] = 'caddy:2.9-alpine'
-        service['environment'] = {'PA_PUBLIC_DOMAIN': 'agent.example.org'}
+        service['environment'] = {'PA_PUBLIC_DOMAIN': self.domain}
         service['ports'] = [{'target': port, 'published': str(port), 'protocol': 'tcp'} for port in (80, 443)]
         service['networks'] = dict.fromkeys(service['networks'])
         for sub in ('data', 'config'):
@@ -175,7 +176,7 @@ class _BillingApplyDocker:
                         self.networks[nname] = {
                             'Labels': network['labels'],
                             'IPAM': {'Config': [{'Subnet': c['subnet']} for c in ipam_cfg]},
-                            'Driver': 'bridge',
+                            'Driver': network['driver'], 'EnableIPv6': network.get('enable_ipv6', False),
                             'Containers': {},
                         }
                 for svc_name in target_svcs:
@@ -196,14 +197,15 @@ class _BillingApplyDocker:
                         attached = {}
                         for nkey, nspec in (service.get('networks') or {}).items():
                             nname = doc['networks'][nkey]['name']
-                            attached[nname] = {'Aliases': (nspec or {}).get('aliases') or []}
+                            attached[nname] = {'Aliases': (nspec or {}).get('aliases') or [],
+                                               'IPAddress': (nspec or {}).get('ipv4_address', '')}
                             self.networks[nname]['Containers'][name] = {'Name': name}
                         self.containers[name] = {
                             'Id': cid,
                             'Config': {
                                 'Labels': {**service['labels'], 'com.docker.compose.project': doc['name']},
                                 'User': service['user'],
-                                'Image': service['image'],
+                                'Image': service['image'], 'Cmd': service['command'],
                             },
                             'State': {'Running': True},
                             'HostConfig': {

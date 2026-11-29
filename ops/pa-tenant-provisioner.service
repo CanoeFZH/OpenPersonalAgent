@@ -1,0 +1,26 @@
+[Unit]
+Description=Personal Agent Multi-Tenant Alipay Auto-Provisioner
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+SupplementaryGroups=docker
+WorkingDirectory=/home/ubuntu/personal-agent-release
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+ExecStart=/usr/bin/python3 -I /home/ubuntu/personal-agent-release/ops/tenants.py --tenants-dir /home/ubuntu/personal-agent-tenants --owner-state-dir /home/ubuntu/personal-agent-state pay provision-loop --https-env /home/ubuntu/personal-agent-state/https.env --base-https-compose /home/ubuntu/personal-agent-release/ops/compose.https.yaml --interval 5
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

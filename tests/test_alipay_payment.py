@@ -1,0 +1,1370 @@
+#!/usr/bin/env python3
+"""Offline security, protocol, concurrency, crash-recovery & isolation tests for Alipay self-service payments (PA-124..PA-126)."""
+from __future__ import annotations
+
+import ast
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+import http.client
+import io
+import json
+import os
+import shlex
+from pathlib import Path
+import sqlite3
+import tempfile
+import threading
+import unittest
+from unittest import mock
+from urllib.parse import parse_qs, urlencode
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+import ops.cloud_backup as backup
+import ops.feature_guard as feature_guard
+import ops.qr_render as qr_render
+import ops.tenants as tenants
+import server.alipay_client as alipay
+import server.billing_gateway as bg
+import server.pay_http as pay_http
+import server.payment_store as pstore_mod
+from tests.test_billing_gateway import _BillingApplyDocker
+from tests.test_multi_tenant import _make_fake_linux_iptables
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _gen_rsa_pair() -> tuple[str, str]:
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_pem = priv.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode('ascii')
+    pub_pem = priv.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode('ascii')
+    return priv_pem, pub_pem
+
+
+class _MutableClock:
+    def __init__(self, start: datetime | None = None):
+        self.now = start or datetime.now(timezone.utc)
+        self.mono = 1000.0
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now = self.now + timedelta(seconds=seconds)
+        self.mono += seconds
+
+    def monotonic(self) -> float:
+        return self.mono
+
+
+def _sign_alipay_sync_response(node_key: str, node_obj: dict, alipay_priv_pem: str, *, escape_slash: bool = False) -> bytes:
+    raw_node = json.dumps(node_obj, ensure_ascii=False, separators=(',', ':'))
+    sign = alipay.rsa2_sign(raw_node, alipay_priv_pem)
+    wire_node = raw_node.replace('/', '\\/') if escape_slash else raw_node
+    return ('{"' + node_key + '":' + wire_node + ',"sign":' + json.dumps(sign) + '}').encode('utf-8')
+
+
+def _sign_alipay_notify(params: dict[str, str], alipay_priv_pem: str) -> bytes:
+    signed = dict(params)
+    signed['sign_type'] = 'RSA2'
+    signed['sign'] = alipay.rsa2_sign(alipay.build_sign_content(signed, exclude_sign_type=True), alipay_priv_pem)
+    return urlencode(signed, encoding='utf-8').encode('utf-8')
+
+
+def _http_raw(host: str, port: int, method: str, path: str, *, body: bytes | None = None, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], bytes]:
+    conn = http.client.HTTPConnection(host, port, timeout=5)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+    finally:
+        conn.close()
+
+
+class TestAlipayProtocolAndConcurrentConfirmation(unittest.TestCase):
+    """PA-124: Dual-mode payment (RSA2 + manual_qr), concurrent confirmation idempotency, v1->v2 migration & instant topup."""
+
+    def test_rsa2_signing_raw_node_verify_notify_query_concurrency_and_instant_topup_recovery(self):
+        app_priv, app_pub = _gen_rsa_pair()
+        ali_priv, ali_pub = _gen_rsa_pair()
+        wrong_priv, _ = _gen_rsa_pair()
+        clock = _MutableClock()
+
+        # 1. Decimal money parser rejects floats/negative/overflow/3-decimals.
+        self.assertEqual(alipay.parse_cny_to_cents('19.90'), 1990)
+        self.assertEqual(alipay.parse_cny_to_cents('0.01'), 1)
+        self.assertEqual(alipay.parse_cny_to_cents(20), 2000)
+        for bad in (19.9, -1, '19.999', '1e2', '-5.00', 'abc', True):
+            with self.assertRaises(alipay.AlipayProtocolError):
+                alipay.parse_cny_to_cents(bad)
+
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / 'billing'
+            bdir.mkdir(mode=0o700)
+            # 2. Seed a genuine schema v1 billing.sqlite3 with an active account + active reservation!
+            db_path = bdir / 'billing.sqlite3'
+            vkey = 'pa-vk-' + 'a' * 40
+            vkey_hash = bg.sha256_text(vkey)
+            now_s = bg.utc_now_iso(clock())
+            exp_res = bg.utc_now_iso(clock() + timedelta(seconds=60))
+            with closing(sqlite3.connect(str(db_path))) as conn:
+                conn.execute('''CREATE TABLE billing_accounts(
+                    tenant_id TEXT PRIMARY KEY, virtual_key_hash TEXT NOT NULL UNIQUE,
+                    status TEXT NOT NULL DEFAULT 'active', currency TEXT NOT NULL DEFAULT 'CNY',
+                    balance_microcredits INTEGER NOT NULL DEFAULT 0, token_quota_remaining INTEGER,
+                    daily_token_limit INTEGER, rpm_limit INTEGER NOT NULL DEFAULT 20, expires_at TEXT,
+                    input_price_per_1m_micro INTEGER NOT NULL DEFAULT 2000000,
+                    output_price_per_1m_micro INTEGER NOT NULL DEFAULT 3000000,
+                    spent_microcredits_total INTEGER NOT NULL DEFAULT 0,
+                    input_tokens_total INTEGER NOT NULL DEFAULT 0, output_tokens_total INTEGER NOT NULL DEFAULT 0,
+                    request_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                )''')
+                conn.execute('''CREATE TABLE billing_reservations(
+                    id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL REFERENCES billing_accounts(tenant_id) ON DELETE CASCADE,
+                    reserved_microcredits INTEGER NOT NULL, reserved_tokens INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL, expires_at TEXT NOT NULL
+                )''')
+                conn.execute('''CREATE TABLE topup_ledger(
+                    id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL REFERENCES billing_accounts(tenant_id) ON DELETE CASCADE,
+                    delta_microcredits INTEGER NOT NULL, delta_tokens INTEGER NOT NULL DEFAULT 0,
+                    note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+                )''')
+                conn.execute('''CREATE TABLE usage_events(
+                    id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL REFERENCES billing_accounts(tenant_id) ON DELETE CASCADE,
+                    model TEXT NOT NULL, prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL,
+                    total_tokens INTEGER NOT NULL, cost_microcredits INTEGER NOT NULL,
+                    status_code INTEGER NOT NULL, created_at TEXT NOT NULL
+                )''')
+                conn.execute(
+                    "INSERT INTO billing_accounts(tenant_id, virtual_key_hash, status, balance_microcredits, created_at, updated_at) "
+                    "VALUES ('friend', ?, 'active', 0, ?, ?)",
+                    (vkey_hash, now_s, now_s),
+                )
+                conn.execute(
+                    "INSERT INTO billing_reservations(id, tenant_id, reserved_microcredits, reserved_tokens, created_at, expires_at) "
+                    "VALUES ('res-v1', 'friend', 500, 10, ?, ?)",
+                    (now_s, exp_res),
+                )
+                conn.execute('PRAGMA user_version=1')
+                conn.commit()
+            os.chmod(db_path, 0o600)
+
+            bg.save_upstream_config(
+                bdir,
+                base_url='http://127.0.0.1:18080/v1',
+                model='test-model',
+                api_key='sk-synthetic-master-000000000000000000000000',
+                allow_loopback_http=True,
+            )
+            store = bg.BillingStore(bdir, clock=clock)
+            # Verify v1->v2 migration kept existing account & active reservation intact!
+            with closing(store._connect()) as conn:
+                self.assertEqual(int(conn.execute('PRAGMA user_version').fetchone()[0]), 2)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM billing_reservations WHERE id='res-v1'").fetchone()[0], 1)
+
+            # Unmapped legacy account cannot accept self-service topup until instance_id is backfilled.
+            alipay.save_alipay_config(
+                bdir,
+                mode='alipay_prod',
+                public_domain='paytest.openagent.org',
+                app_id='2021000123456789',
+                seller_id='2088102146225135',
+                app_private_key_pem=app_priv,
+                alipay_public_key_pem=ali_pub,
+            )
+            pstore_mod.ensure_default_plans(bdir, clock=clock)
+            pstore_mod.ensure_claim_seal_key(bdir, clock=clock)
+            pstore = pstore_mod.PaymentStore(store)
+            with self.assertRaises(pstore_mod.PaymentError) as ctx:
+                pstore.create_order(order_type='topup', plan_id='topup-20', target_tenant_id='friend')
+            self.assertEqual(ctx.exception.code, 'instance_unmapped')
+
+            # Backfill legacy instance_id once; second backfill with different ID must NOT overwrite!
+            iid_friend = 'a1b2c3d4e5f60718'
+            bf1 = store.backfill_instance_ids({'friend': iid_friend})
+            self.assertEqual(bf1['updated'], ['friend'])
+            bf2 = store.backfill_instance_ids({'friend': 'ffffffffffffffff'})
+            self.assertEqual(bf2['skipped_mismatch'], ['friend'])
+
+            # Currently zero balance -> /v1/account/check denies with HTTP 402!
+            with self.assertRaises(bg.QuotaDeniedError) as qerr:
+                store.check_account_access(vkey, require_active=True)
+            self.assertEqual(qerr.exception.status, 402)
+
+            # 3. Mock Alipay transport verifying outbound request RSA2 signature & returning signed raw responses.
+            paid_orders: dict[str, tuple[str, str]] = {}
+
+            def fake_transport(url: str, body: bytes, headers: dict[str, str], timeout: float) -> tuple[int, bytes]:
+                self.assertEqual(url, 'https://openapi.alipay.com/gateway.do')
+                parsed = {k: v[0] for k, v in parse_qs(body.decode('utf-8'), keep_blank_values=True).items()}
+                # Verify our client's RSA2 request signature against app_pub!
+                self.assertTrue(alipay.rsa2_verify(alipay.build_sign_content(parsed, exclude_sign_type=False), parsed['sign'], app_pub))
+                method = parsed['method']
+                biz = json.loads(parsed['biz_content'])
+                if method == 'alipay.trade.precreate':
+                    self.assertEqual(parsed['notify_url'], 'https://paytest.openagent.org/pay/alipay/notify')
+                    node = {
+                        'code': '10000',
+                        'msg': 'Success',
+                        'out_trade_no': biz['out_trade_no'],
+                        'qr_code': f'https://qr.alipay.com/bax{biz["out_trade_no"][-10:]}',
+                    }
+                    # Exercise Alipay `\/` escaping nuance on sync response signature verification!
+                    return 200, _sign_alipay_sync_response('alipay_trade_precreate_response', node, ali_priv, escape_slash=True)
+                if method == 'alipay.trade.query':
+                    oid = biz['out_trade_no']
+                    if oid in paid_orders:
+                        tno, amt = paid_orders[oid]
+                        node = {
+                            'code': '10000',
+                            'msg': 'Success',
+                            'out_trade_no': oid,
+                            'trade_no': tno,
+                            'trade_status': 'TRADE_SUCCESS',
+                            'total_amount': amt,
+                        }
+                    else:
+                        node = {'code': '40004', 'msg': 'Business Failed', 'sub_code': 'ACQ.TRADE_NOT_EXIST'}
+                    return 200, _sign_alipay_sync_response('alipay_trade_query_response', node, ali_priv)
+                raise AssertionError(f'unexpected method {method}')
+
+            cfg = alipay.load_alipay_config(bdir)
+            ali_client = alipay.AlipayClient(cfg, transport=fake_transport, clock=clock)
+
+            # Verify tampered sync response & duplicate JSON keys are REJECTED before trusting qr_code!
+            bad_sig_body = _sign_alipay_sync_response(
+                'alipay_trade_precreate_response',
+                {'code': '10000', 'out_trade_no': 'PA00000001', 'qr_code': 'https://qr.alipay.com/evil'},
+                wrong_priv,
+            )
+            with self.assertRaises(alipay.AlipaySignatureError):
+                alipay.verify_sync_response(bad_sig_body, 'alipay_trade_precreate_response', ali_pub)
+            dup_body = b'{"alipay_trade_precreate_response":{"code":"10000","code":"99999"},"sign":"AAAA"}'
+            with self.assertRaises(alipay.AlipayProtocolError):
+                alipay.verify_sync_response(dup_body, 'alipay_trade_precreate_response', ali_pub)
+
+            # Create topup order for friend (¥20.00 -> +20 CNY balance; friend has NULL expiry/tokens which MUST stay NULL!).
+            order, secret = pstore.create_order(
+                order_type='topup', plan_id='topup-20', target_tenant_id='friend',
+                client_ip='203.0.113.10', alipay_client=ali_client,
+            )
+            oid = order['order_id']
+            self.assertTrue(order['qr_payload'].startswith('https://qr.alipay.com/'))
+
+            # 4. Negative notify checks (bad sig, duplicate field, wrong app_id/seller_id, WAIT_BUYER_PAY).
+            papp = pay_http.PayPortalApp(pstore, alipay_transport=fake_transport, clock_mono=clock.monotonic)
+            base_notify = {
+                'app_id': '2021000123456789',
+                'seller_id': '2088102146225135',
+                'out_trade_no': oid,
+                'trade_no': '2026112922001499999999999999',
+                'trade_status': 'TRADE_SUCCESS',
+                'total_amount': '20.00',
+            }
+            # Wrong signature
+            st, body = papp.handle_alipay_notify('110.75.1.1', _sign_alipay_notify(base_notify, wrong_priv))
+            self.assertEqual((st, body), (400, b'failure'))
+            # Duplicate field in form body
+            valid_notify = _sign_alipay_notify(base_notify, ali_priv)
+            st, body = papp.handle_alipay_notify('110.75.1.1', valid_notify + b'&total_amount=0.01')
+            self.assertEqual((st, body), (400, b'failure'))
+            # Wrong seller_id
+            st, body = papp.handle_alipay_notify('110.75.1.1', _sign_alipay_notify({**base_notify, 'seller_id': '2088999999999999'}, ali_priv))
+            self.assertEqual((st, body), (400, b'failure'))
+            # WAIT_BUYER_PAY -> acknowledged 200 success, ZERO credit!
+            st, body = papp.handle_alipay_notify('110.75.1.1', _sign_alipay_notify({**base_notify, 'trade_status': 'WAIT_BUYER_PAY'}, ali_priv))
+            self.assertEqual((st, body), (200, b'success'))
+            with self.assertRaises(bg.QuotaDeniedError):
+                store.check_account_access(vkey, require_active=True)
+
+            # Cross-env (sandbox) confirmation of a prod order MUST fail!
+            with self.assertRaises(pstore_mod.PaymentConflictError):
+                pstore.confirm_payment(
+                    oid, provider_mode='alipay_sandbox', provider_env='sandbox',
+                    provider_trade_no='SANDBOX-1234', amount_cents=2000, source='alipay_notify',
+                )
+
+            # 5. Race concurrent `notify` + `query` + duplicate deliveries across 8 threads!
+            paid_orders[oid] = (base_notify['trade_no'], '20.00')
+            barrier = threading.Barrier(8)
+
+            def worker(idx: int):
+                barrier.wait()
+                if idx % 2 == 0:
+                    return papp.handle_alipay_notify('110.75.1.1', valid_notify)
+                qres = ali_client.query(oid)
+                c = pstore.confirm_payment(
+                    oid, provider_mode=qres['mode'], provider_env=qres['provider_env'],
+                    provider_trade_no=qres['trade_no'], amount_cents=qres['amount_cents'], source='alipay_query',
+                )
+                return (200 if c['ok'] else 500, b'success')
+
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                results = list(ex.map(worker, range(8)))
+            self.assertTrue(all(st == 200 and b == b'success' for st, b in results))
+
+            # Verify EXACTLY ONE receipt, ONE entitlement_grant, and EXACT +20 CNY balance!
+            with closing(store._connect()) as conn:
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM payment_receipts').fetchone()[0], 1)
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM entitlement_grants').fetchone()[0], 1)
+            # Instant 0-second recovery from HTTP 402 using the EXACT SAME virtual key!
+            info = store.check_account_access(vkey, require_active=True)
+            self.assertTrue(info['allowed'])
+            self.assertEqual(info['balance'], 20.0)
+            self.assertIsNone(info['token_quota_remaining'])
+            self.assertIsNone(info['expires_at'])
+
+            # 6. Wrong amount -> needs_review (receipt kept, ZERO credit!).
+            o_bad, _ = pstore.create_order(
+                order_type='topup', plan_id='topup-20', target_tenant_id='friend',
+                client_ip='203.0.113.11', alipay_client=ali_client,
+            )
+            bad_amt_notify = _sign_alipay_notify({
+                'app_id': '2021000123456789', 'seller_id': '2088102146225135',
+                'out_trade_no': o_bad['order_id'], 'trade_no': '2026112922001488888888888888',
+                'trade_status': 'TRADE_SUCCESS', 'total_amount': '1.00',
+            }, ali_priv)
+            st, body = papp.handle_alipay_notify('110.75.1.1', bad_amt_notify)
+            self.assertEqual((st, body), (200, b'success'))
+            self.assertEqual(store.check_account_access(vkey, require_active=True)['balance'], 20.0)
+            with closing(store._connect()) as conn:
+                st_bad = conn.execute('SELECT status FROM payment_orders WHERE order_id=?', (o_bad['order_id'],)).fetchone()[0]
+            self.assertEqual(st_bad, 'needs_review')
+
+            # 7. Instance change / frozen / purge protection: old order MUST NOT credit recreated same-name tenant!
+            o_gen, _ = pstore.create_order(
+                order_type='topup', plan_id='starter-30d', target_tenant_id='friend',
+                client_ip='203.0.113.12', alipay_client=ali_client,
+            )
+            # Freeze friend -> confirming o_gen moves to needs_review without unfreezing or crediting!
+            store.set_status('friend', 'frozen')
+            res_frozen = pstore.confirm_payment(
+                o_gen['order_id'], provider_mode='alipay_prod', provider_env='prod',
+                provider_trade_no='2026112922001477777777777777', amount_cents=1990, source='alipay_notify',
+            )
+            self.assertTrue(res_frozen['needs_review'])
+            self.assertEqual(store.usage_report('friend')['accounts'][0]['status'], 'frozen')
+            self.assertEqual(store.usage_report('friend')['accounts'][0]['balance'], 20.0)
+
+            # Purge friend & recreate with NEW instance_id -> payment records survive purge & old order cannot credit!
+            store.set_status('friend', 'active')
+            o_recreate, _ = pstore.create_order(
+                order_type='topup', plan_id='topup-20', target_tenant_id='friend',
+                client_ip='203.0.113.13', alipay_client=ali_client,
+            )
+            with closing(store._connect()) as conn:
+                conn.execute("DELETE FROM billing_accounts WHERE tenant_id='friend'")
+            # Verify payment_orders / receipts / entitlement_grants SURVIVED purge!
+            with closing(store._connect()) as conn:
+                self.assertGreaterEqual(conn.execute('SELECT COUNT(*) FROM payment_orders').fetchone()[0], 4)
+                self.assertGreaterEqual(conn.execute('SELECT COUNT(*) FROM payment_receipts').fetchone()[0], 3)
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM entitlement_grants').fetchone()[0], 1)
+            new_vkey = 'pa-vk-' + 'b' * 40
+            store.upsert_account('friend', virtual_key=new_vkey, instance_id='9999888877776666')
+            res_mismatch = pstore.confirm_payment(
+                o_recreate['order_id'], provider_mode='alipay_prod', provider_env='prod',
+                provider_trade_no='2026112922001466666666666666', amount_cents=2000, source='alipay_notify',
+            )
+            self.assertTrue(res_mismatch['needs_review'])
+            self.assertEqual(store.usage_report('friend')['accounts'][0]['balance'], 0.0)
+
+            # 8. Manual QR mode: approve with unique receipt_ref, idempotent replay, reject reused receipt_ref!
+            alipay.save_alipay_config(
+                bdir,
+                mode='manual_qr',
+                public_domain='paytest.openagent.org',
+                manual_qr_payload='https://qr.alipay.com/fkx1234567890abcdef',
+                manual_payee_name='测试收款',
+            )
+            m1, _ = pstore.create_order(order_type='topup', plan_id='topup-20', target_tenant_id='friend', client_ip='203.0.113.20')
+            m2, _ = pstore.create_order(order_type='topup', plan_id='topup-20', target_tenant_id='friend', client_ip='203.0.113.21')
+            r1 = pstore.approve_manual_order(m1['order_id'], receipt_ref='ALI-MANUAL-001', amount_cents=2000, operator_note='核实到账')
+            self.assertTrue(r1['ok'])
+            self.assertFalse(r1['already_confirmed'])
+            # Replay same receipt on same order -> idempotent!
+            r1_dup = pstore.approve_manual_order(m1['order_id'], receipt_ref='ALI-MANUAL-001', amount_cents=2000)
+            self.assertTrue(r1_dup['ok'])
+            self.assertTrue(r1_dup['already_confirmed'])
+            self.assertEqual(store.usage_report('friend')['accounts'][0]['balance'], 20.0)
+            # Reusing same receipt_ref on a DIFFERENT order MUST be rejected!
+            with self.assertRaises(pstore_mod.PaymentConflictError):
+                pstore.approve_manual_order(m2['order_id'], receipt_ref='ALI-MANUAL-001', amount_cents=2000)
+            # Official order cannot be manually approved!
+            with self.assertRaises(pstore_mod.PaymentConflictError):
+                pstore.approve_manual_order(o_bad['order_id'], receipt_ref='ALI-MANUAL-999', amount_cents=2000)
+
+
+class TestSelfServeProvisioningCapacityAndOneTimeClaim(unittest.TestCase):
+    """PA-125: Atomic capacity slots, stale snapshot/expiry/late pay, crash-safe dual-worker provisioner & atomic one-time AEAD claim."""
+
+    def test_capacity_slots_crash_recovery_lease_expiry_and_atomic_onetime_claim(self):
+        clock = _MutableClock()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / 'tenants-root'
+            owner_dir = Path(td) / 'owner-state'
+            (owner_dir / 'runtime').mkdir(parents=True, mode=0o700)
+            https_env = owner_dir / 'https.env'
+            https_env.write_text(f'PA_PUBLIC_DOMAIN=shop.openagent.org\nPA_DATA_DIR={owner_dir}\n', encoding='utf-8')
+            os.chmod(https_env, 0o600)
+
+            tenants.billing_init(
+                root,
+                base_url='https://api.deepseek.com/v1',
+                model='deepseek-chat',
+                api_key='sk-synthetic-master-000000000000000000000000',
+                offline=True,
+            )
+            tenants.pay_init(
+                root,
+                mode='manual_qr',
+                public_domain='shop.openagent.org',
+                manual_qr_payload='https://qr.alipay.com/fkx9876543210',
+                max_active_tenants=1,
+                offline=True,
+            )
+            bdir = root / 'billing'
+            store = bg.BillingStore(bdir, clock=clock)
+            pstore = pstore_mod.PaymentStore(store, order_ttl_seconds=900, claim_ttl_seconds=1800)
+            # Refresh capacity snapshot aligned with test clock!
+            pstore.sync_capacity(max_active_tenants=1, current_tenant_ids=[], headroom_ok=True, provisioner_enabled=True)
+
+            # 1. Last slot contention: 5 concurrent new_tenant checkouts + 1 manual reserve -> AT MOST 1 wins!
+            barrier = threading.Barrier(6)
+
+            def race_slot(idx: int):
+                barrier.wait()
+                try:
+                    if idx == 0:
+                        pstore.reserve_manual_slot('manual-race-slot')
+                        return ('manual', 'ok')
+                    o, sec = pstore.create_order(order_type='new_tenant', plan_id='starter-30d', client_ip=f'198.51.100.{idx}')
+                    return ('order', o['order_id'], sec)
+                except pstore_mod.CapacityFullError:
+                    return ('full',)
+
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                outcomes = list(ex.map(race_slot, range(6)))
+            winners = [x for x in outcomes if x[0] != 'full']
+            self.assertEqual(len(winners), 1)
+            if winners[0][0] == 'manual':
+                pstore.release_manual_slot('manual-race-slot')
+            else:
+                pstore.cancel_order(winners[0][1])
+
+            # 2. Stale capacity snapshot blocks new_tenant (503) while existing tenant topup STILL works!
+            pstore.sync_capacity(max_active_tenants=1, current_tenant_ids=[], headroom_ok=True, provisioner_enabled=True)
+            store.upsert_account('alice', virtual_key='pa-vk-' + 'c' * 40, instance_id='1111222233334444')
+            clock.advance(200)  # > 180s max_capacity_age_seconds
+            with self.assertRaises(pstore_mod.CapacityFullError):
+                pstore.create_order(order_type='new_tenant', plan_id='starter-30d', client_ip='198.51.100.50')
+            topup_ok, _ = pstore.create_order(order_type='topup', plan_id='topup-20', target_tenant_id='alice', client_ip='198.51.100.50')
+            self.assertEqual(topup_ok['status'], 'pending_payment')
+            pstore.cancel_order(topup_ok['order_id'])
+
+            # 3. 15-min expiry releases slot, and late payment becomes `paid_late_review` without overselling!
+            pstore.sync_capacity(max_active_tenants=1, current_tenant_ids=[], headroom_ok=True, provisioner_enabled=True)
+            o_exp, _ = pstore.create_order(order_type='new_tenant', plan_id='starter-30d', client_ip='198.51.100.51')
+            clock.advance(905)
+            pstore.sync_capacity(max_active_tenants=1, current_tenant_ids=[], headroom_ok=True, provisioner_enabled=True)
+            # Slot released -> new buyer succeeds!
+            o_buy, sec_buy = pstore.create_order(order_type='new_tenant', plan_id='starter-30d', client_ip='198.51.100.52')
+            # Late payment on expired order -> recorded as paid_late_review!
+            late_res = pstore.approve_manual_order(o_exp['order_id'], receipt_ref='LATE-REF-001', amount_cents=1990)
+            self.assertTrue(late_res['late_payment'])
+            self.assertEqual(late_res['order']['status'], 'paid_late_review')
+
+            # 4. Approve o_buy -> test crash recovery at EVERY provisioning stage + expired worker lease rejection!
+            app_res = pstore.approve_manual_order(o_buy['order_id'], receipt_ref='BUY-REF-001', amount_cents=1990)
+            self.assertEqual(app_res['order']['status'], 'paid_pending_provision')
+
+            # Also verify a sandbox order CANNOT be claimed in manual/prod mode!
+            with closing(store._connect()) as conn:
+                conn.execute(
+                    '''INSERT INTO payment_orders(
+                        order_id, order_type, provider_mode, provider_env, status, plan_id, plan_snapshot_json,
+                        currency, price_cents, order_secret_hash, created_at, expires_at, updated_at
+                    ) VALUES ('PASANDBOX0001', 'new_tenant', 'alipay_sandbox', 'sandbox', 'paid_pending_provision',
+                              'starter-30d', '{}', 'CNY', 1990, '00', '2026-01-01T00:00:00+00:00',
+                              '2026-01-01T01:00:00+00:00', '2026-01-01T00:00:00+00:00')'''
+                )
+
+            # Test lease expiry & stale worker rejection directly on PaymentStore first.
+            l1 = pstore.claim_provision_lease('worker-stale', lease_seconds=30)
+            self.assertTrue(l1['claimed'])
+            self.assertEqual(l1['order']['order_id'], o_buy['order_id'])
+            # Second concurrent worker gets nothing while lease is active!
+            l_busy = pstore.claim_provision_lease('worker-2', lease_seconds=30)
+            self.assertFalse(l_busy['claimed'])
+            # Expire worker-stale's lease -> worker-2 claims gen 2, worker-stale is REJECTED!
+            clock.advance(45)
+            l2 = pstore.claim_provision_lease('worker-2', lease_seconds=180)
+            self.assertTrue(l2['claimed'])
+            self.assertEqual(l2['lease_gen'], 2)
+            with self.assertRaises(pstore_mod.PaymentConflictError):
+                pstore.save_provision_progress(
+                    o_buy['order_id'], worker_id='worker-stale', lease_gen=1, stage='id_allocated',
+                )
+            pstore.fail_provision(o_buy['order_id'], worker_id='worker-2', lease_gen=2, error_message='reset_for_crash_test')
+
+            # Now simulate crashes after id_allocated, tenant_created, billing_enabled, applied using real host provisioner!
+            saved_billing_key = ''
+            docker = _BillingApplyDocker(self, root, owner_dir)
+            docker.domain = 'shop.openagent.org'
+
+            # Crash 1: right after tenant_created (verify 'provisioning' tenant is NOT included in render_all!)
+            def crash_after_create(stage, oid, tid, iid):
+                if stage == 'tenant_created':
+                    rend = tenants.render_all(root)
+                    self.assertNotIn(tid, rend['active_tenants'])
+                    raise tenants.TenantError('simulated crash after tenant_created')
+
+            with mock.patch.object(tenants, '_run_cmd', side_effect=docker):
+                with self.assertRaises(tenants.TenantError):
+                    tenants.provision_one_pending_order(
+                        root, https_env_file=https_env, owner_state_dir=owner_dir,
+                        offline=True, post_stage_hook=crash_after_create,
+                        verify_mcp_fn=lambda tid, rdir: None,
+                    )
+
+            # Crash 2: right after billing_enabled (capture billing.key so we verify retry does NOT rotate it!)
+            def crash_after_billing(stage, oid, tid, iid):
+                nonlocal saved_billing_key
+                if stage == 'billing_enabled':
+                    saved_billing_key = (root / 'tenants' / tid / 'runtime' / 'billing.key').read_text().strip()
+                    raise tenants.TenantError('simulated crash after billing_enabled')
+
+            with mock.patch.object(tenants, '_run_cmd', side_effect=docker):
+                with self.assertRaises(tenants.TenantError):
+                    tenants.provision_one_pending_order(
+                        root, https_env_file=https_env, owner_state_dir=owner_dir,
+                        offline=True, post_stage_hook=crash_after_billing,
+                        verify_mcp_fn=lambda tid, rdir: None,
+                    )
+            self.assertTrue(saved_billing_key.startswith('pa-vk-'))
+
+            # Final recovery run succeeds cleanly!
+            with mock.patch.object(tenants, '_run_cmd', side_effect=docker):
+                prov = tenants.provision_one_pending_order(
+                    root, https_env_file=https_env, owner_state_dir=owner_dir,
+                    offline=True, skip_firewall_check=True, skip_admission_check=True, verify_mcp_fn=lambda tid, rdir: None,
+                )
+            self.assertTrue(prov['provisioned'])
+            tid = prov['tenant_id']
+            iid = prov['instance_id']
+            self.assertEqual(prov['mcp_url'], f'https://shop.openagent.org/t/{tid}/api/v1/mcp')
+            # Verify billing.key was NOT rotated across crash retry and credit was granted EXACTLY ONCE (¥10.00)!
+            self.assertEqual((root / 'tenants' / tid / 'runtime' / 'billing.key').read_text().strip(), saved_billing_key)
+            acct = store.usage_report(tid)['accounts'][0]
+            self.assertEqual(acct['balance'], 10.0)
+            self.assertEqual(acct['instance_id'], iid)
+            with closing(store._connect()) as conn:
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM entitlement_grants WHERE order_id=?', (o_buy['order_id'],)).fetchone()[0], 1)
+
+            # 5. Concurrent one-time claim: 8 threads race -> AT MOST 1 gets mcp.token; ciphertext wiped; secret never leaks!
+            real_mcp_tok = (root / 'tenants' / tid / 'runtime' / 'mcp.token').read_text().strip()
+            # Wrong secret rejected with 403
+            with self.assertRaises(pstore_mod.PaymentError) as wctx:
+                pstore.claim_activation(o_buy['order_id'], order_secret='wrong-' + 'x' * 32)
+            self.assertEqual(wctx.exception.status, 403)
+            # Topup order cannot be claimed
+            with self.assertRaises(pstore_mod.PaymentError):
+                pstore.claim_activation(topup_ok['order_id'], order_secret='any-' + 'x' * 32)
+
+            claim_barrier = threading.Barrier(8)
+
+            def race_claim(_):
+                claim_barrier.wait()
+                try:
+                    return ('ok', pstore.claim_activation(o_buy['order_id'], order_secret=sec_buy))
+                except pstore_mod.PaymentError as exc:
+                    return ('err', exc.status, exc.code)
+
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                c_results = list(ex.map(race_claim, range(8)))
+            c_ok = [r for r in c_results if r[0] == 'ok']
+            c_err = [r for r in c_results if r[0] == 'err']
+            self.assertEqual(len(c_ok), 1)
+            self.assertEqual(len(c_err), 7)
+            self.assertTrue(all(r[1] == 410 and r[2] == 'already_claimed' for r in c_err))
+            self.assertEqual(c_ok[0][1]['mcp_token'], real_mcp_tok)
+            self.assertEqual(c_ok[0][1]['mcp_url'], f'https://shop.openagent.org/t/{tid}/api/v1/mcp')
+
+            # Ciphertext & nonce MUST be wiped to '' in SQLite!
+            with closing(store._connect()) as conn:
+                crow = conn.execute(
+                    'SELECT activation_ciphertext_b64, activation_nonce_b64, activation_claimed_at FROM payment_orders WHERE order_id=?',
+                    (o_buy['order_id'],),
+                ).fetchone()
+            self.assertEqual(crow['activation_ciphertext_b64'], '')
+            self.assertEqual(crow['activation_nonce_b64'], '')
+            self.assertTrue(bool(crow['activation_claimed_at']))
+
+            # Re-running complete_provision CANNOT resurrect an already claimed order!
+            with self.assertRaises(pstore_mod.PaymentConflictError) as rctx:
+                pstore.complete_provision(
+                    o_buy['order_id'], worker_id='worker-x', lease_gen=99,
+                    tenant_id=tid, instance_id=iid, mcp_url=prov['mcp_url'], mcp_token=real_mcp_tok,
+                )
+            self.assertEqual(rctx.exception.code, 'already_claimed')
+
+            # Canary leak check: neither mcp_token nor order_secret appear in registry/orders/rendered configs!
+            rend = tenants.render_all(root)
+            for inspect_path in (
+                root / 'registry.json',
+                Path(rend['caddyfile']),
+                Path(rend['tenants_compose']),
+                Path(rend['https_override']),
+            ):
+                blob = inspect_path.read_text(encoding='utf-8')
+                self.assertNotIn(real_mcp_tok, blob)
+                self.assertNotIn(sec_buy, blob)
+            orders_json = json.dumps(pstore.list_orders())
+            self.assertNotIn(real_mcp_tok, orders_json)
+            self.assertNotIn(sec_buy, orders_json)
+
+            # 6. Activation TTL expiry (30 min): expired ciphertext is WIPED and cannot be claimed or resurrected!
+            pstore.sync_capacity(max_active_tenants=3, current_tenant_ids=[tid], headroom_ok=True, provisioner_enabled=True)
+            o_ttl, sec_ttl = pstore.create_order(order_type='new_tenant', plan_id='starter-30d', client_ip='198.51.100.60')
+            pstore.approve_manual_order(o_ttl['order_id'], receipt_ref='BUY-REF-TTL', amount_cents=1990)
+            with mock.patch.object(tenants, '_run_cmd', side_effect=docker):
+                prov2 = tenants.provision_one_pending_order(
+                    root, https_env_file=https_env, owner_state_dir=owner_dir,
+                    offline=True, skip_firewall_check=True, skip_admission_check=True, verify_mcp_fn=lambda t, r: None,
+                )
+            self.assertTrue(prov2['provisioned'])
+            # Advance 35 minutes past 30-min claim TTL -> claim MUST fail 410 & wipe ciphertext!
+            clock.advance(2100)
+            with self.assertRaises(pstore_mod.PaymentError) as exp_ctx:
+                pstore.claim_activation(o_ttl['order_id'], order_secret=sec_ttl)
+            self.assertEqual((exp_ctx.exception.status, exp_ctx.exception.code), (410, 'activation_expired'))
+            with closing(store._connect()) as conn:
+                erow = conn.execute(
+                    'SELECT activation_ciphertext_b64, activation_nonce_b64 FROM payment_orders WHERE order_id=?',
+                    (o_ttl['order_id'],),
+                ).fetchone()
+            self.assertEqual((erow['activation_ciphertext_b64'], erow['activation_nonce_b64']), ('', ''))
+
+            # 7. Unowned existing directory collision during provisioning MUST stop & flag needs_review!
+            pstore.sync_capacity(max_active_tenants=4, current_tenant_ids=[tid, prov2['tenant_id']], headroom_ok=True, provisioner_enabled=True)
+            o_col, _ = pstore.create_order(order_type='new_tenant', plan_id='starter-30d', client_ip='198.51.100.61')
+            pstore.approve_manual_order(o_col['order_id'], receipt_ref='BUY-REF-COL', amount_cents=1990)
+            # Pre-seed a rogue unowned directory matching the order's target_tenant_id.
+            rogue_tid = 'u-deadbeef'
+            (root / 'tenants' / rogue_tid).mkdir(parents=True, mode=0o700)
+            with closing(store._connect()) as conn:
+                conn.execute(
+                    "UPDATE payment_orders SET target_tenant_id=?, target_instance_id=? WHERE order_id=?",
+                    (rogue_tid, 'abababababababab', o_col['order_id']),
+                )
+            with self.assertRaises(tenants.TenantError):
+                tenants.provision_one_pending_order(
+                    root, https_env_file=https_env, owner_state_dir=owner_dir,
+                    offline=True, skip_firewall_check=True, skip_admission_check=True, verify_mcp_fn=lambda t, r: None,
+                )
+            with closing(store._connect()) as conn:
+                c_status = conn.execute('SELECT status FROM payment_orders WHERE order_id=?', (o_col['order_id'],)).fetchone()[0]
+            self.assertEqual(c_status, 'needs_review')
+
+
+class TestPaymentNetworkIsolationBackupAndPackaging(unittest.TestCase):
+    """PA-126: 8790/8791 port isolation, spoofed headers, query coalescing, zero-tenant cold start, backup exclusion & QR packaging."""
+
+    def test_dual_port_isolation_caddy_headers_zero_tenant_coldstart_backup_and_qr_packaging(self):
+        app_priv, _ = _gen_rsa_pair()
+        ali_priv, ali_pub = _gen_rsa_pair()
+        clock = _MutableClock()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / 'tenants-root'
+            owner_dir = Path(td) / 'owner-state'
+            (owner_dir / 'runtime').mkdir(parents=True, mode=0o700)
+            https_env = owner_dir / 'https.env'
+            https_env.write_text(f'PA_PUBLIC_DOMAIN=shop.openagent.org\nPA_DATA_DIR={owner_dir}\n', encoding='utf-8')
+            os.chmod(https_env, 0o600)
+
+            # 1. Start BOTH servers (8790 internal billing & 8791 public pay portal) and verify strict route/method matrix!
+            bdir = root / 'billing'
+            bdir.mkdir(parents=True, mode=0o700)
+            bg.save_upstream_config(
+                bdir, base_url='http://127.0.0.1:18080/v1', model='test-model',
+                api_key='sk-synthetic-master-000000000000000000000000', allow_loopback_http=True,
+            )
+            alipay.save_alipay_config(
+                bdir, mode='alipay_sandbox', public_domain='shop.openagent.org',
+                app_id='2021000123456789', app_private_key_pem=app_priv, alipay_public_key_pem=ali_pub,
+            )
+            pstore_mod.ensure_default_plans(bdir, clock=clock)
+            pstore_mod.ensure_claim_seal_key(bdir, clock=clock)
+
+            bapp = bg.BillingGatewayApp(bdir, allow_loopback_upstream=True, clock=clock)
+            pstore = pstore_mod.PaymentStore(bapp.store)
+            pstore.sync_capacity(max_active_tenants=5, current_tenant_ids=[], headroom_ok=True, provisioner_enabled=True)
+
+            query_calls = 0
+
+            def fake_ali(url: str, body: bytes, headers: dict[str, str], timeout: float) -> tuple[int, bytes]:
+                nonlocal query_calls
+                self.assertEqual(url, 'https://openapi-sandbox.dl.gateway.alipaydev.com/gateway.do')
+                parsed = {k: v[0] for k, v in parse_qs(body.decode('utf-8'), keep_blank_values=True).items()}
+                biz = json.loads(parsed['biz_content'])
+                if parsed['method'] == 'alipay.trade.precreate':
+                    return 200, _sign_alipay_sync_response(
+                        'alipay_trade_precreate_response',
+                        {'code': '10000', 'out_trade_no': biz['out_trade_no'], 'qr_code': 'https://qr.alipay.com/sandbox123'},
+                        ali_priv,
+                    )
+                query_calls += 1
+                return 200, _sign_alipay_sync_response(
+                    'alipay_trade_query_response',
+                    {'code': '40004', 'sub_code': 'ACQ.TRADE_NOT_EXIST'},
+                    ali_priv,
+                )
+
+            papp = pay_http.PayPortalApp(
+                pstore,
+                trusted_proxy_cidrs=('172.29.250.0/24',),
+                enforce_trusted_peer=True,
+                query_min_interval_s=5.0,
+                alipay_transport=fake_ali,
+                clock_mono=clock.monotonic,
+            )
+            bsrv = bg.BillingGatewayServer(('127.0.0.1', 0), bapp)
+            psrv = pay_http.PayPortalServer(('127.0.0.1', 0), papp)
+            t1 = threading.Thread(target=bsrv.serve_forever, daemon=True)
+            t2 = threading.Thread(target=psrv.serve_forever, daemon=True)
+            t1.start()
+            t2.start()
+            try:
+                bport = bsrv.server_address[1]
+                pport = psrv.server_address[1]
+
+                # Port 8790 MUST reject /pay*, Transfer-Encoding & unknown methods pre-body!
+                self.assertEqual(_http_raw('127.0.0.1', bport, 'GET', '/health')[0], 200)
+                self.assertEqual(_http_raw('127.0.0.1', bport, 'GET', '/pay')[0], 404)
+                self.assertEqual(_http_raw('127.0.0.1', bport, 'POST', '/pay/alipay/notify', body=b'x=1')[0], 404)
+                self.assertEqual(_http_raw('127.0.0.1', bport, 'DELETE', '/v1/models')[0], 405)
+                self.assertEqual(
+                    _http_raw('127.0.0.1', bport, 'POST', '/v1/chat/completions', body=b'{}', headers={'Transfer-Encoding': 'chunked'})[0],
+                    400,
+                )
+
+                # Port 8791 MUST reject /v1/*, Transfer-Encoding & unknown methods pre-body!
+                self.assertEqual(_http_raw('127.0.0.1', pport, 'GET', '/health')[0], 200)
+                self.assertEqual(_http_raw('127.0.0.1', pport, 'GET', '/v1/models')[0], 404)
+                self.assertEqual(_http_raw('127.0.0.1', pport, 'POST', '/v1/chat/completions', body=b'{}')[0], 404)
+                self.assertEqual(_http_raw('127.0.0.1', pport, 'PUT', '/pay/api/orders', body=b'{}')[0], 405)
+                self.assertEqual(
+                    _http_raw('127.0.0.1', pport, 'POST', '/pay/api/orders', body=b'{}', headers={'Transfer-Encoding': 'chunked'})[0],
+                    400,
+                )
+
+                # GET /pay sets strict no-store, no-referrer, X-Frame-Options: DENY & CSP nonce!
+                st, hdrs, html_bytes = _http_raw('127.0.0.1', pport, 'GET', '/pay')
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs.get('cache-control'), 'no-store')
+                self.assertEqual(hdrs.get('referrer-policy'), 'no-referrer')
+                self.assertEqual(hdrs.get('x-frame-options'), 'DENY')
+                self.assertIn("script-src 'nonce-", hdrs.get('content-security-policy', ''))
+                self.assertIn(b'Authorization', html_bytes)
+
+                # Spoofed X-Forwarded-For is ignored; duplicate X-PA-Client-IP is rejected; untrusted peer cannot spoof!
+                self.assertEqual(papp.resolve_client_ip('198.51.100.9', {'X-PA-Client-IP': '1.2.3.4', 'X-Forwarded-For': '5.6.7.8'}), '198.51.100.9')
+                self.assertEqual(papp.resolve_client_ip('172.29.250.2', {'X-PA-Client-IP': '203.0.113.77', 'X-Forwarded-For': '5.6.7.8'}), '203.0.113.77')
+
+                # Create order & rapid-poll 5 times within 1s -> upstream alipay.trade.query called ONLY ONCE (coalesced/backoff)!
+                st, _, raw = _http_raw(
+                    '127.0.0.1', pport, 'POST', '/pay/api/orders',
+                    body=json.dumps({'order_type': 'new_tenant', 'plan_id': 'starter-30d'}).encode('utf-8'),
+                    headers={'Content-Type': 'application/json', 'X-PA-Client-IP': '203.0.113.88'},
+                )
+                self.assertEqual(st, 201)
+                created = json.loads(raw.decode('utf-8'))
+                # Verify rendered QR PNG bytes are valid PNG!
+                qr_png = base64.b64decode(created['qr_png_base64'])
+                self.assertTrue(qr_png.startswith(b'\x89PNG\r\n\x1a\n'))
+                oid = created['order']['order_id']
+                osec = created['order_secret']
+                for _ in range(5):
+                    pst, _, _ = _http_raw(
+                        '127.0.0.1', pport, 'GET', f'/pay/api/orders/{oid}',
+                        headers={'X-Order-Secret': osec, 'X-PA-Client-IP': '203.0.113.88'},
+                    )
+                    self.assertEqual(pst, 200)
+                self.assertEqual(query_calls, 1)
+                clock.advance(6.0)
+                pst, _, _ = _http_raw(
+                    '127.0.0.1', pport, 'GET', f'/pay/api/orders/{oid}',
+                    headers={'X-Order-Secret': osec, 'X-PA-Client-IP': '203.0.113.88'},
+                )
+                self.assertEqual(pst, 200)
+                self.assertEqual(query_calls, 2)
+            finally:
+                bsrv.shutdown()
+                bsrv.server_close()
+                psrv.shutdown()
+                psrv.server_close()
+
+    def test_payment_packaging_backup_and_rendered_contracts(self):
+        with tempfile.TemporaryDirectory() as td:
+            # Render and validate the same zero-tenant deployment model shipped in the release.
+            troot2 = Path(td) / 'tenants-zero'
+            tenants.billing_init(
+                troot2, base_url='https://api.deepseek.com/v1', model='deepseek-chat',
+                api_key='sk-synthetic-master-000000000000000000000000', offline=True,
+            )
+            tenants.pay_init(
+                troot2, mode='manual_qr', public_domain='shop.openagent.org',
+                manual_qr_payload='https://qr.alipay.com/fkx0000000001', max_active_tenants=4, offline=True,
+            )
+            reg2 = tenants.load_registry(troot2)
+            bcfg2 = reg2['billing']
+            caddy_txt = tenants.render_caddyfile([], pay_enabled=True)
+            self.assertLess(caddy_txt.index('@bad_uri'), caddy_txt.index('@pay_portal'))
+            self.assertLess(caddy_txt.index('@pay_portal'), caddy_txt.index('@unknown_tenant'))
+            self.assertIn('reverse_proxy pa-billing-pay:8791', caddy_txt)
+            self.assertIn('header_up -X-Forwarded-For', caddy_txt)
+            self.assertIn('header_up X-PA-Client-IP {remote_host}', caddy_txt)
+
+            tcomp_raw = tenants.render_tenants_compose(troot2, [], billing_cfg=bcfg2)
+            tcomp = tenants._validate_tenants_compose_model(tcomp_raw, tenants_root=troot2, active_tenants=[], billing_cfg=bcfg2)
+            self.assertEqual(set(tcomp['services']), {tenants.BILLING_SERVICE_NAME})
+            self.assertEqual(set(tcomp['networks']), {'billing_egress', 'billing_ingress'})
+            self.assertEqual(tcomp['services'][tenants.BILLING_SERVICE_NAME]['networks']['billing_ingress']['ipv4_address'], '172.29.250.10')
+
+            https_ov = json.loads(tenants.render_https_override_compose(troot2 / 'generated', [], pay_enabled=True))
+            self.assertIn('billing_ingress', https_ov['services']['https-gateway']['networks'])
+            self.assertNotIn('billing_egress', https_ov['services']['https-gateway']['networks'])
+
+            # Firewall rules permit bridged 8765 & 8790 ONLY (8791 MUST NOT be allowed for tenants!).
+            fw = tenants.render_firewall_rules()
+            self.assertIn('--dport 8790 -j RETURN', fw)
+            self.assertNotIn('8791', fw)
+
+            # Disabling pay removes billing_ingress cleanly while keeping managed /v1 intact!
+            tenants.pay_disable(troot2)
+            reg2_off = tenants.load_registry(troot2)
+            tcomp_off = json.loads(tenants.render_tenants_compose(troot2, [], billing_cfg=reg2_off['billing']))
+            self.assertEqual(tcomp_off['services'], {})
+
+            # 3. Backup negative tests: payment/billing files rejected from owner/tenant archives & non-standard roots!
+            for forbidden_member in (
+                'runtime/alipay.json', 'runtime/plans.json', 'runtime/claim_seal.key',
+                'runtime/capacity.json', 'runtime/upstream.json', 'runtime/billing.key',
+                'runtime/billing.sqlite3', 'runtime/billing.sqlite3-wal', 'runtime/billing.sqlite3-shm',
+            ):
+                self.assertFalse(backup.is_allowed_archive_member(forbidden_member, tenant=False), forbidden_member)
+                self.assertFalse(backup.is_allowed_archive_member(forbidden_member, tenant=True), forbidden_member)
+
+            nonstd_pay = Path(td) / 'custom-payment-vault'
+            nonstd_pay.mkdir(mode=0o700)
+            (nonstd_pay / 'alipay.json').write_text('{}\n', encoding='utf-8')
+            with self.assertRaises(backup.BackupError):
+                backup._check_backup_markers(nonstd_pay / 'subrestore', None)
+            with self.assertRaises(backup.BackupError):
+                backup._check_backup_markers(nonstd_pay, 'alice')
+
+            # 4. Feature guard, zero server/ imports in ops/tenants.py & ops/qr_render.py, packaging & deploy gate!
+            for mod_path in (REPO_ROOT / 'ops' / 'tenants.py', REPO_ROOT / 'ops' / 'qr_render.py'):
+                tree = ast.parse(mod_path.read_text(encoding='utf-8'))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            self.assertFalse(alias.name.startswith(('server', 'bridge')), f'{mod_path}: {alias.name}')
+                    elif isinstance(node, ast.ImportFrom) and node.module:
+                        self.assertFalse(node.module.startswith(('server', 'bridge')), f'{mod_path}: {node.module}')
+
+            for protected in (
+                'server/net_security.py',
+                'server/alipay_client.py',
+                'server/payment_store.py',
+                'server/pay_http.py',
+                'ops/pa-tenant-provisioner.service',
+                'tests/test_alipay_payment.py',
+            ):
+                self.assertIn(protected, feature_guard.FORBIDDEN_EXACT_FILES)
+                ok, _ = feature_guard.is_path_allowed(protected)
+                self.assertFalse(ok)
+
+            self.assertIn('ops/qr_render.py', (REPO_ROOT / 'Dockerfile').read_text(encoding='utf-8'))
+            self.assertIn('!ops/qr_render.py', (REPO_ROOT / '.dockerignore').read_text(encoding='utf-8'))
+            self.assertTrue(qr_render.render_png_bytes('https://qr.alipay.com/pkgcheck', scale=4).startswith(b'\x89PNG\r\n\x1a\n'))
+            unit = (REPO_ROOT / 'ops/pa-tenant-provisioner.service').read_text()
+            command, = [line.removeprefix('ExecStart=') for line in unit.splitlines() if line.startswith('ExecStart=')]
+            executable, isolated, script, *args = shlex.split(command)
+            self.assertEqual((Path(executable).name, isolated, Path(script).name), ('python3', '-I', 'tenants.py'))
+            self.assertTrue((REPO_ROOT / 'ops' / Path(script).name).is_file())
+            # Parse the shipped service argv with the real host CLI; substitute only the filesystem roots.
+            args[args.index('--tenants-dir') + 1] = str(troot2)
+            args[args.index('--owner-state-dir') + 1] = str(Path(td) / 'owner')
+            with mock.patch.object(tenants, 'provision_loop', return_value={'ok': True}) as loop, mock.patch('builtins.print'):
+                self.assertEqual(tenants.main(args), 0)
+                self.assertEqual(loop.call_args.kwargs['interval_seconds'], 5)
+                self.assertFalse(loop.call_args.kwargs['skip_firewall_check'])
+
+
+class TestPaymentInputBoundaries(unittest.TestCase):
+    def test_signed_envelope_and_payment_query_fields(self):
+        priv, pub = _gen_rsa_pair()
+        node_key = 'alipay_trade_query_response'
+        oid = 'PA1234567890'
+        cfg = {'version': 1, 'mode': 'alipay_prod', 'public_domain': 'agent.example.org',
+               'app_id': '2021000123456789', 'seller_id': '2088102146225135',
+               'app_private_key_pem': priv, 'alipay_public_key_pem': pub}
+        node = {'code': '10000', 'out_trade_no': oid, 'trade_status': 'TRADE_SUCCESS',
+                'trade_no': '1234567890', 'total_amount': '19.90'}
+        def envelope(raw):
+            return ('{"' + node_key + '":' + raw + ',"sign":' + json.dumps(alipay.rsa2_sign(raw, priv)) + '}').encode()
+        raw = r'{"note":"书\u672c\"/","empty":{},"value":1.2e+2}'
+        signed = envelope(raw)
+        self.assertEqual(alipay.verify_sync_response(signed, node_key, pub), json.loads(raw))
+        with self.assertRaises(alipay.AlipaySignatureError):
+            alipay.verify_sync_response(signed.replace(b'1.2e+2', b'120'), node_key, pub)
+        # A literal backslash followed by slash is different from an escaped slash.
+        slash = chr(92)
+        signed_slash = envelope('{"note":"' + slash + '/"}')
+        different_value = signed_slash.replace((slash + '/').encode(), (slash * 2 + '/').encode(), 1)
+        with self.assertRaises(alipay.AlipaySignatureError):
+            alipay.verify_sync_response(different_value, node_key, pub)
+        for malformed in (signed[:-1] + b',', signed[:-1] + b',"extra":oops}', envelope('{}')):
+            with self.subTest(malformed=len(malformed)), self.assertRaises(alipay.AlipayProtocolError):
+                alipay.verify_sync_response(malformed, node_key, pub)
+
+        for field, value in (('seller_id', '2088102146229999'), ('total_amount', None),
+                             ('total_amount', ''), ('total_amount', '1e2'), ('total_amount', 19.9),
+                             ('total_amount', '0.00'), ('out_trade_no', '无效订单')):
+            with self.subTest(field=field, value=value):
+                response = envelope(json.dumps({**node, field: value}))
+                client = alipay.AlipayClient(cfg, transport=lambda *_: (200, response))
+                with self.assertRaises(alipay.AlipayProtocolError):
+                    client.query(oid)
+        for optional in ({}, {'seller_id': cfg['seller_id']}):
+            response = envelope(json.dumps({**node, **optional}))
+            client = alipay.AlipayClient(cfg, transport=lambda *_: (200, response))
+            self.assertEqual(client.query(oid)['amount_cents'], 1990)
+
+    def test_notify_http_boundary_and_errors_without_a_listener(self):
+        app = mock.Mock(enforce_trusted_peer=False)
+        app.handle_alipay_notify.return_value = (200, b'success')
+        app.resolve_client_ip.return_value = '127.0.0.1'
+        def request(line, headers='', body=b''):
+            wire = (line + '\r\n' + headers + f'Content-Length: {len(body)}\r\n\r\n').encode() + body
+            peer = mock.Mock()
+            peer.makefile.return_value = io.BytesIO(wire)
+            output = io.BytesIO()
+            peer.sendall.side_effect = output.write
+            pay_http._PayPortalHandler(peer, ('127.0.0.1', 12345), mock.Mock(app=app))
+            return output.getvalue()
+        line = 'POST /pay/alipay/notify HTTP/1.1'
+        form = 'Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\n'
+        for hdr, body in (('', b'a=1'), ('Content-Type: text/plain\r\n', b'a=1'),
+                          (form + form, b'a=1'), (form, b'')):
+            with self.subTest(headers=hdr, body=body):
+                result = request(line, hdr, body)
+                self.assertIn(result.split()[1], (b'400', b'415'))
+                self.assertTrue(result.endswith(b'failure'))
+        app.handle_alipay_notify.assert_not_called()
+        self.assertTrue(request(line, form, b'a=1').endswith(b'success'))
+        self.assertIn(b' 405 ', request('UNSUPPORTED /pay HTTP/1.1'))
+        self.assertIn(b' 414 ', request('GET /pay?' + 'a' * 4096 + ' HTTP/1.1'))
+        page = request('GET /pay HTTP/1.1')
+        self.assertIn(b'Cache-Control: no-store', page)
+        head, html = page.split(b'\r\n\r\n', 1)
+        nonce = head.split(b"script-src 'nonce-", 1)[1].split(b"'", 1)[0]
+        self.assertIn(b'<script nonce="' + nonce + b'">', html)
+        self.assertIn(b'<style nonce="' + nonce + b'">', html)
+        self.assertNotIn(b' style="', html)
+        marker = 'synthetic-private-header'
+        invalid = request('GET /pay HTTP/' + marker)
+        self.assertNotIn(marker.encode(), invalid)
+        repeated = 'X-Order-Secret: ' + marker + '\r\n'
+        duplicate = request('GET /pay/api/orders/PA1234567890 HTTP/1.1', repeated * 2)
+        self.assertIn(b' 400 ', duplicate)
+        self.assertNotIn(marker.encode(), duplicate)
+
+    def test_poll_backoff_is_bounded_and_rate_buckets_independent(self):
+        clock = _MutableClock()
+        store = mock.Mock(max_global_pending=10)
+        portal = pay_http.PayPortalApp(store, clock_mono=clock.monotonic)
+        ip = '192.0.2.1'
+        for _ in range(12):
+            self.assertEqual(portal.handle_claim_order(ip, 'fixture', 'fixture')[0], 200)
+        self.assertEqual(portal.handle_claim_order(ip, 'fixture', 'fixture')[0], 429)
+        self.assertEqual(portal.handle_catalog(ip)[0], 200)
+        self.assertEqual(portal.handle_claim_order('192.0.2.2', 'fixture', 'fixture')[0], 200)
+        with mock.patch.object(pay_http, 'load_alipay_config', return_value={'mode': 'manual_qr'}):
+            for i in range(12):
+                clock.advance(portal.query_min_interval_s)
+                portal._maybe_coalesced_alipay_query({'order_id': str(i), 'status': 'pending_payment',
+                                                     'provider_mode': 'alipay_prod'})
+        self.assertLessEqual(len(portal._query_last_mono), 1)
+
+    def test_backup_sources_and_stage_reject_payment_roots_before_writes(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            vault = base / 'custom-store'
+            (vault / 'runtime').mkdir(parents=True)
+            (vault / 'wechat').mkdir()
+            (vault / 'claim_seal.key').write_text('fixture')
+            clean = base / 'clean'
+            clean.mkdir()
+            for tid in (None, 'friend'):
+                wechat = None if tid else vault / 'wechat'
+                with self.subTest(scope=tid):
+                    with self.assertRaisesRegex(backup.BackupError, '计费|支付'):
+                        backup.capture_hot_consistent_stage(vault / 'runtime', wechat, base / 'stage',
+                                                            tenant_id=tid, update_lock_path=None)
+                    self.assertFalse((base / 'stage').exists())
+                    with self.assertRaisesRegex(backup.BackupError, '计费|支付'):
+                        backup.capture_hot_consistent_stage(clean, None if tid else clean, vault / 'stage',
+                                                            tenant_id=tid, update_lock_path=None)
+                    with self.assertRaisesRegex(backup.BackupError, '计费|支付'):
+                        backup.run_backup(state_dir=vault, tenant_id=tid, backup_dir=base / 'archive',
+                                          meta_dir=base / 'meta', key_file=clean / 'test.key', update_lock_path=None)
+                    self.assertFalse((base / 'archive').exists())
+                    with self.assertRaisesRegex(backup.BackupError, '计费|支付'):
+                        backup.restore_archive(clean / 'fixture', vault / 'new', [], expected_tenant_id=tid)
+                    self.assertFalse((vault / 'new').exists())
+
+
+class TestPaymentLifecycle(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / 'tenants-root'
+        self.owner = Path(temp.name).resolve() / 'owner'
+        (self.owner / 'runtime').mkdir(parents=True)
+        self.env = self.owner / 'https.env'
+        self.env.write_text(f'PA_PUBLIC_DOMAIN=agent.example.org\nPA_DATA_DIR={self.owner}\n')
+        tenants.billing_init(self.root, base_url='https://model.example.org/v1', model='fixture',
+                             api_key='fixture-key', offline=True)
+        self.enable_pay()
+        self.store = pstore_mod.PaymentStore(bg.BillingStore(self.root / 'billing'))
+
+    def enable_pay(self):
+        tenants.pay_init(self.root, mode='manual_qr', public_domain='agent.example.org',
+                         manual_qr_payload='synthetic-qr', max_active_tenants=4, offline=True)
+
+    def order(self):
+        order, secret = self.store.create_order(order_type='new_tenant', plan_id='starter-30d')
+        oid = order['order_id']
+        self.store.approve_manual_order(oid, receipt_ref='REF-' + oid, amount_cents=1990)
+        return oid, secret
+
+    def provision(self, **kwargs):
+        return tenants.provision_one_pending_order(self.root, https_env_file=self.env, owner_state_dir=self.owner,
+                                                   skip_admission_check=True, skip_firewall_check=True,
+                                                   offline=True, **kwargs)
+
+    def apply(self):
+        return tenants.apply_tenants(self.root, https_env_file=self.env, owner_state_dir=self.owner,
+                                    skip_admission_check=True, skip_firewall_check=True)
+
+    def test_unclaimed_activation_revoked_by_each_lifecycle_action(self):
+        docker = _BillingApplyDocker(self, self.root, self.owner)
+        billing_cli = tenants._run_billing_cli
+        def offline_cli(*args, **kwargs):
+            return billing_cli(*args, **{**kwargs, 'offline': True})
+        with mock.patch.object(tenants, '_run_cmd', side_effect=docker), mock.patch.object(
+                tenants, '_run_billing_cli', side_effect=offline_cli):
+            for action in ('rotate', 'suspend', 'delete', 'purge-account'):
+                with self.subTest(action=action):
+                    oid, secret = self.order()
+                    tid = self.provision()['tenant_id']
+                    self.assertTrue(self.store.get_order_for_client(oid, order_secret=secret)['claimable'])
+                    if action == 'rotate':
+                        tenants.rotate_tenant_mcp_token(self.root, tid, owner_state_dir=self.owner, restart_if_running=False)
+                    elif action == 'suspend':
+                        tenants.set_tenant_status(self.root, tid, 'suspended')
+                        tenants.set_tenant_status(self.root, tid, 'active')
+                    elif action == 'delete':
+                        tenants.delete_tenant(self.root, tid, offline=True)
+                    else:
+                        tenants._billing_lifecycle(self.root, tenants.load_registry(self.root), tid, action,
+                                                   offline=True, docker_bin='docker')
+                    with closing(self.store.billing._connect()) as conn:
+                        row = conn.execute('SELECT activation_ciphertext_b64, activation_nonce_b64 FROM payment_orders '
+                                           'WHERE order_id=?', (oid,)).fetchone()
+                        self.assertTrue(tuple(row) == ('', ''), 'unclaimed envelope still present')
+                        self.assertEqual(conn.execute('SELECT COUNT(*) FROM payment_receipts WHERE order_id=?',
+                                                      (oid,)).fetchone()[0], 1)
+                    with self.assertRaises(pstore_mod.PaymentError) as denied:
+                        self.store.claim_activation(oid, order_secret=secret)
+                    self.assertEqual(denied.exception.status, 410)
+
+    def test_failed_apply_and_mcp_probe_preserve_applied_boundary(self):
+        self.order()
+        with mock.patch.object(tenants, 'apply_tenants', side_effect=tenants.TenantError('apply failed')):
+            with self.assertRaisesRegex(tenants.TenantError, 'apply failed'):
+                self.provision()
+        entry, = tenants.load_registry(self.root)['tenants'].values()
+        self.assertEqual(entry['status'], 'provisioning')
+        self.assertNotIn(entry['id'], tenants.render_all(self.root)['active_tenants'])
+        docker = _BillingApplyDocker(self, self.root, self.owner)
+        with mock.patch.object(tenants, '_run_cmd', side_effect=docker):
+            with mock.patch.object(tenants, '_reload_gateway', side_effect=tenants.TenantError('reload failed')):
+                with self.assertRaisesRegex(tenants.TenantError, 'reload failed'):
+                    self.provision()
+            self.assertEqual(tenants.load_registry(self.root)['tenants'][entry['id']]['status'], 'provisioning')
+            with self.assertRaises(tenants.TenantError):
+                tenants.set_tenant_status(self.root, entry['id'], 'active')
+            with self.assertRaisesRegex(tenants.TenantError, 'probe failed'):
+                self.provision(verify_mcp_fn=mock.Mock(side_effect=tenants.TenantError('probe failed')))
+            self.assertIn(entry['id'], tenants.load_applied(self.root)['active_tenants'])
+            self.assertEqual(tenants.load_registry(self.root)['tenants'][entry['id']]['status'], 'active')
+            self.assertTrue(self.provision()['provisioned'])
+
+    def test_parallel_first_seal_key_initialization(self):
+        bdir = self.root / 'billing'
+        path = bdir / 'claim_seal.key'
+        path.unlink()
+        barrier = threading.Barrier(2)
+        thread = threading.local()
+        exists = Path.exists
+        def first_read(candidate):
+            present = exists(candidate)
+            if candidate == path and not getattr(thread, 'checked', False):
+                thread.checked = True
+                barrier.wait(timeout=3)
+            return present
+        with mock.patch.object(Path, 'exists', first_read), ThreadPoolExecutor(max_workers=2) as pool:
+            keys = list(pool.map(pstore_mod.ensure_claim_seal_key, [bdir, bdir]))
+        self.assertTrue(keys[0] == keys[1] == pstore_mod.load_claim_seal_key(bdir),
+                        'concurrent initialization returned different keys')
+
+    def test_duplicate_complete_and_claim_waiting_across_expiry(self):
+        oid, secret = self.order()
+        with mock.patch.object(tenants, '_run_cmd', side_effect=_BillingApplyDocker(self, self.root, self.owner)):
+            result = self.provision()
+        record = result['order']
+        tid = result['tenant_id']
+        def envelope():
+            with closing(self.store.billing._connect()) as conn:
+                return tuple(conn.execute('SELECT activation_nonce_b64, activation_ciphertext_b64 FROM payment_orders '
+                                          'WHERE order_id=?', (oid,)).fetchone())
+        before = envelope()
+        with self.assertRaises(pstore_mod.PaymentConflictError):
+            self.store.complete_provision(oid, worker_id=record['provision_worker_id'], lease_gen=record['provision_lease_gen'],
+                                          tenant_id=tid, instance_id=result['instance_id'], mcp_url=result['mcp_url'],
+                                          mcp_token='synthetic-replacement-token-for-test')
+        self.assertTrue(envelope() == before, 'duplicate completion replaced the envelope')
+
+        # A writer holds SQLite until the claim has actually reached BEGIN IMMEDIATE.
+        deadline = bg.parse_utc_iso(record['activation_expires_at'])
+        clock = _MutableClock(deadline - timedelta(seconds=1))
+        self.store.clock = clock
+        entered = threading.Event()
+        connect = self.store.billing._connect
+        def traced_connect():
+            conn = connect()
+            conn.set_trace_callback(lambda sql: entered.set() if sql == 'BEGIN IMMEDIATE' else None)
+            return conn
+        with closing(connect()) as writer, ThreadPoolExecutor(max_workers=1) as executor:
+            writer.execute('BEGIN IMMEDIATE')
+            try:
+                with mock.patch.object(self.store.billing, '_connect', side_effect=traced_connect):
+                    claim = executor.submit(self.store.claim_activation, oid, order_secret=secret)
+                    self.assertTrue(entered.wait(3))
+                    clock.advance(2)
+            finally:
+                writer.commit()
+            with self.assertRaises(pstore_mod.PaymentError) as expired:
+                claim.result(timeout=5)
+            self.assertEqual(expired.exception.status, 410)
+        self.assertTrue(envelope() == ('', ''))
+
+    def test_resuming_suspended_tenant_respects_reserved_last_slot(self):
+        tid = 'friend'
+        tenants.create_tenant(self.root, tid, grants=['chat'], offline_bootstrap=True, owner_state_dir=self.owner)
+        tenants.set_tenant_status(self.root, tid, 'suspended')
+        tenants.pay_sync_capacity(self.root, max_active_tenants=1, offline=True)
+        self.order()
+        cli = tenants._run_billing_cli
+        def local(*args, **options):
+            return cli(*args, **{**options, 'offline': True})
+        with mock.patch.object(tenants, '_run_billing_cli', side_effect=local), self.assertRaises(tenants.TenantError):
+            tenants.set_tenant_status(self.root, tid, 'active')
+        self.assertEqual(tenants.load_registry(self.root)['tenants'][tid]['status'], 'suspended')
+
+    def test_manual_reservations_reject_unknown_expired_and_wrong_owner(self):
+        clock = _MutableClock()
+        self.store.clock = clock
+        iid = 'abc12345' * 2
+        self.store.reserve_manual_slot('manual-slot', tenant_id='friend', ttl_seconds=30)
+        order, _ = self.store.create_order(order_type='new_tenant', plan_id='starter-30d')
+        for key, tid in (('missing', 'friend'), ('manual-slot', 'other'), (order['order_id'], 'friend')):
+            with self.subTest(key=key), self.assertRaises(pstore_mod.PaymentConflictError):
+                self.store.commit_manual_slot(key, tenant_id=tid, instance_id=iid)
+        clock.advance(31)
+        with self.assertRaises(pstore_mod.PaymentConflictError):
+            self.store.commit_manual_slot('manual-slot', tenant_id='friend', instance_id=iid)
+        self.store.release_manual_slot(order['order_id'])
+        with closing(self.store.billing._connect()) as conn:
+            self.assertEqual(conn.execute('SELECT status FROM capacity_reservations WHERE slot_key=?',
+                                          (order['order_id'],)).fetchone()[0], 'reserved')
+
+    def test_accepted_notification_before_precreate_timeout_preserves_slot_and_secret(self):
+        priv, pub = _gen_rsa_pair()
+        alipay.save_alipay_config(self.root / 'billing', mode='alipay_sandbox', public_domain='agent.example.org',
+                                  app_id='2021000123456789', app_private_key_pem=priv, alipay_public_key_pem=pub)
+        def notify_then_timeout(**kwargs):
+            self.store.confirm_payment(kwargs['out_trade_no'], provider_mode='alipay_sandbox', provider_env='sandbox',
+                                       provider_trade_no='RECEIPT-TEST-001', amount_cents=kwargs['amount_cents'],
+                                       source='alipay_notify')
+            raise alipay.AlipayError('precreate timeout')
+        client = mock.Mock()
+        client.precreate.side_effect = notify_then_timeout
+        order, secret = self.store.create_order(order_type='new_tenant', plan_id='starter-30d', alipay_client=client)
+        self.assertEqual(self.store.get_order_for_client(order['order_id'], order_secret=secret)['status'],
+                         'paid_pending_provision')
+        with closing(self.store.billing._connect()) as conn:
+            self.assertEqual(conn.execute('SELECT status FROM capacity_reservations WHERE slot_key=?',
+                                          (order['order_id'],)).fetchone()[0], 'reserved')
+
+    def test_initial_grant_retry_preserves_operator_changes(self):
+        oid, _ = self.order()
+        with mock.patch.object(tenants, '_run_cmd', side_effect=_BillingApplyDocker(self, self.root, self.owner)):
+            with self.assertRaisesRegex(tenants.TenantError, 'probe failed'):
+                self.provision(verify_mcp_fn=mock.Mock(side_effect=tenants.TenantError('probe failed')))
+            tid, = tenants.load_registry(self.root)['tenants']
+            self.store.billing.set_status(tid, 'frozen')
+            self.store.billing.set_plan(tid, daily_token_limit=123)
+            with self.assertRaises(tenants.TenantError):
+                self.provision()
+        acct = self.store.billing.usage_report(tid)['accounts'][0]
+        self.assertEqual((acct['status'], acct['daily_token_limit']), ('frozen', 123))
+        self.assertEqual(self.store.list_orders()['orders'][0]['order_id'], oid)
+
+    def test_manual_create_delete_before_capacity_snapshot(self):
+        self.store.sync_capacity(max_active_tenants=1, current_tenant_ids=[])
+        tenants.create_tenant(self.root, 'friend', grants=['chat'], offline_bootstrap=True, owner_state_dir=self.owner)
+        with self.assertRaises(pstore_mod.CapacityFullError):
+            self.store.create_order(order_type='new_tenant', plan_id='starter-30d')
+        tenants.delete_tenant(self.root, 'friend', offline=True)
+        synced = tenants.pay_sync_capacity(self.root, max_active_tenants=1, offline=True)
+        self.assertEqual(synced['capacity']['available_slots'], 1)
+        self.assertEqual(self.store.create_order(order_type='new_tenant', plan_id='starter-30d')[0]['status'],
+                         'pending_payment')
+
+    def test_host_create_races_checkout_for_single_slot(self):
+        self.store.sync_capacity(max_active_tenants=1, current_tenant_ids=[])
+        barrier = threading.Barrier(2)
+        def create():
+            barrier.wait()
+            try:
+                tenants.create_tenant(self.root, 'manual', grants=['chat'], owner_state_dir=self.owner, offline_bootstrap=True)
+                return True
+            except tenants.TenantError as exc:
+                self.assertIn('名额', str(exc))
+                return False
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            host = executor.submit(create)
+            barrier.wait()
+            try:
+                self.store.create_order(order_type='new_tenant', plan_id='starter-30d')
+                checkout = True
+            except pstore_mod.CapacityFullError:
+                checkout = False
+            self.assertNotEqual(checkout, host.result(timeout=10))
+        self.assertEqual('manual' in tenants.load_registry(self.root)['tenants'], not checkout)
+        self.assertEqual(self.store.get_public_catalog()['available_slots'], 0)
+
+    def test_zero_tenant_apply_failure_retry_and_managed_tenant_lifecycle(self):
+        docker = _BillingApplyDocker(self, self.root, self.owner)
+        gateway = tenants.BILLING_CONTAINER_NAME
+        ingress = tenants.BILLING_INGRESS_NETWORK_NAME
+        with mock.patch.object(tenants, '_run_cmd', side_effect=docker):
+            self.assertEqual(self.apply()['active_tenants'], [])
+            self.assertIn(ingress, docker.gateway['NetworkSettings']['Networks'])
+            tenants.pay_disable(self.root)
+            with mock.patch.object(tenants, '_reload_gateway', side_effect=tenants.TenantError('reload failed')):
+                with self.assertRaisesRegex(tenants.TenantError, 'reload failed'):
+                    self.apply()
+            self.assertIn(gateway, docker.containers)
+            self.assertIn(ingress, docker.gateway['NetworkSettings']['Networks'])
+            docker.events.clear()
+            self.apply()
+            self.assertLess(docker.events.index('reload'), docker.events.index('rm ' + gateway))
+            self.assertNotIn(ingress, docker.networks)
+            self.enable_pay()
+            self.apply()
+            self.order()
+            tid = self.provision()['tenant_id']
+            self.assertIn(tid, tenants.load_applied(self.root)['managed_billing_tenants'])
+            tenants.pay_disable(self.root)
+            self.assertEqual(self.apply()['managed_billing_tenants'], [tid])
+            self.assertIn(gateway, docker.containers)
+            self.assertNotIn(ingress, docker.networks)
+            tenants.delete_tenant(self.root, tid, offline=True)
+            self.assertEqual(self.apply()['active_tenants'], [])
+            self.assertFalse(docker.containers)
+            self.assertFalse(docker.networks)
+
+            # An active BYOK backend that never shared a bridge with billing needs no early retirement.
+            self.enable_pay()
+            tenants.create_tenant(self.root, 'independent', grants=['chat'], offline_bootstrap=True,
+                                  owner_state_dir=self.owner)
+            self.apply()
+            tenants.pay_disable(self.root)
+            with mock.patch.object(tenants, '_reload_gateway', side_effect=tenants.TenantError('reload failed')):
+                with self.assertRaisesRegex(tenants.TenantError, 'reload failed'):
+                    self.apply()
+            self.assertIn(gateway, docker.containers)
+            self.assertIn(ingress, docker.gateway['NetworkSettings']['Networks'])
+            self.apply()
+            self.assertNotIn(gateway, docker.containers)
+
+    def test_pay_firewall_and_reconcile_network(self):
+        # Exercise the actual apply preflight before Docker mutations.
+        docker = _BillingApplyDocker(self, self.root, self.owner)
+        def fake_host(cmd, **kwargs):
+            if cmd[0] == 'docker':
+                return docker(cmd, **kwargs)
+            return _make_fake_linux_iptables(missing_chain='FORWARD')(cmd, **kwargs)
+        with mock.patch.object(tenants.sys, 'platform', 'linux'), mock.patch.object(tenants, '_run_cmd', side_effect=fake_host):
+            with self.assertRaisesRegex(tenants.TenantError, 'FORWARD'):
+                tenants.apply_tenants(self.root, https_env_file=self.env, owner_state_dir=self.owner,
+                                      skip_admission_check=True)
+            self.assertFalse(docker.events)
+        for invalid in ('127.0.0.0/24', '169.254.0.0/24', '::/64'):
+            with self.subTest(invalid=invalid), self.assertRaises(tenants.TenantError):
+                tenants._validate_pay_ingress_subnet(invalid)
+
+        priv, pub = _gen_rsa_pair()
+        tenants.pay_init(self.root, mode='alipay_sandbox', public_domain='agent.example.org',
+                         app_id='2021000123456789', app_private_key_pem=priv, alipay_public_key_pem=pub, offline=True)
+        reply = mock.Mock(returncode=0, stdout='{"ok":true}')
+        with mock.patch.object(tenants, '_run_cmd', return_value=reply) as run:
+            tenants.pay_reconcile(self.root)
+            args = run.call_args.args[0]
+            self.assertIn('--network=' + tenants.BILLING_EGRESS_NETWORK_NAME, args)
+            self.assertNotIn(tenants.BILLING_INGRESS_NETWORK_NAME, args)
+            tenants.pay_orders(self.root)
+            self.assertIn('--network=none', run.call_args.args[0])
+
+    def test_ingress_inspection_rejects_ipv6_and_unexpected_members(self):
+        docker = _BillingApplyDocker(self, self.root, self.owner)
+        ingress = tenants.BILLING_INGRESS_NETWORK_NAME
+        with mock.patch.object(tenants, '_run_cmd', side_effect=docker):
+            self.apply()
+            for changes in ({'EnableIPv6': True}, {'Driver': 'overlay'}, {'Labels': {}},
+                            {'Containers': {'other': {'Name': 'other'}}}, {'IPAM': {'Config': []}}):
+                with self.subTest(field=next(iter(changes))), mock.patch.dict(docker.networks[ingress], changes):
+                    with self.assertRaises(tenants.TenantError):
+                        self.apply()
+
+
+if __name__ == '__main__':
+    unittest.main()

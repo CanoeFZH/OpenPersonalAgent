@@ -134,3 +134,41 @@ python3 ops/tenants.py billing topup alice --amount 20.0 --days 30 --note "topup
 python3 ops/tenants.py billing freeze alice
 python3 ops/tenants.py billing unfreeze alice
 ```
+
+## Self-Service Alipay Checkout & Auto-Provisioning (Optional)
+
+On top of the managed billing gateway, you can expose a hardened public checkout & recharge page at `https://<PA_PUBLIC_DOMAIN>/pay` supporting **both**:
+1. **Official Alipay Open Platform Face-to-Face QR** (`alipay_prod` / `alipay_sandbox`) with RSA2 signing, raw-node sync response verification, `POST /pay/alipay/notify` async callback, and coalesced active `alipay.trade.query` fallback.
+2. **Personal Alipay Receive QR** (`manual_qr`) displaying your configured receive QR + order memo, approved by the operator via `tenants.py pay approve <order_id> --receipt-ref <ref> --amount-cny <yuan>`.
+
+Security & isolation invariants:
+- `pa-billing-gateway` binds port `8790` (tenant `/v1/*` billing API ONLY) and port `8791` (public `/pay/*` portal ONLY, bound exclusively to the dedicated `pa-billing-ingress` static IP `172.29.250.10`, zero published host ports).
+- Caddy connects to `pa-billing-ingress` (`pa-billing-pay:8791`), strips spoofed `X-Forwarded-For` / `X-Real-IP`, sets single `X-PA-Client-IP {remote_host}`, and NEVER attaches to `pa-billing-egress`.
+- `pa-billing-gateway` NEVER receives `docker.sock` or root privileges. Paid new-tenant orders are provisioned asynchronously by the host-side `ops/pa-tenant-provisioner.service` daemon with monotonic leases, `provisioning` staging, and one-time AES-256-GCM sealed `mcp.token` delivery (atomically wiped on first claim, expiry, rotation, suspension, or deletion).
+- Existing-tenant recharges credit `billing.sqlite3` atomically in a single transaction with zero worker/restart latency; `alipay.json`, `plans.json`, `claim_seal.key`, `capacity.json`, and `billing.sqlite3*` are strictly excluded from owner and tenant backups.
+
+```bash
+# Option A: Enable official Alipay Face-to-Face QR (production or sandbox)
+python3 ops/tenants.py pay init --mode alipay_prod --public-domain assistant.openagent.org \
+  --app-id <ALIPAY_APP_ID> \
+  --app-private-key-file ~/.open-personal-agent/secrets/app_private_key.pem \
+  --alipay-public-key-file ~/.open-personal-agent/secrets/alipay_public_key.pem \
+  --max-active-tenants 8
+
+# Option B: Enable Personal Alipay QR fallback mode (operator approves verified transfers)
+python3 ops/tenants.py pay init --mode manual_qr --public-domain assistant.openagent.org \
+  --manual-qr-payload "https://qr.alipay.com/<your-collect-code>" \
+  --manual-payee-name "Personal Assistant" --max-active-tenants 8
+
+# Customize multi-tier plans (display price decoupled from granted model credit)
+python3 ops/tenants.py pay set-plan starter-30d --name "Starter (30 days)" --price-cny 19.90 \
+  --credit-amount 10.00 --extend-days 30 --daily-tokens 200000 --rpm 20 --grants-preset assistant
+
+# Apply Caddy + billing-gateway dual-port ingress (works even from 0 tenants!)
+python3 ops/tenants.py apply --https-env ~/.open-personal-agent/https/https.env
+
+# Operator order inspection, manual_qr approval & reconciliation
+python3 ops/tenants.py pay orders
+python3 ops/tenants.py pay approve <ORDER_ID> --receipt-ref <TRANSFER_REF> --amount-cny 19.90 --note "verified"
+python3 ops/tenants.py pay reconcile
+```

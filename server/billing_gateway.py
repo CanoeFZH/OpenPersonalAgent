@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -52,9 +53,11 @@ DEFAULT_RPM_LIMIT = 20
 MAX_OUTPUT_TOKENS = 1024
 DEFAULT_UPSTREAM_TIMEOUT = 45.0
 TENANT_ID_RE = re.compile(r'^[a-z0-9](?!.*--)[a-z0-9-]{1,30}[a-z0-9]$')
+INSTANCE_ID_RE = re.compile(r'^[0-9a-f]{16,64}$')
 CURRENCY_RE = re.compile(r'^[A-Z]{3,6}$')
 HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
 UTC_ISO_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$')
+BILLING_SCHEMA_VERSION = 2
 
 
 class BillingError(RuntimeError):
@@ -94,15 +97,27 @@ def sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode('utf-8')).hexdigest()
 
 
-def amount_to_microcredits(amount: float | int | str) -> int:
-    """Convert decimal currency amount (e.g. 10.50 CNY) to exact integer microcredits."""
+def amount_to_microcredits(amount: float | int | str | Decimal) -> int:
+    """Convert decimal currency amount (e.g. 10.50 CNY) to exact integer microcredits using Decimal."""
+    if isinstance(amount, bool):
+        raise BillingError(f'无效金额：{amount!r}')
     try:
-        val = float(amount)
-    except (TypeError, ValueError) as exc:
+        dec = amount if isinstance(amount, Decimal) else Decimal(str(amount).strip())
+    except (InvalidOperation, ValueError, TypeError) as exc:
         raise BillingError(f'无效金额：{amount!r}') from exc
-    if not math.isfinite(val):
+    if not dec.is_finite():
         raise BillingError(f'金额必须为有限数字：{amount!r}')
-    return int(round(val * MICROCREDITS_PER_UNIT))
+    scaled = (dec * Decimal(MICROCREDITS_PER_UNIT)).quantize(Decimal('1'), rounding=ROUND_HALF_UP)
+    return int(scaled)
+
+
+def validate_instance_id(value: str | None) -> str:
+    cleaned = str(value or '').strip()
+    if not cleaned:
+        return ''
+    if not INSTANCE_ID_RE.fullmatch(cleaned):
+        raise BillingError(f'无效 instance_id：{value!r}')
+    return cleaned
 
 
 def microcredits_to_amount(micro: int) -> float:
@@ -284,6 +299,84 @@ class BillingStore:
         conn.execute('PRAGMA busy_timeout=5000')
         return conn
 
+    @staticmethod
+    def _init_v2_payment_tables(conn: sqlite3.Connection) -> None:
+        """Create non-cascading payment, receipt, entitlement, and capacity tables (survive tenant purge)."""
+        conn.execute('''CREATE TABLE IF NOT EXISTS payment_orders(
+            order_id TEXT PRIMARY KEY,
+            order_type TEXT NOT NULL CHECK(order_type IN ('new_tenant', 'topup')),
+            provider_mode TEXT NOT NULL CHECK(provider_mode IN ('alipay_prod', 'alipay_sandbox', 'manual_qr')),
+            provider_env TEXT NOT NULL CHECK(provider_env IN ('prod', 'sandbox', 'manual')),
+            status TEXT NOT NULL CHECK(status IN (
+                'pending_payment', 'paid_pending_provision', 'provisioning',
+                'completed', 'expired', 'cancelled', 'needs_review', 'paid_late_review', 'failed'
+            )),
+            plan_id TEXT NOT NULL,
+            plan_snapshot_json TEXT NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'CNY',
+            price_cents INTEGER NOT NULL CHECK(price_cents > 0),
+            target_tenant_id TEXT NOT NULL DEFAULT '',
+            target_instance_id TEXT NOT NULL DEFAULT '',
+            order_secret_hash TEXT NOT NULL,
+            qr_payload TEXT NOT NULL DEFAULT '',
+            provider_trade_no TEXT NOT NULL DEFAULT '',
+            paid_amount_cents INTEGER NOT NULL DEFAULT 0,
+            paid_at TEXT NOT NULL DEFAULT '',
+            confirm_source TEXT NOT NULL DEFAULT '',
+            review_reason TEXT NOT NULL DEFAULT '',
+            provision_stage TEXT NOT NULL DEFAULT '',
+            provision_worker_id TEXT NOT NULL DEFAULT '',
+            provision_lease_gen INTEGER NOT NULL DEFAULT 0,
+            provision_lease_until TEXT NOT NULL DEFAULT '',
+            provision_error TEXT NOT NULL DEFAULT '',
+            activation_nonce_b64 TEXT NOT NULL DEFAULT '',
+            activation_ciphertext_b64 TEXT NOT NULL DEFAULT '',
+            activation_key_version INTEGER NOT NULL DEFAULT 0,
+            activation_expires_at TEXT NOT NULL DEFAULT '',
+            activation_claimed_at TEXT NOT NULL DEFAULT '',
+            activation_mcp_url TEXT NOT NULL DEFAULT '',
+            client_ip_hash TEXT NOT NULL DEFAULT '',
+            last_query_at TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS payment_receipts(
+            provider_mode TEXT NOT NULL,
+            provider_trade_no TEXT NOT NULL,
+            provider_env TEXT NOT NULL,
+            order_id TEXT NOT NULL,
+            amount_cents INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            operator_note TEXT NOT NULL DEFAULT '',
+            received_at TEXT NOT NULL,
+            PRIMARY KEY (provider_mode, provider_trade_no)
+        )''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS entitlement_grants(
+            order_id TEXT PRIMARY KEY,
+            tenant_id TEXT NOT NULL,
+            instance_id TEXT NOT NULL,
+            grant_type TEXT NOT NULL CHECK(grant_type IN ('new_tenant_initial', 'topup')),
+            delta_microcredits INTEGER NOT NULL,
+            delta_tokens INTEGER NOT NULL DEFAULT 0,
+            extend_days INTEGER NOT NULL DEFAULT 0,
+            granted_at TEXT NOT NULL
+        )''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS capacity_reservations(
+            slot_key TEXT PRIMARY KEY,
+            kind TEXT NOT NULL CHECK(kind IN ('order', 'manual_create')),
+            status TEXT NOT NULL CHECK(status IN ('reserved', 'committed', 'released', 'expired')),
+            tenant_id TEXT NOT NULL DEFAULT '',
+            instance_id TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL
+        )''')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_pay_orders_status_exp ON payment_orders(status, expires_at)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_pay_orders_type_status ON payment_orders(order_type, status)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_pay_orders_ip_time ON payment_orders(client_ip_hash, created_at)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_cap_res_status ON capacity_reservations(status, kind, expires_at)')
+
     def _init_db(self) -> None:
         with self._lock, closing(self._connect()) as conn:
             conn.execute('PRAGMA journal_mode=WAL')
@@ -291,11 +384,12 @@ class BillingStore:
             conn.execute('BEGIN IMMEDIATE')
             try:
                 uv = int(conn.execute('PRAGMA user_version').fetchone()[0])
-                if uv > 1:
+                if uv > BILLING_SCHEMA_VERSION:
                     raise BillingError(f'billing.sqlite3 版本过高（user_version={uv}）')
                 if uv == 0:
                     conn.execute('''CREATE TABLE IF NOT EXISTS billing_accounts(
                         tenant_id TEXT PRIMARY KEY,
+                        instance_id TEXT NOT NULL DEFAULT '',
                         virtual_key_hash TEXT NOT NULL UNIQUE,
                         status TEXT NOT NULL DEFAULT 'active',
                         currency TEXT NOT NULL DEFAULT 'CNY',
@@ -342,7 +436,14 @@ class BillingStore:
                     )''')
                     conn.execute('CREATE INDEX IF NOT EXISTS idx_usage_tenant_time ON usage_events(tenant_id, created_at)')
                     conn.execute('CREATE INDEX IF NOT EXISTS idx_res_tenant_exp ON billing_reservations(tenant_id, expires_at)')
-                    conn.execute('PRAGMA user_version=1')
+                    self._init_v2_payment_tables(conn)
+                    conn.execute(f'PRAGMA user_version={BILLING_SCHEMA_VERSION}')
+                elif uv == 1:
+                    cols = {r[1] for r in conn.execute('PRAGMA table_info(billing_accounts)').fetchall()}
+                    if 'instance_id' not in cols:
+                        conn.execute("ALTER TABLE billing_accounts ADD COLUMN instance_id TEXT NOT NULL DEFAULT ''")
+                    self._init_v2_payment_tables(conn)
+                    conn.execute(f'PRAGMA user_version={BILLING_SCHEMA_VERSION}')
                 conn.execute('COMMIT')
             except BaseException:
                 conn.execute('ROLLBACK')
@@ -359,6 +460,7 @@ class BillingStore:
         bal = int(row['balance_microcredits'])
         return {
             'tenant_id': row['tenant_id'],
+            'instance_id': row['instance_id'] if 'instance_id' in row.keys() else '',
             'status': row['status'],
             'currency': row['currency'],
             'balance_microcredits': bal,
@@ -382,11 +484,49 @@ class BillingStore:
             'updated_at': row['updated_at'],
         }
 
+    def backfill_instance_ids(self, mapping: dict[str, str]) -> dict[str, Any]:
+        """Fill missing `instance_id` on legacy v1 billing accounts without overwriting already bound ones."""
+        if not isinstance(mapping, dict):
+            raise BillingError('实例代次映射必须为对象')
+        cleaned: dict[str, str] = {}
+        for k, v in mapping.items():
+            tid = validate_tenant_id(k)
+            iid = validate_instance_id(v)
+            if iid:
+                cleaned[tid] = iid
+        now_s = utc_now_iso(self.clock())
+        updated: list[str] = []
+        skipped: list[str] = []
+        with self._lock, closing(self._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                for tid, iid in cleaned.items():
+                    row = conn.execute('SELECT instance_id FROM billing_accounts WHERE tenant_id=?', (tid,)).fetchone()
+                    if row is None:
+                        continue
+                    cur = str(row['instance_id'] or '')
+                    if cur == '':
+                        conn.execute(
+                            'UPDATE billing_accounts SET instance_id=?, updated_at=? WHERE tenant_id=?',
+                            (iid, now_s, tid),
+                        )
+                        updated.append(tid)
+                    elif cur != iid:
+                        skipped.append(tid)
+                conn.execute('COMMIT')
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+        return {'ok': True, 'updated': sorted(updated), 'skipped_mismatch': sorted(skipped)}
+
     def upsert_account(
         self,
         tenant_id: str,
         *,
         virtual_key: str,
+        instance_id: str = '',
+        grant_order_id: str | None = None,
+        keep_existing_key: bool = False,
         currency: str = 'CNY',
         input_price_per_1m_micro: int = DEFAULT_INPUT_PRICE_PER_1M_MICRO,
         output_price_per_1m_micro: int = DEFAULT_OUTPUT_PRICE_PER_1M_MICRO,
@@ -398,8 +538,10 @@ class BillingStore:
         note: str = '开户初始化',
     ) -> dict[str, Any]:
         tid = validate_tenant_id(tenant_id)
-        if not isinstance(virtual_key, str) or len(virtual_key) < 32 or not virtual_key.isascii() or any(c.isspace() for c in virtual_key):
-            raise BillingError('虚拟密钥格式无效（至少 32 个非空白 ASCII 字符）')
+        eff_iid = validate_instance_id(instance_id)
+        if not keep_existing_key:
+            if not isinstance(virtual_key, str) or len(virtual_key) < 32 or not virtual_key.isascii() or any(c.isspace() for c in virtual_key):
+                raise BillingError('虚拟密钥格式无效（至少 32 个非空白 ASCII 字符）')
         curr = validate_currency(currency)
         if type(rpm_limit) is not int or not 1 <= rpm_limit <= 600:
             raise BillingError('rpm_limit 必须为 1..600 的整数')
@@ -412,40 +554,72 @@ class BillingStore:
         if initial_tokens is not None and (type(initial_tokens) is not int or initial_tokens < 0):
             raise BillingError('初始 Token 额度不能为负数')
         exp_iso = utc_now_iso(parse_utc_iso(expires_at)) if expires_at else None
-        key_hash = sha256_text(virtual_key)
+        key_hash = sha256_text(virtual_key) if virtual_key else ''
         now_s = utc_now_iso(self.clock())
         with self._lock, closing(self._connect()) as conn:
             conn.execute('BEGIN IMMEDIATE')
             try:
                 existing = conn.execute('SELECT * FROM billing_accounts WHERE tenant_id=?', (tid,)).fetchone()
+                if grant_order_id:
+                    grant = conn.execute('SELECT tenant_id, instance_id, grant_type FROM entitlement_grants WHERE order_id=?',
+                                         (grant_order_id,)).fetchone()
+                    if grant is not None:
+                        if (existing is None or existing['status'] != 'active' or existing['instance_id'] != eff_iid
+                                or tuple(grant) != (tid, eff_iid, 'new_tenant_initial')):
+                            raise BillingError('初始赠额已登记且账户状态或实例归属已变更')
+                        # The original upsert may have committed before the host published billing.key.
+                        if key_hash and not keep_existing_key:
+                            conn.execute('UPDATE billing_accounts SET virtual_key_hash=? WHERE tenant_id=?', (key_hash, tid))
+                            existing = conn.execute('SELECT * FROM billing_accounts WHERE tenant_id=?', (tid,)).fetchone()
+                        conn.execute('COMMIT')
+                        return self._format_account(existing)
                 if existing is None:
+                    if not key_hash:
+                        raise BillingError('新开户必须提供有效的虚拟密钥')
+                    init_bal = initial_microcredits
+                    init_tok = initial_tokens
                     conn.execute(
                         '''INSERT INTO billing_accounts(
-                            tenant_id, virtual_key_hash, status, currency, balance_microcredits,
+                            tenant_id, instance_id, virtual_key_hash, status, currency, balance_microcredits,
                             token_quota_remaining, daily_token_limit, rpm_limit, expires_at,
                             input_price_per_1m_micro, output_price_per_1m_micro, created_at, updated_at
-                        ) VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                        ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
                         (
-                            tid, key_hash, curr, initial_microcredits,
-                            initial_tokens, daily_token_limit, rpm_limit, exp_iso,
+                            tid, eff_iid, key_hash, curr, init_bal,
+                            init_tok, daily_token_limit, rpm_limit, exp_iso,
                             input_price_per_1m_micro, output_price_per_1m_micro, now_s, now_s,
                         ),
                     )
-                    if initial_microcredits > 0 or (initial_tokens is not None and initial_tokens > 0):
+                    if init_bal > 0 or (init_tok is not None and init_tok > 0):
                         conn.execute(
                             'INSERT INTO topup_ledger(id, tenant_id, delta_microcredits, delta_tokens, note, created_at) VALUES (?,?,?,?,?,?)',
-                            (secrets.token_hex(12), tid, initial_microcredits, int(initial_tokens or 0), note[:200], now_s),
+                            (secrets.token_hex(12), tid, init_bal, int(init_tok or 0), note[:200], now_s),
+                        )
+                    if grant_order_id:
+                        conn.execute(
+                            '''INSERT INTO entitlement_grants(
+                                order_id, tenant_id, instance_id, grant_type,
+                                delta_microcredits, delta_tokens, extend_days, granted_at
+                            ) VALUES (?, ?, ?, 'new_tenant_initial', ?, ?, 0, ?)''',
+                            (grant_order_id, tid, eff_iid, init_bal, int(init_tok or 0), now_s),
                         )
                 else:
+                    existing_iid = str(existing['instance_id'] or '')
+                    if eff_iid and existing_iid and not hmac.compare_digest(existing_iid, eff_iid):
+                        raise BillingError(f'租户 {tid} 已绑定不同实例代次，拒绝覆盖开户')
+                    final_iid = existing_iid or eff_iid
+                    final_key_hash = existing['virtual_key_hash'] if keep_existing_key else key_hash
+                    if not final_key_hash:
+                        raise BillingError('缺少有效的虚拟密钥')
                     conn.execute(
                         '''UPDATE billing_accounts
-                           SET virtual_key_hash=?, status='active', currency=?,
+                           SET instance_id=?, virtual_key_hash=?, status='active', currency=?,
                                input_price_per_1m_micro=?, output_price_per_1m_micro=?,
                                rpm_limit=?, daily_token_limit=COALESCE(?, daily_token_limit),
                                expires_at=COALESCE(?, expires_at), updated_at=?
                            WHERE tenant_id=?''',
                         (
-                            key_hash, curr, input_price_per_1m_micro, output_price_per_1m_micro,
+                            final_iid, final_key_hash, curr, input_price_per_1m_micro, output_price_per_1m_micro,
                             rpm_limit, daily_token_limit, exp_iso, now_s, tid,
                         ),
                     )
@@ -467,15 +641,113 @@ class BillingStore:
                             'INSERT INTO topup_ledger(id, tenant_id, delta_microcredits, delta_tokens, note, created_at) VALUES (?,?,?,?,?,?)',
                             (secrets.token_hex(12), tid, initial_microcredits, int(initial_tokens or 0), note[:200], now_s),
                         )
+                    if grant_order_id:
+                        conn.execute(
+                            '''INSERT INTO entitlement_grants(
+                                order_id, tenant_id, instance_id, grant_type,
+                                delta_microcredits, delta_tokens, extend_days, granted_at
+                            ) VALUES (?, ?, ?, 'new_tenant_initial', ?, ?, 0, ?)''',
+                            (grant_order_id, tid, final_iid, initial_microcredits, int(initial_tokens or 0), now_s),
+                        )
                 row = conn.execute('SELECT * FROM billing_accounts WHERE tenant_id=?', (tid,)).fetchone()
                 conn.execute('COMMIT')
                 return self._format_account(row)
             except sqlite3.IntegrityError as exc:
                 conn.execute('ROLLBACK')
-                raise BillingError('虚拟密钥哈希与现有租户冲突') from exc
+                raise BillingError('虚拟密钥哈希或订单入账键与现有记录冲突') from exc
             except BaseException:
                 conn.execute('ROLLBACK')
                 raise
+
+    def _apply_topup_conn(
+        self,
+        conn: sqlite3.Connection,
+        tenant_id: str,
+        *,
+        delta_microcredits: int = 0,
+        delta_tokens: int = 0,
+        extend_days: int | None = None,
+        note: str = '',
+        expected_instance_id: str | None = None,
+        require_active: bool = False,
+        preserve_unlimited: bool = False,
+        grant_order_id: str | None = None,
+        grant_type: str = 'topup',
+        now_dt: datetime | None = None,
+    ) -> sqlite3.Row:
+        """Apply balance/token/expiry topup inside an existing `BEGIN IMMEDIATE` SQLite transaction."""
+        tid = validate_tenant_id(tenant_id)
+        if type(delta_microcredits) is not int or delta_microcredits < 0:
+            raise BillingError('充值金额不能为负数')
+        if type(delta_tokens) is not int or delta_tokens < 0:
+            raise BillingError('充值 Token 数不能为负数')
+        if extend_days is not None and (type(extend_days) is not int or not 1 <= extend_days <= 3650):
+            raise BillingError('续期天数必须为 1..3650 之间的整数')
+        if delta_microcredits == 0 and delta_tokens == 0 and extend_days is None:
+            raise BillingError('请至少指定充值金额、Token 额度或续期天数之一')
+        eff_now = self.clock() if now_dt is None else now_dt
+        now_s = utc_now_iso(eff_now)
+        row = conn.execute('SELECT * FROM billing_accounts WHERE tenant_id=?', (tid,)).fetchone()
+        if row is None:
+            raise BillingError(f'租户 {tid} 尚未开通计费账户')
+        if require_active and row['status'] != 'active':
+            raise BillingError(f'租户 {tid} 计费账户当前非活跃状态（{row["status"]}）')
+        if expected_instance_id is not None:
+            cur_iid = str(row['instance_id'] or '')
+            if not cur_iid or not hmac.compare_digest(cur_iid, expected_instance_id):
+                raise BillingError(f'租户 {tid} 实例代次不匹配，拒绝入账')
+        if grant_order_id:
+            if conn.execute('SELECT 1 FROM entitlement_grants WHERE order_id=?', (grant_order_id,)).fetchone() is not None:
+                return row
+        new_bal = int(row['balance_microcredits']) + delta_microcredits
+        new_q = row['token_quota_remaining']
+        applied_tokens = 0
+        if delta_tokens > 0:
+            if preserve_unlimited and new_q is None:
+                # Preserve unlimited token mode instead of downgrading NULL to a finite pack.
+                applied_tokens = 0
+            else:
+                new_q = int(new_q or 0) + delta_tokens
+                applied_tokens = delta_tokens
+        new_exp = row['expires_at']
+        applied_days = 0
+        if extend_days is not None:
+            if preserve_unlimited and new_exp is None:
+                # Preserve permanent validity instead of turning NULL into a finite expiry.
+                applied_days = 0
+            else:
+                cur_exp = parse_utc_iso(new_exp)
+                base_dt = cur_exp if (cur_exp is not None and cur_exp > eff_now) else eff_now
+                new_exp = utc_now_iso(base_dt + timedelta(days=extend_days))
+                applied_days = extend_days
+        conn.execute(
+            '''UPDATE billing_accounts
+               SET balance_microcredits=?, token_quota_remaining=?, expires_at=?, updated_at=?
+               WHERE tenant_id=?''',
+            (new_bal, new_q, new_exp, now_s, tid),
+        )
+        conn.execute(
+            'INSERT INTO topup_ledger(id, tenant_id, delta_microcredits, delta_tokens, note, created_at) VALUES (?,?,?,?,?,?)',
+            (secrets.token_hex(12), tid, delta_microcredits, applied_tokens, str(note or '')[:200], now_s),
+        )
+        if grant_order_id:
+            conn.execute(
+                '''INSERT INTO entitlement_grants(
+                    order_id, tenant_id, instance_id, grant_type,
+                    delta_microcredits, delta_tokens, extend_days, granted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+                (
+                    grant_order_id,
+                    tid,
+                    str(row['instance_id'] or ''),
+                    grant_type,
+                    delta_microcredits,
+                    applied_tokens,
+                    applied_days,
+                    now_s,
+                ),
+            )
+        return conn.execute('SELECT * FROM billing_accounts WHERE tenant_id=?', (tid,)).fetchone()
 
     def topup(
         self,
@@ -486,43 +758,17 @@ class BillingStore:
         extend_days: int | None = None,
         note: str = '',
     ) -> dict[str, Any]:
-        tid = validate_tenant_id(tenant_id)
-        if type(delta_microcredits) is not int or delta_microcredits < 0:
-            raise BillingError('充值金额不能为负数')
-        if type(delta_tokens) is not int or delta_tokens < 0:
-            raise BillingError('充值 Token 数不能为负数')
-        if extend_days is not None and (type(extend_days) is not int or not 1 <= extend_days <= 3650):
-            raise BillingError('续期天数必须为 1..3650 之间的整数')
-        if delta_microcredits == 0 and delta_tokens == 0 and extend_days is None:
-            raise BillingError('请至少指定 --amount、--tokens 或 --days 之一')
-        now_dt = self.clock()
-        now_s = utc_now_iso(now_dt)
         with self._lock, closing(self._connect()) as conn:
             conn.execute('BEGIN IMMEDIATE')
             try:
-                row = conn.execute('SELECT * FROM billing_accounts WHERE tenant_id=?', (tid,)).fetchone()
-                if row is None:
-                    raise BillingError(f'租户 {tid} 尚未开通计费账户')
-                new_bal = int(row['balance_microcredits']) + delta_microcredits
-                new_q = row['token_quota_remaining']
-                if delta_tokens > 0:
-                    new_q = int(new_q or 0) + delta_tokens
-                new_exp = row['expires_at']
-                if extend_days is not None:
-                    cur_exp = parse_utc_iso(new_exp)
-                    base_dt = cur_exp if (cur_exp is not None and cur_exp > now_dt) else now_dt
-                    new_exp = utc_now_iso(base_dt + timedelta(days=extend_days))
-                conn.execute(
-                    '''UPDATE billing_accounts
-                       SET balance_microcredits=?, token_quota_remaining=?, expires_at=?, updated_at=?
-                       WHERE tenant_id=?''',
-                    (new_bal, new_q, new_exp, now_s, tid),
+                updated = self._apply_topup_conn(
+                    conn,
+                    tenant_id,
+                    delta_microcredits=delta_microcredits,
+                    delta_tokens=delta_tokens,
+                    extend_days=extend_days,
+                    note=note,
                 )
-                conn.execute(
-                    'INSERT INTO topup_ledger(id, tenant_id, delta_microcredits, delta_tokens, note, created_at) VALUES (?,?,?,?,?,?)',
-                    (secrets.token_hex(12), tid, delta_microcredits, delta_tokens, str(note or '')[:200], now_s),
-                )
-                updated = conn.execute('SELECT * FROM billing_accounts WHERE tenant_id=?', (tid,)).fetchone()
                 conn.execute('COMMIT')
                 return self._format_account(updated)
             except BaseException:
@@ -1043,6 +1289,7 @@ class BillingGatewayApp:
 
 class _BillingHandler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
+    timeout = 15
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
@@ -1061,6 +1308,24 @@ class _BillingHandler(BaseHTTPRequestHandler):
         if not auth.lower().startswith('bearer '):
             return ''
         return auth[7:].strip()
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        raw_path = self.requestline.split()[1].partition('?')[0]
+        # Pre-body strict route + method allowlist on port 8790 (NEVER expose /pay* on 8790!).
+        if self.command == 'GET':
+            if raw_path not in ('/health', '/v1/models', '/v1/account/check', '/v1/account/status'):
+                self._send_json(404, {'error': {'code': 'not_found', 'message': '接口不存在'}})
+                return False
+        elif self.command == 'POST':
+            if raw_path != '/v1/chat/completions':
+                self._send_json(404, {'error': {'code': 'not_found', 'message': '接口不存在'}})
+                return False
+        else:
+            self._send_json(405, {'error': {'code': 'method_not_allowed', 'message': '不支持的请求方法'}})
+            return False
+        return True
 
     def do_GET(self) -> None:
         app: BillingGatewayApp = self.server.app  # type: ignore[attr-defined]
@@ -1106,17 +1371,23 @@ class _BillingHandler(BaseHTTPRequestHandler):
         if path != '/v1/chat/completions':
             self._send_json(404, {'error': {'code': 'not_found', 'message': '接口不存在'}})
             return
-        try:
-            length = int(self.headers.get('Content-Length') or '0')
-        except ValueError:
+        if self.headers.get_all('Transfer-Encoding'):
+            self._send_json(400, {'error': {'code': 'invalid_request', 'message': '不支持分块请求'}})
+            return
+        cl_vals = [str(v).strip() for v in (self.headers.get_all('Content-Length') or ())]
+        if len(cl_vals) != 1 or not cl_vals[0].isascii() or not cl_vals[0].isdecimal():
             self._send_json(400, {'error': {'code': 'invalid_request', 'message': 'Content-Length 无效'}})
             return
+        length = int(cl_vals[0])
         if length <= 0 or length > MAX_GATEWAY_BODY_BYTES:
             self._send_json(413 if length > MAX_GATEWAY_BODY_BYTES else 400,
                             {'error': {'code': 'payload_too_large' if length > MAX_GATEWAY_BODY_BYTES else 'invalid_request',
                                        'message': '请求体大小超出限制'}})
             return
         raw = self.rfile.read(length)
+        if len(raw) != length:
+            self._send_json(400, {'error': {'code': 'invalid_request', 'message': '请求体读取不完整'}})
+            return
         try:
             payload = json.loads(raw.decode('utf-8'))
         except (UnicodeDecodeError, ValueError):
@@ -1148,32 +1419,39 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--billing-dir', type=Path, required=True, help='计费网关私有状态目录（存放 upstream.json 与 billing.sqlite3）')
     sub = parser.add_subparsers(dest='command', required=True)
 
-    p_srv = sub.add_parser('serve', help='启动内部计费限额网关 HTTP 服务')
+    p_srv = sub.add_parser('serve', help='启动内部计费限额网关 HTTP 服务（可选并行启动 8791 支付门户）')
     p_srv.add_argument('--host', default='0.0.0.0')
     p_srv.add_argument('--port', type=int, default=8790)
+    p_srv.add_argument('--pay-host', default='0.0.0.0')
+    p_srv.add_argument('--pay-port', type=int, default=0, help='公网支付入口端口（0 表示关闭，启用时通常为 8791）')
+    p_srv.add_argument('--pay-trusted-cidr', action='append', default=[], help='允许访问支付端口并传递 X-PA-Client-IP 的受信任网关网段')
 
     p_init = sub.add_parser('init-upstream', help='写入或更新上游主模型配置（API Key 仅从 stdin 读取）')
     p_init.add_argument('--base-url', required=True)
     p_init.add_argument('--model', required=True)
     p_init.add_argument('--currency', default='CNY')
-    p_init.add_argument('--input-price', type=float, default=2.0, help='每 100 万输入 Token 单价（默认 2.0）')
-    p_init.add_argument('--output-price', type=float, default=3.0, help='每 100 万输出 Token 单价（默认 3.0）')
+    p_init.add_argument('--input-price', default='2.0', help='每 100 万输入 Token 单价（默认 2.0）')
+    p_init.add_argument('--output-price', default='3.0', help='每 100 万输出 Token 单价（默认 3.0）')
 
     p_up = sub.add_parser('upsert-account', help='开通或更新租户计费账户（虚拟密钥仅从 stdin 读取）')
     p_up.add_argument('tenant_id')
+    p_up.add_argument('--instance-id', default='')
+    p_up.add_argument('--grant-order-id', default=None)
+    p_up.add_argument('--keep-existing-key', action='store_true')
     p_up.add_argument('--currency', default='CNY')
-    p_up.add_argument('--input-price', type=float, default=None)
-    p_up.add_argument('--output-price', type=float, default=None)
+    p_up.add_argument('--input-price', default=None)
+    p_up.add_argument('--output-price', default=None)
     p_up.add_argument('--rpm', type=int, default=DEFAULT_RPM_LIMIT)
     p_up.add_argument('--daily-tokens', type=int, default=None)
     p_up.add_argument('--expires-at', default=None)
-    p_up.add_argument('--amount', type=float, default=0.0)
+    p_up.add_argument('--amount', default='0')
+    p_up.add_argument('--amount-microcredits', type=int, default=None)
     p_up.add_argument('--tokens', type=int, default=None)
     p_up.add_argument('--note', default='开户初始化')
 
     p_tp = sub.add_parser('topup', help='为租户充值金额、Token 包或续期天数')
     p_tp.add_argument('tenant_id')
-    p_tp.add_argument('--amount', type=float, default=0.0)
+    p_tp.add_argument('--amount', default='0')
     p_tp.add_argument('--tokens', type=int, default=0)
     p_tp.add_argument('--days', type=int, default=None)
     p_tp.add_argument('--note', default='')
@@ -1185,14 +1463,14 @@ def main(argv: list[str] | None = None) -> int:
     p_sp.add_argument('--rpm', type=int, default=None)
     p_sp.add_argument('--expires-at', default=None)
     p_sp.add_argument('--clear-expires', action='store_true')
-    p_sp.add_argument('--input-price', type=float, default=None)
-    p_sp.add_argument('--output-price', type=float, default=None)
+    p_sp.add_argument('--input-price', default=None)
+    p_sp.add_argument('--output-price', default=None)
     p_sp.add_argument('--clear-token-quota', action='store_true')
 
     p_fr = sub.add_parser('freeze', help='冻结租户计费账户')
     p_fr.add_argument('tenant_id')
 
-    for action in ('retire-account', 'purge-account'):
+    for action in ('retire-account', 'purge-account', 'revoke-activation'):
         sub.add_parser(action).add_argument('tenant_id')
 
     p_uf = sub.add_parser('unfreeze', help='解冻租户计费账户')
@@ -1204,10 +1482,119 @@ def main(argv: list[str] | None = None) -> int:
     p_us = sub.add_parser('usage', help='查看租户用量与余额账单')
     p_us.add_argument('tenant_id', nargs='?', default=None)
 
+    # Self-service Alipay & manual QR payment CLI subcommands (zero secrets in argv).
+    p_pi = sub.add_parser('pay-init', help='初始化或更新支付宝/个人码收款配置（密钥/二维码从 stdin JSON 读取）')
+    p_pi.add_argument('--mode', required=True, choices=('alipay_prod', 'alipay_sandbox', 'manual_qr'))
+    p_pi.add_argument('--public-domain', required=True)
+    p_pi.add_argument('--app-id', default='')
+    p_pi.add_argument('--seller-id', default='')
+    p_pi.add_argument('--manual-payee-name', default='')
+    p_pi.add_argument('--manual-notice', default='')
+
+    p_psp = sub.add_parser('pay-set-plan', help='创建或更新自助购买/续费套餐')
+    p_psp.add_argument('plan_id')
+    p_psp.add_argument('--name', required=True)
+    p_psp.add_argument('--description', default='')
+    p_psp.add_argument('--order-types', default='new_tenant,topup')
+    p_psp.add_argument('--disabled', action='store_true')
+    p_psp.add_argument('--currency', default='CNY')
+    p_psp.add_argument('--price-cny', required=True, help='实付人民币价格（十进制字符串，如 19.90）')
+    p_psp.add_argument('--credit-amount', default='0', help='赠送模型余额（如 10.00）')
+    p_psp.add_argument('--grant-tokens', type=int, default=None)
+    p_psp.add_argument('--extend-days', type=int, default=0)
+    p_psp.add_argument('--daily-tokens', type=int, default=None)
+    p_psp.add_argument('--rpm', type=int, default=DEFAULT_RPM_LIMIT)
+    p_psp.add_argument('--grants-preset', choices=('chat', 'assistant', 'full'), default='assistant')
+    p_psp.add_argument('--sort-order', type=int, default=100)
+
+    sub.add_parser('pay-list-plans', help='列出自助付费套餐')
+
+    p_po = sub.add_parser('pay-orders', help='查询支付订单列表')
+    p_po.add_argument('--status', default=None)
+    p_po.add_argument('--limit', type=int, default=50)
+
+    p_pa = sub.add_parser('pay-approve', help='核实个人码收款并批准 manual_qr 订单')
+    p_pa.add_argument('order_id')
+    p_pa.add_argument('--receipt-ref', required=True, help='唯一银行/支付宝实收流水号')
+    p_pa.add_argument('--amount-cny', required=True, help='实收金额（十进制字符串，如 19.90）')
+    p_pa.add_argument('--note', default='')
+
+    p_pc = sub.add_parser('pay-cancel', help='取消待支付订单并释放容量预留')
+    p_pc.add_argument('order_id')
+    p_pc.add_argument('--reason', default='operator_cancelled')
+
+    p_pr = sub.add_parser('pay-reconcile', help='清理过期预留/领取件并可选查单对账')
+    p_pr.add_argument('--query-limit', type=int, default=20)
+
+    sub.add_parser('pay-sync-capacity', help='同步宿主机容量快照、心跳与旧账户实例代次映射（JSON 从 stdin 读取）')
+
+    p_rs = sub.add_parser('pay-reserve-slot', help='为宿主机手工建户申请容量预留槽位')
+    p_rs.add_argument('slot_key')
+    p_rs.add_argument('--tenant-id', default='')
+    p_rs.add_argument('--commit-instance-id', default=None)
+    p_rs.add_argument('--ttl', type=int, default=300)
+
+    p_cs = sub.add_parser('pay-commit-slot', help='提交宿主机手工建户的容量槽位')
+    p_cs.add_argument('slot_key')
+    p_cs.add_argument('--tenant-id', required=True)
+    p_cs.add_argument('--instance-id', default='')
+
+    p_rels = sub.add_parser('pay-release-slot', help='释放宿主机手工建户的容量槽位')
+    p_rels.add_argument('slot_key')
+
+    p_cp = sub.add_parser('pay-claim-provision', help='原子领取一条待开通新购订单租约')
+    p_cp.add_argument('--worker-id', required=True)
+    p_cp.add_argument('--lease-seconds', type=int, default=180)
+    p_cp.add_argument('--allow-env', action='append', default=[])
+
+    p_spg = sub.add_parser('pay-save-progress', help='保存订单开通可恢复阶段并续租')
+    p_spg.add_argument('order_id')
+    p_spg.add_argument('--worker-id', required=True)
+    p_spg.add_argument('--lease-gen', type=int, required=True)
+    p_spg.add_argument('--stage', required=True)
+    p_spg.add_argument('--tenant-id', default=None)
+    p_spg.add_argument('--instance-id', default=None)
+    p_spg.add_argument('--lease-seconds', type=int, default=180)
+
+    p_comp = sub.add_parser('pay-complete-provision', help='密封一次性 mcp.token（仅从 stdin 读取）并完成订单开通')
+    p_comp.add_argument('order_id')
+    p_comp.add_argument('--worker-id', required=True)
+    p_comp.add_argument('--lease-gen', type=int, required=True)
+    p_comp.add_argument('--tenant-id', required=True)
+    p_comp.add_argument('--instance-id', required=True)
+    p_comp.add_argument('--mcp-url', required=True)
+
+    p_fp = sub.add_parser('pay-fail-provision', help='释放失败租约或标记需人工核查')
+    p_fp.add_argument('order_id')
+    p_fp.add_argument('--worker-id', required=True)
+    p_fp.add_argument('--lease-gen', type=int, required=True)
+    p_fp.add_argument('--error', default='provision_failed')
+    p_fp.add_argument('--permanent', action='store_true')
+
     args = parser.parse_args(argv)
     if args.command == 'serve':
         app = BillingGatewayApp(args.billing_dir)
         srv = BillingGatewayServer((args.host, args.port), app)
+        pay_srv = None
+        pay_thread = None
+        if args.pay_port and int(args.pay_port) > 0:
+            from server.pay_http import PayPortalApp, PayPortalServer
+            from server.payment_store import PaymentStore
+
+            pstore = PaymentStore(app.store)
+            trusted = tuple(args.pay_trusted_cidr or ())
+            papp = PayPortalApp(
+                pstore,
+                trusted_proxy_cidrs=trusted,
+                enforce_trusted_peer=bool(trusted),
+            )
+            try:
+                pay_srv = PayPortalServer((args.pay_host, int(args.pay_port)), papp)
+            except BaseException:
+                srv.server_close()
+                raise
+            pay_thread = threading.Thread(target=pay_srv.serve_forever, daemon=True, name='pay-portal')
+            pay_thread.start()
         print('多租户计费限额网关已启动。', flush=True)
         try:
             srv.serve_forever()
@@ -1215,6 +1602,9 @@ def main(argv: list[str] | None = None) -> int:
             pass
         finally:
             srv.server_close()
+            if pay_srv is not None:
+                pay_srv.shutdown()
+                pay_srv.server_close()
         return 0
 
     if args.command == 'init-upstream':
@@ -1235,20 +1625,24 @@ def main(argv: list[str] | None = None) -> int:
 
     store = BillingStore(args.billing_dir)
     if args.command == 'upsert-account':
-        vkey = sys.stdin.read(4097).strip()
+        vkey = '' if args.keep_existing_key else sys.stdin.read(4097).strip()
         up = load_upstream_config(args.billing_dir)
         in_p = amount_to_microcredits(args.input_price) if args.input_price is not None else up['default_input_price_per_1m_micro']
         out_p = amount_to_microcredits(args.output_price) if args.output_price is not None else up['default_output_price_per_1m_micro']
+        init_micro = int(args.amount_microcredits) if args.amount_microcredits is not None else amount_to_microcredits(args.amount)
         res = store.upsert_account(
             args.tenant_id,
             virtual_key=vkey,
+            instance_id=args.instance_id,
+            grant_order_id=args.grant_order_id,
+            keep_existing_key=bool(args.keep_existing_key),
             currency=args.currency or up['currency'],
             input_price_per_1m_micro=in_p,
             output_price_per_1m_micro=out_p,
             rpm_limit=args.rpm,
             daily_token_limit=args.daily_tokens,
             expires_at=args.expires_at,
-            initial_microcredits=amount_to_microcredits(args.amount),
+            initial_microcredits=init_micro,
             initial_tokens=args.tokens,
             note=args.note,
         )
@@ -1272,12 +1666,18 @@ def main(argv: list[str] | None = None) -> int:
             output_price_per_1m_micro=amount_to_microcredits(args.output_price) if args.output_price is not None else None,
             clear_token_quota=args.clear_token_quota,
         )
-    elif args.command in ('retire-account', 'purge-account'):
+    elif args.command in ('retire-account', 'purge-account', 'revoke-activation'):
         tid = validate_tenant_id(args.tenant_id)
-        with closing(store._connect()) as conn:
+        with closing(store._connect()) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute(
+                "UPDATE payment_orders SET activation_ciphertext_b64='', activation_nonce_b64='', updated_at=? "
+                "WHERE target_tenant_id=? AND activation_claimed_at='' AND activation_ciphertext_b64!=''",
+                (utc_now_iso(), tid),
+            )
             if args.command == 'purge-account':
                 conn.execute('DELETE FROM billing_accounts WHERE tenant_id=?', (tid,))
-            else:
+            elif args.command == 'retire-account':
                 conn.execute("UPDATE billing_accounts SET status='frozen', virtual_key_hash=? WHERE tenant_id=?",
                              (secrets.token_hex(32), tid))
         res = {'ok': True}
@@ -1290,6 +1690,133 @@ def main(argv: list[str] | None = None) -> int:
         res = store.rotate_virtual_key(args.tenant_id, vkey)
     elif args.command == 'usage':
         res = store.usage_report(args.tenant_id)
+    elif args.command.startswith('pay-'):
+        from server.alipay_client import parse_cny_to_cents, save_alipay_config
+        from server.payment_store import (
+            PaymentStore,
+            ensure_claim_seal_key,
+            ensure_default_plans,
+            set_plan_definition,
+        )
+
+        pstore = PaymentStore(store)
+        if args.command == 'pay-init':
+            raw_in = sys.stdin.read(262145).strip()
+            sec = json.loads(raw_in) if raw_in else {}
+            if not isinstance(sec, dict):
+                raise BillingError('pay-init stdin 必须为 JSON 对象')
+            cfg_res = save_alipay_config(
+                args.billing_dir,
+                mode=args.mode,
+                public_domain=args.public_domain,
+                app_id=args.app_id,
+                seller_id=args.seller_id,
+                app_private_key_pem=str(sec.get('app_private_key_pem') or ''),
+                alipay_public_key_pem=str(sec.get('alipay_public_key_pem') or ''),
+                manual_qr_payload=str(sec.get('manual_qr_payload') or ''),
+                manual_qr_png_b64=str(sec.get('manual_qr_png_b64') or ''),
+                manual_payee_name=args.manual_payee_name,
+                manual_notice=args.manual_notice,
+            )
+            ensure_claim_seal_key(args.billing_dir)
+            plans = ensure_default_plans(args.billing_dir)
+            res = {'ok': True, 'alipay': cfg_res, 'plans_count': len(plans)}
+        elif args.command == 'pay-set-plan':
+            otypes = [t.strip() for t in str(args.order_types).split(',') if t.strip()]
+            plan = set_plan_definition(
+                args.billing_dir,
+                plan_id=args.plan_id,
+                name=args.name,
+                description=args.description,
+                order_types=otypes,
+                enabled=not args.disabled,
+                currency=args.currency,
+                price_cents=parse_cny_to_cents(args.price_cny),
+                credit_microcredits=amount_to_microcredits(args.credit_amount),
+                grant_tokens=args.grant_tokens,
+                extend_days=args.extend_days,
+                daily_token_limit=args.daily_tokens,
+                rpm_limit=args.rpm,
+                grants_preset=args.grants_preset,
+                sort_order=args.sort_order,
+            )
+            res = {'ok': True, 'plan': plan}
+        elif args.command == 'pay-list-plans':
+            res = {'ok': True, 'plans': ensure_default_plans(args.billing_dir)}
+        elif args.command == 'pay-orders':
+            res = pstore.list_orders(status=args.status, limit=args.limit)
+        elif args.command == 'pay-approve':
+            res = pstore.approve_manual_order(
+                args.order_id,
+                receipt_ref=args.receipt_ref,
+                amount_cents=parse_cny_to_cents(args.amount_cny),
+                operator_note=args.note,
+            )
+        elif args.command == 'pay-cancel':
+            res = pstore.cancel_order(args.order_id, reason=args.reason)
+        elif args.command == 'pay-reconcile':
+            res = pstore.reconcile_orders(query_limit=args.query_limit)
+        elif args.command == 'pay-sync-capacity':
+            raw_in = sys.stdin.read(131073).strip()
+            doc = json.loads(raw_in) if raw_in else {}
+            if not isinstance(doc, dict):
+                raise BillingError('pay-sync-capacity stdin 必须为 JSON 对象')
+            res = pstore.sync_capacity(
+                max_active_tenants=int(doc['max_active_tenants']),
+                current_tenant_ids=list(doc.get('current_tenant_ids') or []),
+                headroom_ok=bool(doc.get('headroom_ok', True)),
+                ram_available_mib=doc.get('ram_available_mib'),
+                disk_free_mib=doc.get('disk_free_mib'),
+                provisioner_enabled=bool(doc.get('provisioner_enabled', True)),
+                provisioner_heartbeat_at=doc.get('provisioner_heartbeat_at'),
+                instance_map=doc.get('instance_map'),
+                from_locked_registry=doc.get('from_locked_registry') is True,
+            )
+        elif args.command == 'pay-reserve-slot':
+            res = pstore.reserve_manual_slot(args.slot_key, tenant_id=args.tenant_id, ttl_seconds=args.ttl,
+                                             commit_instance_id=args.commit_instance_id)
+        elif args.command == 'pay-commit-slot':
+            res = pstore.commit_manual_slot(args.slot_key, tenant_id=args.tenant_id, instance_id=args.instance_id)
+        elif args.command == 'pay-release-slot':
+            res = pstore.release_manual_slot(args.slot_key)
+        elif args.command == 'pay-claim-provision':
+            envs = tuple(args.allow_env) if args.allow_env else None
+            res = pstore.claim_provision_lease(
+                args.worker_id,
+                lease_seconds=args.lease_seconds,
+                allowed_provider_envs=envs,
+            )
+        elif args.command == 'pay-save-progress':
+            res = pstore.save_provision_progress(
+                args.order_id,
+                worker_id=args.worker_id,
+                lease_gen=args.lease_gen,
+                stage=args.stage,
+                target_tenant_id=args.tenant_id,
+                target_instance_id=args.instance_id,
+                lease_seconds=args.lease_seconds,
+            )
+        elif args.command == 'pay-complete-provision':
+            mcp_tok = sys.stdin.read(4097).strip()
+            res = pstore.complete_provision(
+                args.order_id,
+                worker_id=args.worker_id,
+                lease_gen=args.lease_gen,
+                tenant_id=args.tenant_id,
+                instance_id=args.instance_id,
+                mcp_url=args.mcp_url,
+                mcp_token=mcp_tok,
+            )
+        elif args.command == 'pay-fail-provision':
+            res = pstore.fail_provision(
+                args.order_id,
+                worker_id=args.worker_id,
+                lease_gen=args.lease_gen,
+                error_message=args.error,
+                permanent=bool(args.permanent),
+            )
+        else:
+            parser.error('未知支付命令')
     else:
         parser.error('未知命令')
 
@@ -1298,6 +1825,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == '__main__':
+    # PaymentStore imports this module's BillingError and BillingStore by their package name.
+    sys.modules.setdefault('server.billing_gateway', sys.modules[__name__])
     try:
         sys.exit(main())
     except (BillingError, OSError, ValueError) as exc:
