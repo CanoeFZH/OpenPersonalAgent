@@ -145,89 +145,272 @@ def _render_pay_html(nonce: str) -> bytes:
 <title>自助开通与续费 · 个人助手</title>
 <style nonce="{nonce}">
 :root {{
-  --bg:#0f172a; --card:#1e293b; --card2:#162033; --border:#334155;
-  --text:#f8fafc; --muted:#94a3b8; --accent:#1677ff; --accent2:#38bdf8;
-  --ok:#22c55e; --warn:#f59e0b; --err:#ef4444;
+  color-scheme:light;
+  --bg-top:#edf7ff;
+  --bg-mid:#f7fbff;
+  --bg-bot:#f1f6fb;
+  --surface:#ffffff;
+  --surface-soft:#f6fafd;
+  --border:#dbe7f3;
+  --control-border:#77889a;
+  --text:#0f172a;
+  --text-2:#475569;
+  --muted:#53657b;
+  --brand:#0969da;
+  --brand-hover:#0958d9;
+  --cyan-deep:#0369a1;
+  --mint-bg:#ecfdf5;
+  --mint-border:#a7f3d0;
+  --mint-text:#065f46;
+  --mint-btn:#047857;
+  --sky-bg:#f0f9ff;
+  --sky-border:#bae6fd;
+  --sky-text:#0c4a6e;
+  --warn-bg:#fffbeb;
+  --warn-border:#fde68a;
+  --warn-text:#92400e;
+  --err-bg:#fef2f2;
+  --err-border:#fecaca;
+  --err-text:#b91c1c;
+  --shadow:0 20px 44px -22px rgba(14,74,128,.16),0 2px 8px rgba(15,23,42,.04);
 }}
 * {{ box-sizing:border-box; }}
+html {{ -webkit-text-size-adjust:100%; }}
 body {{
-  margin:0; font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;
-  background:radial-gradient(circle at top,#1e293b 0%,#0f172a 65%);
-  color:var(--text); min-height:100vh; padding:24px 16px 64px;
+  margin:0;
+  min-height:100vh;
+  padding:32px 16px 64px;
+  color:var(--text);
+  overflow-wrap:anywhere;
+  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","SF Pro Text","Helvetica Neue",sans-serif;
+  background:
+    radial-gradient(680px 280px at 50% -40px,rgba(14,165,233,.15),transparent 72%),
+    linear-gradient(180deg,var(--bg-top) 0%,var(--bg-mid) 44%,var(--bg-bot) 100%);
+  -webkit-font-smoothing:antialiased;
 }}
 .wrap {{ max-width:780px; margin:0 auto; }}
-.hero {{ text-align:center; margin-bottom:24px; }}
-.hero h1 {{ margin:0 0 8px; font-size:26px; font-weight:700; letter-spacing:.3px; }}
-.hero p {{ margin:0; color:var(--muted); font-size:14px; line-height:1.6; }}
+.hero {{ text-align:center; margin-bottom:26px; }}
+.hero h1 {{
+  margin:0 0 10px;
+  font-size:28px; font-weight:750; letter-spacing:-.015em; line-height:1.25;
+  color:var(--text);
+}}
+.hero p {{
+  margin:0 auto; max-width:540px;
+  color:var(--text-2); font-size:14px; line-height:1.65;
+}}
 .badge {{
-  display:inline-block; margin-top:10px; padding:4px 12px; border-radius:999px;
-  font-size:12px; font-weight:600; background:rgba(22,119,255,.16); color:#60a5fa;
-  border:1px solid rgba(96,165,250,.3);
+  display:inline-flex; align-items:center; gap:6px;
+  margin-top:14px; padding:5px 13px; border-radius:999px;
+  font-size:12px; font-weight:600;
+  background:var(--sky-bg); color:var(--cyan-deep);
+  border:1px solid var(--sky-border);
 }}
-.badge.sandbox {{ background:rgba(245,158,11,.15); color:#fbbf24; border-color:rgba(251,191,36,.35); }}
-.tabs {{ display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:18px; }}
+.badge.sandbox {{
+  background:var(--warn-bg); color:var(--warn-text); border-color:var(--warn-border);
+}}
+.tabs {{
+  display:grid; grid-template-columns:1fr 1fr; gap:6px;
+  padding:5px; margin-bottom:18px;
+  background:#e6f1fc; border:1px solid var(--border); border-radius:15px;
+}}
 .tab {{
-  padding:12px 14px; border-radius:12px; border:1px solid var(--border);
-  background:var(--card2); color:var(--muted); font-size:15px; font-weight:600;
-  cursor:pointer; transition:.15s;
+  padding:11px 14px; border-radius:11px; border:1px solid transparent;
+  background:transparent; color:var(--text-2);
+  font-family:inherit; font-size:14px; font-weight:600;
+  cursor:pointer; transition:background .18s ease,color .18s ease,box-shadow .18s ease;
 }}
-.tab.active {{ background:var(--accent); color:#fff; border-color:var(--accent); }}
+.tab:hover {{ color:var(--text); }}
+.tab:focus-visible, .plan:focus-visible, .btn:focus-visible, .copy-btn:focus-visible {{
+  outline:2px solid var(--cyan-deep); outline-offset:2px;
+}}
+.tab[aria-pressed="true"] {{
+  background:var(--surface); color:var(--brand);
+  border-color:rgba(191,219,254,.85);
+  box-shadow:0 3px 10px -2px rgba(15,23,42,.08);
+}}
 .panel {{
-  background:var(--card); border:1px solid var(--border); border-radius:16px;
-  padding:20px; box-shadow:0 16px 40px rgba(0,0,0,.35);
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:20px;
+  padding:24px;
+  box-shadow:var(--shadow);
 }}
 .notice {{
-  background:rgba(245,158,11,.12); border:1px solid rgba(245,158,11,.35);
-  color:#fde68a; border-radius:10px; padding:10px 14px; font-size:13px;
-  line-height:1.6; margin-bottom:16px;
+  background:var(--warn-bg); border:1px solid var(--warn-border);
+  color:var(--warn-text); border-radius:12px;
+  padding:11px 14px; font-size:13px; line-height:1.6; margin-bottom:16px;
 }}
-.notice.err {{ background:rgba(239,68,68,.12); border-color:rgba(239,68,68,.4); color:#fecaca; }}
-.notice.ok {{ background:rgba(34,197,94,.12); border-color:rgba(34,197,94,.4); color:#bbf7d0; }}
-.field {{ margin-bottom:16px; }}
-.field label {{ display:block; font-size:13px; color:var(--muted); margin-bottom:6px; }}
+.notice.info {{
+  background:var(--sky-bg); border-color:var(--sky-border); color:var(--sky-text);
+}}
+.notice.err {{
+  background:var(--err-bg); border-color:var(--err-border); color:var(--err-text);
+}}
+.notice.ok {{
+  background:var(--mint-bg); border-color:var(--mint-border); color:var(--mint-text);
+}}
+.field {{ margin-bottom:18px; }}
+.field label {{
+  display:block; font-size:13px; font-weight:600; color:var(--text-2); margin-bottom:7px;
+}}
 .field input {{
-  width:100%; padding:11px 13px; border-radius:10px; border:1px solid var(--border);
-  background:#0f172a; color:var(--text); font-size:15px;
+  width:100%; padding:12px 14px; border-radius:12px;
+  border:1.5px solid var(--control-border);
+  background:var(--surface-soft); color:var(--text);
+  font-family:inherit; font-size:15px;
+  transition:border-color .16s ease,box-shadow .16s ease,background .16s ease;
 }}
-.plans {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:12px; margin-bottom:18px; }}
+.field input::placeholder {{ color:var(--muted); opacity:1; }}
+.field input:focus {{
+  outline:none; background:var(--surface);
+  border-color:var(--cyan-deep);
+  box-shadow:0 0 0 4px rgba(14,165,233,.14);
+}}
+.plans {{
+  display:grid; grid-template-columns:repeat(auto-fit,minmax(215px,1fr));
+  gap:14px; margin-bottom:20px;
+}}
 .plan {{
-  border:2px solid var(--border); border-radius:14px; padding:15px; background:var(--card2);
-  cursor:pointer; transition:.15s; display:flex; flex-direction:column; gap:6px;
+  appearance:none; -webkit-appearance:none; text-align:left; width:100%;
+  font-family:inherit; color:var(--text);
+  border:1.5px solid var(--border); border-radius:16px;
+  padding:16px 16px 15px; background:var(--surface);
+  cursor:pointer;
+  display:flex; flex-direction:column; gap:10px;
+  transition:border-color .16s ease,box-shadow .16s ease,transform .16s ease,background .16s ease;
 }}
-.plan.selected {{ border-color:var(--accent2); background:rgba(56,189,248,.09); }}
-.plan-name {{ font-size:16px; font-weight:700; }}
-.plan-price {{ font-size:24px; font-weight:800; color:#38bdf8; }}
-.plan-meta {{ font-size:12px; color:var(--muted); line-height:1.5; }}
+.plan:hover {{
+  border-color:#7dd3fc;
+  box-shadow:0 8px 20px -10px rgba(14,165,233,.28);
+  transform:translateY(-1px);
+}}
+.plan[aria-pressed="true"] {{
+  border-color:var(--cyan-deep);
+  background:linear-gradient(180deg,#f0f9ff 0%,#ffffff 100%);
+  box-shadow:0 0 0 3px rgba(14,165,233,.14),0 10px 24px -14px rgba(2,132,199,.32);
+}}
+.plan-top {{ display:flex; align-items:center; justify-content:space-between; gap:8px; }}
+.plan-name {{ font-size:15px; font-weight:700; color:var(--text); }}
+.plan-check {{
+  width:18px; height:18px; border-radius:50%; flex-shrink:0;
+  border:1.5px solid var(--control-border); background:#fff;
+  display:inline-flex; align-items:center; justify-content:center;
+  font-size:11px; font-weight:700; color:transparent;
+}}
+.plan[aria-pressed="true"] .plan-check {{
+  border-color:var(--brand); background:var(--brand); color:#fff;
+}}
+.plan[aria-pressed="true"] .plan-check::before {{ content:'✓'; }}
+.plan-price {{
+  font-size:27px; font-weight:800; letter-spacing:-.02em; line-height:1.1;
+  color:var(--brand); font-variant-numeric:tabular-nums;
+}}
+.plan-tags {{ display:flex; flex-wrap:wrap; gap:6px; }}
+.plan-tag {{
+  display:inline-block; padding:2px 8px; border-radius:999px;
+  font-size:11px; font-weight:600;
+  background:#eff6ff; color:var(--cyan-deep); border:1px solid #dbeafe;
+}}
+.plan-desc {{ font-size:12px; color:var(--muted); line-height:1.55; }}
 .btn {{
-  width:100%; padding:13px 16px; border:none; border-radius:12px;
-  background:var(--accent); color:#fff; font-size:15px; font-weight:700;
-  cursor:pointer; transition:.15s;
+  width:100%; padding:13px 18px; border:1px solid transparent; border-radius:12px;
+  background:linear-gradient(135deg,var(--brand),var(--cyan-deep));
+  color:#fff; font-family:inherit; font-size:15px; font-weight:700; letter-spacing:.01em;
+  cursor:pointer;
+  box-shadow:0 10px 22px -10px rgba(22,119,255,.55);
+  transition:filter .16s ease,transform .14s ease,box-shadow .16s ease,opacity .16s ease;
 }}
-.btn:disabled {{ opacity:.45; cursor:not-allowed; }}
-.btn.secondary {{ background:#334155; margin-top:10px; }}
-.btn.success {{ background:#16a34a; }}
-.order-heading {{ display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; }}
-#qrHint {{ margin-top:8px; color:var(--muted); font-size:13px; }}
-.qr-box {{ text-align:center; padding:10px 0; }}
+.btn:hover:not(:disabled) {{
+  filter:brightness(1.03);
+  transform:translateY(-1px);
+  box-shadow:0 14px 26px -10px rgba(22,119,255,.6);
+}}
+.btn:active:not(:disabled) {{ transform:translateY(0); }}
+.btn:disabled {{
+  opacity:.48; cursor:not-allowed; box-shadow:none; transform:none;
+}}
+.btn.secondary {{
+  background:var(--surface-soft); color:var(--text-2);
+  border-color:var(--border); box-shadow:none; margin-top:12px;
+}}
+.btn.secondary:hover:not(:disabled) {{
+  background:#edf4fb; color:var(--text); filter:none; box-shadow:none;
+}}
+.btn.success {{
+  background:linear-gradient(135deg,var(--mint-btn),var(--mint-text));
+  box-shadow:0 10px 22px -10px rgba(5,150,105,.5);
+}}
+.order-heading {{
+  display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap;
+  gap:8px; padding-bottom:14px; margin-bottom:14px;
+  border-bottom:1px solid var(--border);
+}}
+#orderTitle {{ font-size:17px; font-weight:750; color:var(--text); }}
+.status-pill {{
+  display:inline-flex; align-items:center; padding:4px 11px; border-radius:999px;
+  font-size:12px; font-weight:600;
+  background:var(--sky-bg); color:var(--cyan-deep); border:1px solid var(--sky-border);
+}}
+.status-pill.ok {{ background:var(--mint-bg); color:var(--mint-text); border-color:var(--mint-border); }}
+.status-pill.warn {{ background:var(--warn-bg); color:var(--warn-text); border-color:var(--warn-border); }}
+.status-pill.err {{ background:var(--err-bg); color:var(--err-text); border-color:var(--err-border); }}
+.qr-box {{
+  text-align:center; padding:18px 14px; margin:14px 0;
+  background:linear-gradient(180deg,#f5fbff 0%,#ffffff 100%);
+  border:1px solid var(--sky-border); border-radius:16px;
+}}
 .qr-box img {{
-  width:240px; height:240px; image-rendering:pixelated; background:#fff;
-  padding:8px; border-radius:12px; border:1px solid var(--border);
+  display:block; margin:0 auto; width:auto; height:auto;
+  max-width:min(100%, 324px); max-height:400px;
+  object-fit:contain; background:#fff;
 }}
+.qr-box img.generated-qr {{ image-rendering:pixelated; }}
+#qrHint {{ margin-top:12px; color:var(--text-2); font-size:13px; line-height:1.5; }}
 .kv {{
-  background:#0f172a; border:1px solid var(--border); border-radius:10px;
-  padding:12px 14px; margin:10px 0; font-size:13px; line-height:1.7;
-  word-break:break-all;
+  background:var(--surface-soft); border:1px solid var(--border); border-radius:13px;
+  padding:13px 15px; margin:12px 0; font-size:13px; line-height:1.75;
+  color:var(--text-2); overflow-wrap:anywhere; word-break:break-word;
 }}
-.kv code {{ color:#38bdf8; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }}
-.copy-row {{ display:flex; gap:8px; align-items:center; justify-content:space-between; margin-top:8px; }}
+.kv strong {{ color:var(--text); }}
+.kv code {{
+  color:var(--cyan-deep);
+  background:#eaf4fd; border:1px solid #d5e8fa;
+  padding:1px 6px; border-radius:6px;
+  font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+  font-size:12.5px; word-break:break-all;
+}}
+.copy-row {{
+  display:flex; gap:10px; align-items:flex-start; justify-content:space-between;
+  margin-top:10px; padding-top:10px; border-top:1px dashed var(--border);
+}}
+.copy-val {{ min-width:0; flex:1; }}
 .copy-btn {{
-  padding:6px 12px; border-radius:8px; border:1px solid var(--border);
-  background:#1e293b; color:#e2e8f0; font-size:12px; cursor:pointer; flex-shrink:0;
+  padding:6px 12px; border-radius:8px;
+  border:1px solid var(--control-border);
+  background:var(--surface); color:var(--brand);
+  font-family:inherit; font-size:12px; font-weight:600;
+  cursor:pointer; flex-shrink:0;
+  transition:background .15s ease,border-color .15s ease,color .15s ease;
+}}
+.copy-btn:hover {{ background:var(--sky-bg); border-color:var(--cyan-deep); color:var(--brand-hover); }}
+.copy-btn.copied {{
+  background:var(--mint-bg); border-color:var(--mint-border); color:var(--mint-text);
 }}
 .hidden {{ display:none !important; }}
-.status-pill {{
-  display:inline-block; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600;
-  background:rgba(56,189,248,.16); color:#38bdf8;
+@media (max-width:520px) {{
+  body {{ padding:20px 12px 48px; }}
+  .hero {{ margin-bottom:20px; }}
+  .hero h1 {{ font-size:22px; }}
+  .panel {{ padding:16px; border-radius:16px; }}
+  .plans {{ grid-template-columns:minmax(0,1fr); gap:10px; }}
+  .plan-price {{ font-size:24px; }}
+  .copy-row {{ flex-direction:column; align-items:stretch; }}
+  .copy-btn {{ width:100%; padding:8px 12px; }}
+}}
+@media (prefers-reduced-motion: reduce) {{
+  .tab, .field input, .plan, .btn, .copy-btn {{ transition:none; }}
+  .plan:hover, .btn:hover:not(:disabled) {{ transform:none; }}
 }}
 </style>
 </head>
@@ -235,26 +418,26 @@ body {{
 <div class="wrap">
   <div class="hero">
     <h1>个人助手 · 支付宝自助开通与续费</h1>
-    <p>付款后自动分配独立隔离容器与 Grok Bot 远程 MCP 入口，已有租户续费即时到账无需重启。</p>
+    <p>付款后自动分配独立隔离容器与 Grok Bot 远程 MCP 入口，已有租户续费即时到账、无需重启。</p>
     <div id="modeBadge" class="badge">正在加载服务配置…</div>
   </div>
 
   <div id="selectView">
-    <div class="tabs">
-      <button id="tabNew" class="tab active" type="button">新购开通独立助手</button>
-      <button id="tabTopup" class="tab" type="button">已有租户充值 / 续费</button>
+    <div class="tabs" role="group" aria-label="订单类型">
+      <button id="tabNew" class="tab" type="button" aria-pressed="true">新购开通独立助手</button>
+      <button id="tabTopup" class="tab" type="button" aria-pressed="false">已有租户充值 / 续费</button>
     </div>
     <div class="panel">
       <div id="capBanner" class="notice hidden"></div>
-      <div class="notice" id="claimNotice">
-        重要提示：新购开通凭据（MCP Token）仅在当前下单浏览器中一次性领取并显示，请勿关闭或刷新页面；将付款码转发给他人不会转移领取权。
+      <div class="notice info" id="claimNotice">
+        安全提示：新购开通凭据（MCP Token）仅在当前下单浏览器中一次性领取并显示，请勿关闭或刷新页面；将付款码转发给他人不会转移领取权。
       </div>
       <div id="tenantField" class="field hidden">
         <label for="tenantInput">请输入您的租户 ID（例如 friend 或 u-xxxxxxxx）</label>
         <input id="tenantInput" type="text" autocomplete="off" spellcheck="false" placeholder="请输入租户 ID">
       </div>
-      <div id="plansGrid" class="plans"></div>
-      <div id="formErr" class="notice err hidden"></div>
+      <div id="plansGrid" class="plans" role="group" aria-label="选择套餐"></div>
+      <div id="formErr" class="notice err hidden" role="alert"></div>
       <button id="submitBtn" class="btn" type="button" disabled>生成支付宝付款二维码</button>
     </div>
   </div>
@@ -262,12 +445,11 @@ body {{
   <div id="orderView" class="panel hidden">
     <div class="order-heading">
       <strong id="orderTitle">订单支付</strong>
-      <span id="orderStatusPill" class="status-pill">待支付</span>
+      <span id="orderStatusPill" class="status-pill" role="status">待支付</span>
     </div>
     <div id="orderMeta" class="kv"></div>
     <div id="manualNote" class="notice hidden"></div>
     <div id="qrWrap" class="qr-box hidden">
-      <img id="qrImg" alt="支付宝付款二维码">
       <div id="qrHint">请使用手机支付宝扫码完成支付，系统每 3 秒自动同步状态</div>
     </div>
     <div id="orderMsg" class="notice hidden"></div>
@@ -277,11 +459,11 @@ body {{
       <div class="kv">
         <div>租户 ID：<code id="resTenant"></code></div>
         <div class="copy-row">
-          <div>MCP 服务器 URL：<code id="resUrl"></code></div>
+          <div class="copy-val">MCP 服务器 URL：<code id="resUrl"></code></div>
           <button id="copyUrlBtn" class="copy-btn" type="button">复制 URL</button>
         </div>
         <div class="copy-row">
-          <div>Authorization 请求头值：<code id="resAuth"></code></div>
+          <div class="copy-val">Authorization 请求头值：<code id="resAuth"></code></div>
           <button id="copyAuthBtn" class="copy-btn" type="button">复制 Bearer</button>
         </div>
       </div>
@@ -329,33 +511,59 @@ body {{
 
   function renderPlans() {{
     const grid = $('plansGrid');
-    grid.innerHTML = '';
+    grid.replaceChildren();
     if (!catalog) return;
     const filtered = catalog.plans.filter((p) => p.order_types.includes(orderType));
     if (!filtered.some((p) => p.id === selectedPlanId)) {{
       selectedPlanId = filtered.length ? filtered[0].id : '';
     }}
     filtered.forEach((p) => {{
-      const card = document.createElement('div');
-      card.className = 'plan' + (p.id === selectedPlanId ? ' selected' : '');
-      const nameEl = document.createElement('div');
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'plan';
+      card.setAttribute('aria-pressed', String(p.id === selectedPlanId));
+
+      const topEl = document.createElement('span');
+      topEl.className = 'plan-top';
+      const nameEl = document.createElement('span');
       nameEl.className = 'plan-name';
       nameEl.textContent = p.name;
-      const priceEl = document.createElement('div');
+      const checkEl = document.createElement('span');
+      checkEl.className = 'plan-check';
+      checkEl.setAttribute('aria-hidden', 'true');
+      topEl.append(nameEl, checkEl);
+
+      const priceEl = document.createElement('span');
       priceEl.className = 'plan-price';
       priceEl.textContent = '¥' + p.price_cny;
-      const metaEl = document.createElement('div');
-      metaEl.className = 'plan-meta';
-      const bits = [];
-      if (p.credit_amount > 0) bits.push('含 ¥' + p.credit_amount + ' 模型余额');
-      if (p.extend_days > 0) bits.push(p.extend_days + ' 天有效期');
-      if (p.daily_token_limit) bits.push('日限 ' + p.daily_token_limit + ' Tokens');
-      bits.push(p.description || '');
-      metaEl.textContent = bits.filter(Boolean).join(' · ');
-      card.append(nameEl, priceEl, metaEl);
+
+      card.append(topEl, priceEl);
+      const tagTexts = [];
+      if (p.credit_amount > 0) tagTexts.push('含 ¥' + p.credit_amount + ' 额度');
+      if (p.extend_days > 0) tagTexts.push(p.extend_days + ' 天有效');
+      if (p.daily_token_limit) tagTexts.push('日限 ' + p.daily_token_limit + ' Tokens');
+      if (tagTexts.length) {{
+        const tagsEl = document.createElement('span');
+        tagsEl.className = 'plan-tags';
+        for (const txt of tagTexts) {{
+          const tag = document.createElement('span');
+          tag.className = 'plan-tag';
+          tag.textContent = txt;
+          tagsEl.appendChild(tag);
+        }}
+        card.appendChild(tagsEl);
+      }}
+      if (p.description && p.description.trim()) {{
+        const descEl = document.createElement('span');
+        descEl.className = 'plan-desc';
+        descEl.textContent = p.description;
+        card.appendChild(descEl);
+      }}
       card.addEventListener('click', () => {{
         selectedPlanId = p.id;
-        renderPlans();
+        for (const option of grid.children) {{
+          option.setAttribute('aria-pressed', String(option === card));
+        }}
       }});
       grid.appendChild(card);
     }});
@@ -387,6 +595,7 @@ body {{
       if (!res.ok || !data.ok) throw new Error((data.error && data.error.message) || '加载套餐失败');
       catalog = data;
       const badge = $('modeBadge');
+      badge.classList.remove('sandbox');
       if (data.payment_mode === 'alipay_prod') {{
         badge.textContent = '支付宝官方当面付 · 实时自动开通';
       }} else if (data.payment_mode === 'alipay_sandbox') {{
@@ -401,12 +610,37 @@ body {{
     }}
   }}
 
+  function showQr(png, mode) {{
+    const wrap = $('qrWrap');
+    let img = wrap.querySelector('img');
+    if (png) {{
+      if (!img) {{
+        img = document.createElement('img');
+        img.alt = '支付宝付款二维码';
+        wrap.prepend(img);
+      }}
+      img.classList.toggle('generated-qr', mode !== 'manual_qr');
+      const src = 'data:image/png;base64,' + png;
+      if (img.src !== src) img.src = src;
+    }} else if (img) {{
+      img.remove();
+    }}
+    wrap.classList.toggle('hidden', !png);
+  }}
+
   function showOrder(order, qrPngB64) {{
     activeOrder = order;
     $('selectView').classList.add('hidden');
     $('orderView').classList.remove('hidden');
     $('orderTitle').textContent = order.order_type === 'new_tenant' ? '新购独立助手订单' : '租户充值 / 续费订单';
-    $('orderStatusPill').textContent = statusLabels[order.status] || order.status;
+
+    const pill = $('orderStatusPill');
+    const label = statusLabels[order.status] || order.status;
+    if (pill.textContent !== label) pill.textContent = label;
+    pill.className = 'status-pill';
+    if (order.status === 'completed') pill.classList.add('ok');
+    else if (['expired', 'cancelled', 'failed'].includes(order.status)) pill.classList.add('err');
+    else if (['needs_review', 'paid_late_review'].includes(order.status)) pill.classList.add('warn');
 
     const meta = $('orderMeta');
     meta.textContent = '';
@@ -432,12 +666,7 @@ body {{
       manualNote.classList.add('hidden');
     }}
 
-    if (order.status === 'pending_payment' && qrPngB64) {{
-      $('qrImg').src = 'data:image/png;base64,' + qrPngB64;
-      $('qrWrap').classList.remove('hidden');
-    }} else {{
-      $('qrWrap').classList.add('hidden');
-    }}
+    showQr(order.status === 'pending_payment' && qrPngB64, order.provider_mode);
 
     const msg = $('orderMsg');
     msg.className = 'notice hidden';
@@ -445,7 +674,7 @@ body {{
       msg.className = 'notice ok';
       msg.textContent = '充值已即时到账！原密钥无需重启或重新配置，下一次请求立即生效。';
     }} else if (order.status === 'paid_pending_provision' || order.status === 'provisioning') {{
-      msg.className = 'notice';
+      msg.className = 'notice info';
       msg.textContent = '已收到付款！宿主机正在创建您的独立隔离容器并热重载 HTTPS 路由，通常需 10–30 秒，请保持本页打开…';
     }} else if (order.status === 'expired' || order.status === 'cancelled' || order.status === 'failed') {{
       msg.className = 'notice err';
@@ -480,20 +709,15 @@ body {{
     }} catch (_e) {{}}
   }}
 
-  $('tabNew').addEventListener('click', () => {{
-    orderType = 'new_tenant';
-    $('tabNew').classList.add('active');
-    $('tabTopup').classList.remove('active');
+  function setOrderType(type) {{
+    orderType = type;
+    $('tabNew').setAttribute('aria-pressed', String(type === 'new_tenant'));
+    $('tabTopup').setAttribute('aria-pressed', String(type === 'topup'));
     setErr('');
     renderPlans();
-  }});
-  $('tabTopup').addEventListener('click', () => {{
-    orderType = 'topup';
-    $('tabTopup').classList.add('active');
-    $('tabNew').classList.remove('active');
-    setErr('');
-    renderPlans();
-  }});
+  }}
+  $('tabNew').addEventListener('click', () => setOrderType('new_tenant'));
+  $('tabTopup').addEventListener('click', () => setOrderType('topup'));
 
   $('submitBtn').addEventListener('click', async () => {{
     setErr('');
@@ -555,14 +779,21 @@ body {{
   }});
 
   function wireCopy(btnId, textElId) {{
-    $(btnId).addEventListener('click', async () => {{
+    const btn = $(btnId);
+    const label = btn.textContent;
+    let resetTimer;
+    btn.addEventListener('click', async () => {{
       const text = $(textElId).textContent || '';
       if (!text) return;
       try {{
         await navigator.clipboard.writeText(text);
-        const old = $(btnId).textContent;
-        $(btnId).textContent = '已复制';
-        setTimeout(() => {{ $(btnId).textContent = old; }}, 1500);
+        clearTimeout(resetTimer);
+        btn.textContent = '已复制';
+        btn.classList.add('copied');
+        resetTimer = setTimeout(() => {{
+          btn.textContent = label;
+          btn.classList.remove('copied');
+        }}, 1500);
       }} catch (_e) {{}}
     }});
   }}
@@ -573,6 +804,11 @@ body {{
     if (pollTimer) {{ clearInterval(pollTimer); pollTimer = null; }}
     activeOrder = null;
     activeSecret = '';
+    $('resTenant').textContent = '';
+    $('resUrl').textContent = '';
+    $('resAuth').textContent = '';
+    showQr('');
+    $('claimedBox').classList.add('hidden');
     $('orderView').classList.add('hidden');
     $('selectView').classList.remove('hidden');
     loadCatalog();

@@ -7,13 +7,17 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 import http.client
 import io
 import json
 import os
+import re
 import shlex
+import shutil
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -35,6 +39,68 @@ from tests.test_billing_gateway import _BillingApplyDocker
 from tests.test_multi_tenant import _make_fake_linux_iptables
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class _StrictCspParser(HTMLParser):
+    """Inspect the explicitly closed checkout template, including its raw style and script blocks."""
+
+    void_tags = {'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr'}
+    external_url = re.compile(r'^(?:https?:)?//', re.I)
+    css_resource = re.compile(r'''@import\b|\burl\(\s*["']?\s*(?:https?:)?//''', re.I)
+
+    def __init__(self):
+        super().__init__()
+        self.stack = []
+        self.ids = set()
+        self.nonces = {'style': [], 'script': []}
+        self.blocks = {'style': '', 'script': ''}
+        self.doctypes = []
+
+    def handle_decl(self, decl):
+        self.doctypes.append(decl.lower())
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if len(values) != len(attrs):
+            raise ValueError(f'duplicate attribute on <{tag}>')
+        for name, value in attrs:
+            if name == 'style' or name.startswith('on'):
+                raise ValueError(f'inline attribute {name} on <{tag}>')
+            if name in ('src', 'href') and self.external_url.match((value or '').strip()):
+                raise ValueError(f'external {name} on <{tag}>')
+        if 'id' in values:
+            if values['id'] in self.ids:
+                raise ValueError(f'duplicate id {values["id"]}')
+            self.ids.add(values['id'])
+        if tag in self.nonces:
+            self.nonces[tag].append(values.get('nonce'))
+        if tag == 'script' and 'src' in values:
+            raise ValueError('checkout script must be embedded')
+        if tag == 'img' and not (values.get('src') or values.get('srcset')):
+            raise ValueError('image missing its source')
+        if tag not in self.void_tags:
+            self.stack.append(tag)
+
+    def handle_data(self, data):
+        if self.stack and self.stack[-1] in self.blocks:
+            self.blocks[self.stack[-1]] += data
+
+    def handle_startendtag(self, tag, attrs):
+        if tag not in self.void_tags:
+            raise ValueError(f'self-closing <{tag}>')
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        if not self.stack or self.stack.pop() != tag:
+            raise ValueError(f'unexpected closing </{tag}>')
+
+    def close(self):
+        super().close()
+        if self.stack:
+            raise ValueError(f'unclosed <{self.stack[-1]}>')
+        css = re.sub(r'/\*.*?\*/', '', self.blocks['style'], flags=re.S)
+        if self.css_resource.search(css):
+            raise ValueError('stylesheet import or external CSS URL')
 
 
 def _gen_rsa_pair() -> tuple[str, str]:
@@ -916,6 +982,170 @@ class TestPaymentNetworkIsolationBackupAndPackaging(unittest.TestCase):
 
 
 class TestPaymentInputBoundaries(unittest.TestCase):
+    def test_checkout_palette_contrast(self):
+        parser = _StrictCspParser()
+        parser.feed(pay_http._render_pay_html('fixture').decode())
+        parser.close()
+        colors = dict(re.findall(r'--([\w-]+):\s*#([0-9a-fA-F]{6})\b', parser.blocks['style']))
+
+        def luminance(name):
+            rgb = [channel / 255 for channel in bytes.fromhex(colors[name])]
+            linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb]
+            return sum(v * weight for v, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+        for fg, bg, minimum in (
+            ('muted', 'surface-soft', 4.5), ('muted', 'sky-bg', 4.5), ('text-2', 'surface-soft', 4.5),
+            ('surface', 'brand', 4.5), ('surface', 'cyan-deep', 4.5),
+            ('surface', 'mint-btn', 4.5), ('surface', 'mint-text', 4.5),
+            ('cyan-deep', 'sky-bg', 4.5), ('mint-text', 'mint-bg', 4.5),
+            ('warn-text', 'warn-bg', 4.5), ('err-text', 'err-bg', 4.5),
+            ('control-border', 'surface-soft', 3), ('cyan-deep', 'surface-soft', 3),
+        ):
+            with self.subTest(foreground=fg, background=bg):
+                low, high = sorted((luminance(fg), luminance(bg)))
+                self.assertGreaterEqual((high + 0.05) / (low + 0.05), minimum)
+
+    def test_checkout_parser_rejects_resource_and_markup_regressions(self):
+        for css in ('background:url(http://example.invalid/a)', "src: URL( 'HTTPS://example.invalid/font' )",
+                    'background:url( "//example.invalid/image" )', '@import "theme.css";',
+                    '@IMPORT url(https://example.invalid/style);'):
+            with self.subTest(css=css), self.assertRaisesRegex(ValueError, 'external CSS URL'):
+                parser = _StrictCspParser()
+                parser.feed('<style>' + css + '</style>')
+                parser.close()
+        for html in ('<div STYLE=""></div>', '<button OnClick="handler()"></button>',
+                     '<link href=" //example.invalid/style">', '<script src="other.js"></script>',
+                     '<style nonce="first" nonce="second"></style>', '<div id="a"><span id="a"></span></div>',
+                     '<div><span></div>', '<div>', '<img alt="QR">'):
+            with self.subTest(html=html), self.assertRaises(ValueError):
+                parser = _StrictCspParser()
+                parser.feed(html)
+                parser.close()
+        parser = _StrictCspParser()
+        parser.feed('<style>/* @import was removed */ .icon {filter:url(#local)}</style>')
+        parser.feed('<script>const docs = "url(https://example.invalid/)";</script>')
+        parser.close()
+
+    def test_checkout_plan_activation_qr_modes_and_repeat_copy(self):
+        parser = _StrictCspParser()
+        parser.feed(pay_http._render_pay_html('fixture').decode())
+        parser.close()
+        # Run the shipped listeners with the same offline Node runtime as the frontend gate.
+        node = shutil.which('node') or str(
+            Path.home() / '.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node')
+        harness = r"""
+const assert = require('node:assert/strict');
+const page = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+
+class Element {
+  constructor(tag) {
+    this.tag = tag;
+    this.children = [];
+    this.attrs = {};
+    this.classList = new Set();
+    this.classList.remove = this.classList.delete;
+    this.classList.toggle = (name, enabled) => enabled ? this.classList.add(name) : this.classList.delete(name);
+    this.textContent = '';
+  }
+  append(...nodes) { this.children.push(...nodes); }
+  appendChild(node) { this.append(node); }
+  replaceChildren(...nodes) { this.children = nodes; }
+  prepend(node) { this.children.unshift(node); node.parentElement = this; }
+  remove() { this.parentElement.children = this.parentElement.children.filter(node => node !== this); }
+  querySelector(tag) { return this.children.find(node => node.tag === tag); }
+  setAttribute(key, value) { this.attrs[key] = value; }
+  addEventListener(type, fn) { this[type] = fn; }
+  focus() { document.activeElement = this; }
+}
+const elements = Object.fromEntries(page.ids.map(id => [id, new Element()]));
+const document = {getElementById: id => elements[id], createElement: tag => new Element(tag)};
+const plans = [
+  {id:'rich', name:'套餐一', credit_amount:10, extend_days:7, description:'说明'},
+  {id:'bare', name:'套餐二', description:'  '},
+].map(p => ({...p, order_types:['new_tenant'], price_cny:'10.00'}));
+const orders = [];
+let providerMode = 'alipay_sandbox';
+async function fetch(url, options) {
+  if (url === '/pay/api/catalog') {
+    return {ok:true, json:async () => ({ok:true, plans, new_tenant_available:true})};
+  }
+  assert.equal(url, '/pay/api/orders');
+  orders.push(JSON.parse(options.body));
+  return {ok:true, json:async () => ({
+    ok:true, order:{order_id:'synthetic', status:'pending_payment', provider_mode:providerMode},
+    order_secret:'synthetic-secret', qr_png_base64:'synthetic-png',
+  })};
+}
+const copies = [];
+const timers = new Map();
+function setTimeout(fn, ms) { timers.set(fn, ms); return fn; }
+elements.copyUrlBtn.textContent = '复制 URL';
+elements.copyAuthBtn.textContent = '复制 Bearer';
+require('node:vm').runInNewContext(page.script, {
+  document, fetch, navigator:{clipboard:{writeText:async text => copies.push(text)}},
+  setTimeout, clearTimeout:timer => timers.delete(timer),
+  setInterval:() => 1, clearInterval() {},
+});
+async function check() {
+  await new Promise(resolve => setImmediate(resolve)); // allow the catalog and its JSON to resolve
+  const grid = elements.plansGrid;
+  const [rich, bare] = grid.children;
+  function checkSpans(el) {
+    for (const child of el.children) {
+      assert.equal(child.tag, 'span');
+      checkSpans(child);
+    }
+  }
+  for (const btn of [rich, bare]) {
+    assert.equal(btn.tag, 'button');
+    assert.equal(btn.type, 'button');
+    checkSpans(btn);
+  }
+  assert.deepEqual(rich.children.map(el => el.className), ['plan-top','plan-price','plan-tags','plan-desc']);
+  assert.deepEqual(bare.children.map(el => el.className), ['plan-top','plan-price']);
+  assert.equal(rich.attrs['aria-pressed'], 'true');
+  bare.focus();
+  bare.click(); // native button activation dispatches click for pointer, Enter and Space
+  const selected = grid.children.filter(el => el.attrs['aria-pressed'] === 'true');
+  assert.deepEqual(selected, [document.activeElement]);
+  assert.equal(rich.attrs['aria-pressed'], 'false');
+  await elements.submitBtn.click();
+  assert.deepEqual(orders, [{order_type:'new_tenant', plan_id:'bare'}]);
+  const generated = elements.qrWrap.querySelector('img');
+  assert.ok(generated.classList.has('generated-qr'));
+  assert.ok(generated.alt && generated.src.startsWith('data:image/png;base64,'));
+  elements.backBtn.click();
+  assert.ok(!elements.qrWrap.querySelector('img'));
+  await new Promise(resolve => setImmediate(resolve));
+  providerMode = 'manual_qr';
+  await elements.submitBtn.click();
+  const manual = elements.qrWrap.querySelector('img');
+  assert.ok(manual && !manual.classList.has('generated-qr'));
+
+  elements.resUrl.textContent = 'synthetic-url';
+  elements.resAuth.textContent = 'synthetic-bearer';
+  const {copyUrlBtn, copyAuthBtn} = elements;
+  await copyUrlBtn.click();
+  await copyAuthBtn.click();
+  await copyUrlBtn.click();
+  assert.deepEqual(copies, ['synthetic-url', 'synthetic-bearer', 'synthetic-url']);
+  assert.equal(timers.size, 2, 'one active reset per button after repeat click');
+  for (const btn of [copyUrlBtn, copyAuthBtn]) {
+    assert.equal(btn.textContent, '已复制');
+    assert.ok(btn.classList.has('copied'));
+  }
+  for (const [reset, ms] of timers) { assert.equal(ms, 1500); reset(); }
+  assert.equal(copyUrlBtn.textContent, '复制 URL');
+  assert.equal(copyAuthBtn.textContent, '复制 Bearer');
+  assert.ok(!copyUrlBtn.classList.has('copied') && !copyAuthBtn.classList.has('copied'));
+}
+check().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        page = {'ids': sorted(parser.ids), 'script': parser.blocks['script']}
+        result = subprocess.run([node, '-e', harness], input=json.dumps(page),
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_signed_envelope_and_payment_query_fields(self):
         priv, pub = _gen_rsa_pair()
         node_key = 'alipay_trade_query_response'
@@ -979,13 +1209,38 @@ class TestPaymentInputBoundaries(unittest.TestCase):
         self.assertTrue(request(line, form, b'a=1').endswith(b'success'))
         self.assertIn(b' 405 ', request('UNSUPPORTED /pay HTTP/1.1'))
         self.assertIn(b' 414 ', request('GET /pay?' + 'a' * 4096 + ' HTTP/1.1'))
-        page = request('GET /pay HTTP/1.1')
-        self.assertIn(b'Cache-Control: no-store', page)
-        head, html = page.split(b'\r\n\r\n', 1)
-        nonce = head.split(b"script-src 'nonce-", 1)[1].split(b"'", 1)[0]
-        self.assertIn(b'<script nonce="' + nonce + b'">', html)
-        self.assertIn(b'<style nonce="' + nonce + b'">', html)
-        self.assertNotIn(b' style="', html)
+        nonces = []
+        for _ in range(2):
+            page = request('GET /pay HTTP/1.1')
+            head, html = page.split(b'\r\n\r\n', 1)
+            status, raw_headers = head.split(b'\r\n', 1)
+            self.assertEqual(status.split()[1], b'200')
+            headers = http.client.parse_headers(io.BytesIO(raw_headers))
+            self.assertEqual(headers['Cache-Control'], 'no-store')
+            parser = _StrictCspParser()
+            parser.feed(html.decode('utf-8'))
+            parser.close()
+            self.assertEqual(parser.doctypes, ['doctype html'])
+            self.assertEqual(len(parser.nonces['script']), 1)
+            nonce, = parser.nonces['script']
+            self.assertRegex(nonce or '', r'^[A-Za-z0-9_-]+$')
+            self.assertEqual(parser.nonces['style'], [nonce])
+            csp, = headers.get_all('Content-Security-Policy')
+            self.assertCountEqual([part.strip() for part in csp.split(';')], [
+                "default-src 'none'", f"script-src 'nonce-{nonce}'", f"style-src 'nonce-{nonce}'",
+                "img-src data:", "connect-src 'self'", "frame-ancestors 'none'",
+                "base-uri 'none'", "form-action 'none'",
+            ])
+            css = parser.blocks['style']
+            qr_style = re.search(r'\.qr-box img\s*\{([^}]+)\}', css).group(1)
+            for rule in ('object-fit:contain', 'width:auto', 'height:auto', 'max-width:min(100%,'):
+                self.assertIn(rule, qr_style)
+            self.assertNotIn('pixelated', qr_style)
+            self.assertRegex(css, r'\.generated-qr\s*\{\s*image-rendering:pixelated')
+            self.assertIn('@media (max-width:520px)', css)
+            self.assertIn('@media (prefers-reduced-motion: reduce)', css)
+            nonces.append(nonce)
+        self.assertNotEqual(*nonces)
         marker = 'synthetic-private-header'
         invalid = request('GET /pay HTTP/' + marker)
         self.assertNotIn(marker.encode(), invalid)
