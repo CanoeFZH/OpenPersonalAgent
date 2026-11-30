@@ -3355,8 +3355,17 @@ def restore_archive(
             revoked_token_hashes=revoked_token_hashes,
         )
         quarantined = None
+        restored_db = stage_state / 'runtime' / 'state.sqlite3'
         if expected_tenant_id is not None:
-            quarantined = _quarantine_restored_tenant_deliveries(stage_state / 'runtime' / 'state.sqlite3')
+            quarantined = _quarantine_restored_tenant_deliveries(restored_db)
+        else:
+            # An archived owner queue cannot attest whether its capability link was already delivered.
+            with closing(sqlite3.connect(str(restored_db))) as conn, conn:
+                held_reviews = conn.execute(
+                    "UPDATE system_notifications SET status='uncertain', error=?, updated_at=? "
+                    "WHERE source_type='payment_review' AND status='queued'",
+                    ('从备份恢复后核款链接投递结果不明，已隔离不自动重发', format_utc(utc_now())),
+                ).rowcount
         _publish_restored_directory(stage_state, target)
         _fsync_dir(parent)
         res = {
@@ -3369,6 +3378,8 @@ def restore_archive(
         if expected_tenant_id is not None:
             res['quarantined_deliveries'] = quarantined
             res['wechat_channel_disabled_until_reverified'] = True
+        else:
+            res['quarantined_review_notifications'] = held_reviews
         return res
     finally:
         shutil.rmtree(stage_root, ignore_errors=True)

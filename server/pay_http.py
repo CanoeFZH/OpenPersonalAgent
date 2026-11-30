@@ -57,6 +57,8 @@ MAX_RATE_TRACKED_IPS = 4096
 
 ORDER_STATUS_PATH_RE = re.compile(r'^/pay/api/orders/([A-Za-z0-9_-]{8,64})$')
 ORDER_CLAIM_PATH_RE = re.compile(r'^/pay/api/orders/([A-Za-z0-9_-]{8,64})/claim$')
+ORDER_NOTIFY_PAID_PATH_RE = re.compile(r'^/pay/api/orders/([A-Za-z0-9_-]{8,64})/notify-paid$')
+REVIEW_PAGE_PATH_RE = re.compile(r'^/pay/review/(rv[0-9a-f]{48})$')
 
 
 def _header_values(headers: Any, name: str) -> list[str]:
@@ -367,6 +369,12 @@ body {{
 }}
 .qr-box img.generated-qr {{ image-rendering:pixelated; }}
 #qrHint {{ margin-top:12px; color:var(--text-2); font-size:13px; line-height:1.5; }}
+.manual-paid-card {{
+  margin:14px 0; padding:16px;
+  background:var(--surface-soft); border:1px solid var(--sky-border); border-radius:15px;
+}}
+.manual-paid-card .field {{ margin-bottom:12px; }}
+.manual-paid-card .notice {{ margin-top:12px; margin-bottom:0; }}
 .kv {{
   background:var(--surface-soft); border:1px solid var(--border); border-radius:13px;
   padding:13px 15px; margin:12px 0; font-size:13px; line-height:1.75;
@@ -452,6 +460,14 @@ body {{
     <div id="qrWrap" class="qr-box hidden">
       <div id="qrHint">请使用手机支付宝扫码完成支付，系统每 3 秒自动同步状态</div>
     </div>
+    <div id="manualPaidBox" class="manual-paid-card hidden">
+      <div class="field">
+        <label for="payerNoteInput">选填：付款说明或支付宝单号后 4 位（最多 80 字）</label>
+        <input id="payerNoteInput" type="text" maxlength="80" autocomplete="off" spellcheck="false" placeholder="例如：已转账，单号后 4 位 8291">
+      </div>
+      <button id="notifyPaidBtn" class="btn success" type="button">我已完成付款，通知管理员核款</button>
+      <div id="notifyPaidStatus" class="notice info hidden" role="status"></div>
+    </div>
     <div id="orderMsg" class="notice hidden"></div>
     <button id="claimBtn" class="btn success hidden" type="button">立即领取我的接入凭据（仅显示一次）</button>
     <div id="claimedBox" class="hidden">
@@ -488,6 +504,7 @@ body {{
   let activeOrder = null;
   let activeSecret = '';
   let pollTimer = null;
+  let notifySubmitting = false;
 
   const $ = (id) => document.getElementById(id);
   const statusLabels = {{
@@ -666,7 +683,42 @@ body {{
       manualNote.classList.add('hidden');
     }}
 
-    showQr(order.status === 'pending_payment' && qrPngB64, order.provider_mode);
+    // A notify-paid acknowledgement updates the existing order without a new QR image.
+    if (order.status !== 'pending_payment' || qrPngB64 !== undefined) {{
+      showQr(order.status === 'pending_payment' && qrPngB64, order.provider_mode);
+    }}
+
+    const paidBox = $('manualPaidBox');
+    const paidInput = $('payerNoteInput');
+    const paidBtn = $('notifyPaidBtn');
+    const paidStatus = $('notifyPaidStatus');
+    if (order.provider_mode === 'manual_qr' && order.status === 'pending_payment') {{
+      paidBox.classList.remove('hidden');
+      if (order.manual_review_requested) {{
+        paidInput.disabled = true;
+        paidBtn.disabled = true;
+        paidBtn.textContent = '已提交核款提醒';
+        paidStatus.classList.remove('hidden');
+        if (order.manual_review_status === 'queued') {{
+          paidStatus.className = 'notice ok';
+          paidStatus.textContent = '已将核款提醒加入管理员微信推送队列，确认收款后本页会自动开通，请保持页面打开。';
+        }} else if (order.manual_review_status === 'failed') {{
+          paidStatus.className = 'notice';
+          paidStatus.textContent = '微信核款提醒推送暂时失败，请联系管理员提供订单号人工核实。';
+        }} else {{
+          paidStatus.className = 'notice info';
+          paidStatus.textContent = '已提交核款申请，正在将提醒加入管理员微信推送队列…';
+        }}
+      }} else if (!notifySubmitting) {{
+        paidInput.disabled = false;
+        paidBtn.disabled = false;
+        paidBtn.textContent = '我已完成付款，通知管理员核款';
+        paidStatus.className = 'notice info hidden';
+        paidStatus.textContent = '';
+      }}
+    }} else {{
+      paidBox.classList.add('hidden');
+    }}
 
     const msg = $('orderMsg');
     msg.className = 'notice hidden';
@@ -692,18 +744,19 @@ body {{
   }}
 
   async function pollOnce() {{
-    if (!activeOrder || !activeSecret) return;
+    if (!activeOrder || !activeSecret || notifySubmitting) return;
     if (['completed', 'expired', 'cancelled', 'failed', 'needs_review', 'paid_late_review'].includes(activeOrder.status)) {{
       if (pollTimer) {{ clearInterval(pollTimer); pollTimer = null; }}
       return;
     }}
+    const polledOrder = activeOrder;
     try {{
-      const res = await fetch('/pay/api/orders/' + encodeURIComponent(activeOrder.order_id), {{
+      const res = await fetch('/pay/api/orders/' + encodeURIComponent(polledOrder.order_id), {{
         headers: {{ 'X-Order-Secret': activeSecret }},
         cache: 'no-store',
       }});
       const data = await res.json();
-      if (res.ok && data.ok && data.order) {{
+      if (res.ok && data.ok && data.order && activeOrder === polledOrder && !notifySubmitting) {{
         showOrder(data.order, data.qr_png_base64 || '');
       }}
     }} catch (_e) {{}}
@@ -739,6 +792,8 @@ body {{
         throw new Error((data.error && data.error.message) || '创建订单失败');
       }}
       activeSecret = data.order_secret;
+      notifySubmitting = false;
+      $('payerNoteInput').value = '';
       $('claimedBox').classList.add('hidden');
       showOrder(data.order, data.qr_png_base64 || '');
       if (pollTimer) clearInterval(pollTimer);
@@ -747,6 +802,46 @@ body {{
       setErr(e.message || '下单失败');
     }} finally {{
       $('submitBtn').disabled = false;
+    }}
+  }});
+
+  $('notifyPaidBtn').addEventListener('click', async () => {{
+    if (!activeOrder || !activeSecret || notifySubmitting) return;
+    const submittedSecret = activeSecret;
+    const paidInput = $('payerNoteInput');
+    const paidBtn = $('notifyPaidBtn');
+    const paidStatus = $('notifyPaidStatus');
+    notifySubmitting = true;
+    paidInput.disabled = true;
+    paidBtn.disabled = true;
+    paidBtn.textContent = '正在提交核款提醒…';
+    paidStatus.className = 'notice info hidden';
+    paidStatus.textContent = '';
+    try {{
+      const note = (paidInput.value || '').trim();
+      const res = await fetch('/pay/api/orders/' + encodeURIComponent(activeOrder.order_id) + '/notify-paid', {{
+        method: 'POST',
+        headers: {{ 'X-Order-Secret': submittedSecret, 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ buyer_note: note }}),
+        cache: 'no-store',
+      }});
+      const data = await res.json();
+      if (activeSecret !== submittedSecret) return;
+      if (!res.ok || !data.ok) {{
+        throw new Error((data.error && data.error.message) || '提交核款提醒失败');
+      }}
+      if (data.order) {{
+        showOrder(data.order);
+      }}
+    }} catch (e) {{
+      if (activeSecret !== submittedSecret) return;
+      paidStatus.className = 'notice err';
+      paidStatus.textContent = e.message || '提交核款提醒失败，请稍后重试';
+      paidInput.disabled = false;
+      paidBtn.disabled = false;
+      paidBtn.textContent = '我已完成付款，通知管理员核款';
+    }} finally {{
+      if (activeSecret === submittedSecret) notifySubmitting = false;
     }}
   }});
 
@@ -804,6 +899,10 @@ body {{
     if (pollTimer) {{ clearInterval(pollTimer); pollTimer = null; }}
     activeOrder = null;
     activeSecret = '';
+    notifySubmitting = false;
+    $('payerNoteInput').value = '';
+    $('payerNoteInput').disabled = false;
+    $('manualPaidBox').classList.add('hidden');
     $('resTenant').textContent = '';
     $('resUrl').textContent = '';
     $('resAuth').textContent = '';
@@ -815,6 +914,375 @@ body {{
   }});
 
   loadCatalog();
+}})();
+</script>
+</body>
+</html>
+'''
+    return html.encode('utf-8')
+
+
+def _render_review_html(nonce: str) -> bytes:
+    """Static CSP-protected mobile review page (zero order data or token in GET HTML)."""
+    html = f'''<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex,nofollow">
+<title>个人收款审核确认 · 个人助手</title>
+<style nonce="{nonce}">
+:root {{
+  color-scheme:light;
+  --bg-top:#edf7ff;
+  --bg-mid:#f7fbff;
+  --bg-bot:#f1f6fb;
+  --surface:#ffffff;
+  --surface-soft:#f6fafd;
+  --border:#dbe7f3;
+  --control-border:#77889a;
+  --text:#0f172a;
+  --text-2:#475569;
+  --muted:#53657b;
+  --brand:#0969da;
+  --cyan-deep:#0369a1;
+  --mint-bg:#ecfdf5;
+  --mint-border:#a7f3d0;
+  --mint-text:#065f46;
+  --mint-btn:#047857;
+  --sky-bg:#f0f9ff;
+  --sky-border:#bae6fd;
+  --sky-text:#0c4a6e;
+  --warn-bg:#fffbeb;
+  --warn-border:#fde68a;
+  --warn-text:#92400e;
+  --err-bg:#fef2f2;
+  --err-border:#fecaca;
+  --err-text:#b91c1c;
+  --shadow:0 20px 44px -22px rgba(14,74,128,.16),0 2px 8px rgba(15,23,42,.04);
+}}
+* {{ box-sizing:border-box; }}
+html {{ -webkit-text-size-adjust:100%; }}
+body {{
+  margin:0;
+  min-height:100vh;
+  padding:28px 16px 56px;
+  color:var(--text);
+  overflow-wrap:anywhere;
+  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","SF Pro Text","Helvetica Neue",sans-serif;
+  background:
+    radial-gradient(640px 260px at 50% -40px,rgba(14,165,233,.15),transparent 72%),
+    linear-gradient(180deg,var(--bg-top) 0%,var(--bg-mid) 44%,var(--bg-bot) 100%);
+  -webkit-font-smoothing:antialiased;
+}}
+.wrap {{ max-width:560px; margin:0 auto; }}
+.hero {{ text-align:center; margin-bottom:20px; }}
+.hero h1 {{ margin:0 0 8px; font-size:24px; font-weight:750; letter-spacing:-.015em; color:var(--text); }}
+.hero p {{ margin:0; color:var(--text-2); font-size:13.5px; line-height:1.6; }}
+.panel {{
+  background:var(--surface);
+  border:1px solid var(--border);
+  border-radius:20px;
+  padding:22px;
+  box-shadow:var(--shadow);
+}}
+.amount-banner {{
+  text-align:center;
+  padding:16px 14px;
+  margin-bottom:16px;
+  border-radius:16px;
+  background:linear-gradient(180deg,#f0f9ff 0%,#ffffff 100%);
+  border:1px solid var(--sky-border);
+}}
+.amount-label {{ display:block; font-size:12.5px; font-weight:600; color:var(--muted); margin-bottom:4px; }}
+.amount-val {{
+  display:block;
+  font-size:34px; font-weight:800; letter-spacing:-.02em; line-height:1.1;
+  color:var(--brand); font-variant-numeric:tabular-nums;
+}}
+.order-heading {{
+  display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap;
+  gap:8px; padding-bottom:12px; margin-bottom:14px;
+  border-bottom:1px solid var(--border);
+}}
+.status-pill {{
+  display:inline-flex; align-items:center; padding:4px 11px; border-radius:999px;
+  font-size:12px; font-weight:600;
+  background:var(--sky-bg); color:var(--cyan-deep); border:1px solid var(--sky-border);
+}}
+.status-pill.ok {{ background:var(--mint-bg); color:var(--mint-text); border-color:var(--mint-border); }}
+.status-pill.warn {{ background:var(--warn-bg); color:var(--warn-text); border-color:var(--warn-border); }}
+.status-pill.err {{ background:var(--err-bg); color:var(--err-text); border-color:var(--err-border); }}
+.kv {{
+  background:var(--surface-soft); border:1px solid var(--border); border-radius:13px;
+  padding:13px 15px; margin:12px 0; font-size:13.5px; line-height:1.75;
+  color:var(--text-2); overflow-wrap:anywhere; word-break:break-word;
+}}
+.kv code {{
+  color:var(--cyan-deep);
+  background:#eaf4fd; border:1px solid #d5e8fa;
+  padding:1px 6px; border-radius:6px;
+  font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+  font-size:12.5px; word-break:break-all;
+}}
+.notice {{
+  background:var(--warn-bg); border:1px solid var(--warn-border);
+  color:var(--warn-text); border-radius:12px;
+  padding:11px 14px; font-size:13px; line-height:1.6; margin:14px 0;
+}}
+.notice.info {{ background:var(--sky-bg); border-color:var(--sky-border); color:var(--sky-text); }}
+.notice.ok {{ background:var(--mint-bg); border-color:var(--mint-border); color:var(--mint-text); }}
+.notice.err {{ background:var(--err-bg); border-color:var(--err-border); color:var(--err-text); }}
+.field {{ margin-bottom:14px; }}
+.field label {{ display:block; font-size:13px; font-weight:600; color:var(--text-2); margin-bottom:6px; }}
+.field input {{
+  width:100%; padding:11px 13px; border-radius:12px;
+  border:1.5px solid var(--control-border);
+  background:var(--surface-soft); color:var(--text);
+  font-family:inherit; font-size:14.5px;
+}}
+.field input::placeholder {{ color:var(--muted); opacity:1; }}
+.field input:focus {{
+  outline:none; background:var(--surface);
+  border-color:var(--cyan-deep);
+  box-shadow:0 0 0 3px rgba(3,105,161,.15);
+}}
+.btn {{
+  width:100%; padding:13px 18px; border:1px solid transparent; border-radius:12px;
+  background:linear-gradient(135deg,var(--mint-btn) 0%,var(--mint-text) 100%);
+  color:#fff; font-family:inherit; font-size:15px; font-weight:700;
+  cursor:pointer;
+  box-shadow:0 10px 22px -10px rgba(4,120,87,.48);
+  transition:filter .16s ease,transform .14s ease,opacity .16s ease;
+}}
+.btn:hover:not(:disabled) {{ filter:brightness(1.04); transform:translateY(-1px); }}
+.btn:focus-visible {{ outline:2px solid var(--cyan-deep); outline-offset:2px; }}
+.btn:disabled {{ opacity:.5; cursor:not-allowed; box-shadow:none; transform:none; }}
+.btn.danger-soft {{
+  margin-top:10px;
+  background:var(--err-bg); color:var(--err-text);
+  border-color:var(--err-border); box-shadow:none;
+}}
+.btn.danger-soft:hover:not(:disabled) {{ background:#fee2e2; filter:none; }}
+.hidden {{ display:none !important; }}
+@media (max-width:520px) {{
+  body {{ padding:18px 12px 44px; }}
+  .hero h1 {{ font-size:21px; }}
+  .panel {{ padding:16px; border-radius:16px; }}
+  .amount-val {{ font-size:29px; }}
+}}
+@media (prefers-reduced-motion: reduce) {{
+  *, *::before, *::after {{ transition:none !important; }}
+  .btn:hover:not(:disabled) {{ transform:none; }}
+}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <h1>个人支付宝收款审核</h1>
+    <p>请先在支付宝核对到账金额与转账备注订单号，确认无误后再点击开通。</p>
+  </div>
+  <div class="panel">
+    <div id="stateBox" class="notice info" role="status">正在加载待核实订单…</div>
+    <div id="reviewBody" class="hidden">
+      <div class="order-heading">
+        <strong id="revTitle">待核实订单</strong>
+        <span id="revPill" class="status-pill">待核实</span>
+      </div>
+      <div class="amount-banner">
+        <span class="amount-label">请核对支付宝实收金额</span>
+        <span id="revAmount" class="amount-val">¥0.00</span>
+      </div>
+      <div id="revMeta" class="kv"></div>
+      <div id="revBuyerNoteBox" class="kv hidden">
+        <strong>买家付款说明（纯文本）：</strong>
+        <div id="revBuyerNote"></div>
+      </div>
+      <div id="actionSection" class="hidden">
+        <div class="notice">
+          核对提示：确认收款后将自动建户或即时入账。若短时间内存在多笔相同金额订单，建议填写下方支付宝交易单号以防重复核销。
+        </div>
+        <div class="field">
+          <label for="receiptRefInput">支付宝交易单号（选填，留空则按单号快捷核销）</label>
+          <input id="receiptRefInput" type="text" maxlength="80" autocomplete="off" spellcheck="false" placeholder="选填：粘贴支付宝交易单号">
+        </div>
+        <div class="field">
+          <label for="operatorNoteInput">核款备注（选填）</label>
+          <input id="operatorNoteInput" type="text" maxlength="120" autocomplete="off" spellcheck="false" placeholder="选填：记录核对说明">
+        </div>
+        <button id="approveBtn" class="btn" type="button">确认已收款并立即开通</button>
+        <button id="cancelBtn" class="btn danger-soft" type="button">未收到款 / 取消订单</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script nonce="{nonce}">
+(function() {{
+  'use strict';
+  // Kept STRICTLY in JS memory — NEVER persisted to storage or left in address bar.
+  let reviewToken = '';
+  let currentReview = null;
+  let busy = false;
+
+  const $ = (id) => document.getElementById(id);
+  const statusLabels = {{
+    pending_payment: '待审核收款',
+    paid_pending_provision: '已确认 · 正在自动开通',
+    provisioning: '正在创建独立容器',
+    completed: '已完成开通 / 到账',
+    expired: '订单已超时关闭',
+    cancelled: '订单已取消',
+    needs_review: '已记录收款 · 需终端核查',
+    paid_late_review: '超时到账 · 需终端核查',
+    failed: '开通失败',
+  }};
+
+  function setState(cls, text) {{
+    const box = $('stateBox');
+    if (!text) {{ box.className = 'notice hidden'; box.textContent = ''; return; }}
+    box.className = 'notice ' + cls;
+    box.textContent = text;
+  }}
+
+  function renderSummary(rev) {{
+    currentReview = rev;
+    $('reviewBody').classList.remove('hidden');
+    $('revTitle').textContent = rev.order_type === 'new_tenant' ? '新购独立助手' : '租户充值 / 续费';
+    $('revAmount').textContent = '¥' + rev.price_cny;
+
+    const pill = $('revPill');
+    pill.textContent = statusLabels[rev.status] || rev.status;
+    pill.className = 'status-pill';
+    if (rev.status === 'completed' || rev.status === 'paid_pending_provision') pill.classList.add('ok');
+    else if (['expired', 'cancelled', 'failed'].includes(rev.status)) pill.classList.add('err');
+    else if (['needs_review', 'paid_late_review'].includes(rev.status)) pill.classList.add('warn');
+
+    const meta = $('revMeta');
+    meta.textContent = '';
+    const addRow = (k, v) => {{
+      const row = document.createElement('div');
+      row.textContent = k + '：';
+      const code = document.createElement('code');
+      code.textContent = v;
+      row.appendChild(code);
+      meta.appendChild(row);
+    }};
+    addRow('订单号', rev.order_id);
+    addRow('套餐', rev.plan_name);
+    if (rev.target_tenant_id) addRow('续费租户 ID', rev.target_tenant_id);
+    if (rev.created_at) addRow('下单时间', rev.created_at);
+    if (rev.expires_at) addRow('截止时间', rev.expires_at);
+
+    if (rev.buyer_note) {{
+      $('revBuyerNote').textContent = rev.buyer_note;
+      $('revBuyerNoteBox').classList.remove('hidden');
+    }} else {{
+      $('revBuyerNote').textContent = '';
+      $('revBuyerNoteBox').classList.add('hidden');
+    }}
+
+    if (rev.actionable) {{
+      $('approveBtn').textContent = '确认已收到 ¥' + rev.price_cny + '，立即开通';
+      $('actionSection').classList.remove('hidden');
+    }} else {{
+      $('actionSection').classList.add('hidden');
+    }}
+  }}
+
+  async function init() {{
+    const m = window.location.pathname.match(/^\\/pay\\/review\\/(rv[0-9a-f]{{48}})$/);
+    if (!m) {{
+      setState('info', '未检测到审核凭证。请返回微信聊天记录，重新点击原收款核实链接打开本页。');
+      return;
+    }}
+    try {{
+      window.history.replaceState(null, '', '/pay/review');
+    }} catch (_e) {{
+      // Browsers without usable history APIs must discard the credential before inspection.
+      window.location.replace('/pay/review');
+      return;
+    }}
+    reviewToken = m[1];
+
+    try {{
+      const res = await fetch('/pay/api/review/inspect', {{
+        method: 'POST',
+        headers: {{ 'X-Review-Token': reviewToken, 'Content-Type': 'application/json' }},
+        body: '{{}}',
+        cache: 'no-store',
+      }});
+      const data = await res.json();
+      if (!res.ok || !data.ok || !data.review) {{
+        reviewToken = '';
+        throw new Error((data.error && data.error.message) || '审核链接无效或已关闭');
+      }}
+      renderSummary(data.review);
+      if (data.review.actionable) {{
+        setState('', '');
+      }} else {{
+        reviewToken = '';
+        setState('info', '该订单已处理完成（当前状态：' + (statusLabels[data.review.status] || data.review.status) + '），无需重复操作。');
+      }}
+    }} catch (e) {{
+      setState('err', e.message || '加载待核实订单失败');
+    }}
+  }}
+
+  async function submitAction(kind) {{
+    if (!reviewToken || !currentReview || busy) return;
+    busy = true;
+    $('approveBtn').disabled = true;
+    $('cancelBtn').disabled = true;
+    try {{
+      const url = kind === 'approve' ? '/pay/api/review/approve' : '/pay/api/review/cancel';
+      const payload = kind === 'approve'
+        ? {{
+            order_id: currentReview.order_id,
+            amount_cents: currentReview.price_cents,
+            receipt_ref: ($('receiptRefInput').value || '').trim(),
+            operator_note: ($('operatorNoteInput').value || '').trim(),
+          }}
+        : {{
+            order_id: currentReview.order_id,
+            reason: ($('operatorNoteInput').value || '').trim() || 'operator_cancelled_web',
+          }};
+      const res = await fetch(url, {{
+        method: 'POST',
+        headers: {{ 'X-Review-Token': reviewToken, 'Content-Type': 'application/json' }},
+        body: JSON.stringify(payload),
+        cache: 'no-store',
+      }});
+      const data = await res.json();
+      if (!res.ok || !data.ok) {{
+        throw new Error((data.error && data.error.message) || '操作失败');
+      }}
+      reviewToken = '';
+      if (data.review) renderSummary(data.review);
+      $('actionSection').classList.add('hidden');
+      if (data.outcome === 'completed') {{
+        setState('ok', '已确认收款！续费额度已即时到账生效。');
+      }} else if (data.outcome === 'paid_pending_provision') {{
+        setState('ok', '已确认收款！宿主机正在自动创建独立隔离容器（约 10–30 秒），买家页面将自动开放领取。');
+      }} else if (data.outcome === 'cancelled') {{
+        setState('info', '已取消该订单并释放预留名额。');
+      }} else {{
+        setState('warn', '已记录收款凭证，但订单进入人工核查状态（' + (statusLabels[data.outcome] || data.outcome) + '），请在终端核实后处理。');
+      }}
+    }} catch (e) {{
+      setState('err', e.message || '提交审核结果失败');
+      $('approveBtn').disabled = false;
+      $('cancelBtn').disabled = false;
+    }} finally {{
+      busy = false;
+    }}
+  }}
+
+  $('approveBtn').addEventListener('click', () => submitAction('approve'));
+  $('cancelBtn').addEventListener('click', () => submitAction('cancel'));
+  init();
 }})();
 </script>
 </body>
@@ -994,6 +1462,75 @@ class PayPortalApp:
         res = self.store.claim_activation(order_id, order_secret=order_secret)
         return 200, res
 
+    def handle_notify_paid(
+        self,
+        client_ip: str,
+        order_id: str,
+        order_secret: str,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        if not self._limiter.allow('notify_paid', client_ip, limit=12, window_s=600.0):
+            return 429, {'error': {'code': 'rate_limit_exceeded', 'message': '提交过于频繁，请稍后再试'}}
+        if not isinstance(payload, dict):
+            return 400, {'error': {'code': 'invalid_request', 'message': '请求体必须为 JSON 对象'}}
+        extra = set(payload) - {'buyer_note'}
+        if extra:
+            return 400, {'error': {'code': 'invalid_request', 'message': '请求包含不支持的字段'}}
+        res = self.store.request_manual_review(
+            order_id,
+            order_secret=order_secret,
+            buyer_note=payload.get('buyer_note', ''),
+        )
+        return 200, res
+
+    def handle_review_inspect(self, client_ip: str, review_token: str) -> tuple[int, dict[str, Any]]:
+        if not self._limiter.allow('review_inspect', client_ip, limit=30, window_s=600.0):
+            return 429, {'error': {'code': 'rate_limit_exceeded', 'message': '请求过于频繁，请稍后再试'}}
+        res = self.store.inspect_review_by_token(review_token)
+        return 200, res
+
+    def handle_review_approve(
+        self,
+        client_ip: str,
+        review_token: str,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        if not self._limiter.allow('review_action', client_ip, limit=20, window_s=600.0):
+            return 429, {'error': {'code': 'rate_limit_exceeded', 'message': '请求过于频繁，请稍后再试'}}
+        if not isinstance(payload, dict):
+            return 400, {'error': {'code': 'invalid_request', 'message': '请求体必须为 JSON 对象'}}
+        extra = set(payload) - {'order_id', 'amount_cents', 'receipt_ref', 'operator_note'}
+        if extra:
+            return 400, {'error': {'code': 'invalid_request', 'message': '请求包含不支持的字段'}}
+        res = self.store.approve_review_by_token(
+            review_token,
+            order_id=str(payload.get('order_id') or ''),
+            amount_cents=payload.get('amount_cents'),
+            receipt_ref=payload.get('receipt_ref', ''),
+            operator_note=payload.get('operator_note', ''),
+        )
+        return 200, res
+
+    def handle_review_cancel(
+        self,
+        client_ip: str,
+        review_token: str,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        if not self._limiter.allow('review_action', client_ip, limit=20, window_s=600.0):
+            return 429, {'error': {'code': 'rate_limit_exceeded', 'message': '请求过于频繁，请稍后再试'}}
+        if not isinstance(payload, dict):
+            return 400, {'error': {'code': 'invalid_request', 'message': '请求体必须为 JSON 对象'}}
+        extra = set(payload) - {'order_id', 'reason'}
+        if extra:
+            return 400, {'error': {'code': 'invalid_request', 'message': '请求包含不支持的字段'}}
+        res = self.store.cancel_review_by_token(
+            review_token,
+            order_id=str(payload.get('order_id') or ''),
+            reason=payload.get('reason', 'operator_cancelled_web'),
+        )
+        return 200, res
+
     def handle_alipay_notify(self, client_ip: str, raw_body: bytes) -> tuple[int, bytes]:
         """Verify RSA2 notify, commit confirmation atomically, and return plain-text `success` ONLY after commit."""
         if not self._limiter.allow('notify', client_ip, limit=180, window_s=60.0):
@@ -1036,13 +1573,21 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         return
 
-    def _send_security_headers(self, *, csp: str = "default-src 'none'; frame-ancestors 'none'") -> None:
+    def _send_security_headers(
+        self,
+        *,
+        csp: str = "default-src 'none'; frame-ancestors 'none'",
+    ) -> None:
         self.send_header('Cache-Control', 'no-store')
         self.send_header('Pragma', 'no-cache')
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('X-Frame-Options', 'DENY')
         self.send_header('Content-Security-Policy', csp)
+        # Apply to early HTTP errors as well as successful review responses.
+        path = getattr(self, 'path', '').partition('?')[0]
+        if path in ('/pay/review', '/pay/api/review') or path.startswith(('/pay/review/', '/pay/api/review/')):
+            self.send_header('X-Robots-Tag', 'noindex, nofollow')
 
     def _send_json(self, status: int, body: dict[str, Any]) -> None:
         raw = json.dumps(body, ensure_ascii=False).encode('utf-8')
@@ -1052,9 +1597,17 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(raw)))
         self.send_header('Connection', 'close')
         self.end_headers()
-        self.wfile.write(raw)
+        if self.command != 'HEAD':
+            self.wfile.write(raw)
 
-    def _send_bytes(self, status: int, content_type: str, data: bytes, *, csp: str = "default-src 'none'; frame-ancestors 'none'") -> None:
+    def _send_bytes(
+        self,
+        status: int,
+        content_type: str,
+        data: bytes,
+        *,
+        csp: str = "default-src 'none'; frame-ancestors 'none'",
+    ) -> None:
         self.send_response(status)
         self.send_header('Content-Type', content_type)
         self._send_security_headers(csp=csp)
@@ -1091,16 +1644,24 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
         # Pre-body strict route + method allowlist (NEVER expose /v1/* on 8791!).
         if self.command == 'GET':
             allowed = (
-                raw_path in ('/health', '/pay', '/pay/', '/pay/api/catalog')
+                raw_path in ('/health', '/pay', '/pay/', '/pay/api/catalog', '/pay/review', '/pay/review/')
                 or ORDER_STATUS_PATH_RE.fullmatch(raw_path) is not None
+                or REVIEW_PAGE_PATH_RE.fullmatch(raw_path) is not None
             )
             if not allowed:
                 self._send_json(404, {'error': {'code': 'not_found', 'message': '接口不存在'}})
                 return False
         elif self.command == 'POST':
             allowed = (
-                raw_path in ('/pay/api/orders', '/pay/alipay/notify')
+                raw_path in (
+                    '/pay/api/orders',
+                    '/pay/alipay/notify',
+                    '/pay/api/review/inspect',
+                    '/pay/api/review/approve',
+                    '/pay/api/review/cancel',
+                )
                 or ORDER_CLAIM_PATH_RE.fullmatch(raw_path) is not None
+                or ORDER_NOTIFY_PAID_PATH_RE.fullmatch(raw_path) is not None
             )
             if not allowed:
                 self._send_json(404, {'error': {'code': 'not_found', 'message': '接口不存在'}})
@@ -1138,6 +1699,15 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
                 f"img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
             )
             self._send_bytes(200, 'text/html; charset=utf-8', _render_pay_html(nonce), csp=csp)
+            return
+
+        if path in ('/pay/review', '/pay/review/') or REVIEW_PAGE_PATH_RE.fullmatch(path) is not None:
+            nonce = secrets.token_urlsafe(18)
+            csp = (
+                f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
+                f"img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+            )
+            self._send_bytes(200, 'text/html; charset=utf-8', _render_review_html(nonce), csp=csp)
             return
 
         if path == '/pay/api/catalog':
@@ -1208,7 +1778,7 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
         if path == '/pay/api/orders':
             try:
                 payload = json.loads(raw.decode('utf-8')) if raw else {}
-            except (UnicodeDecodeError, ValueError):
+            except (ValueError, RecursionError):
                 self._send_json(400, {'error': {'code': 'invalid_json', 'message': 'JSON 格式无效'}})
                 return
             try:
@@ -1233,6 +1803,57 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
             except (PaymentError, BillingError) as exc:
                 st = getattr(exc, 'status', 400)
                 code = getattr(exc, 'code', 'claim_error')
+                self._send_json(st, {'error': {'code': code, 'message': str(exc)}})
+                return
+            self._send_json(status, body)
+            return
+
+        m_paid = ORDER_NOTIFY_PAID_PATH_RE.fullmatch(path)
+        if m_paid:
+            try:
+                secret = _single_header(self.headers, 'X-Order-Secret', '') or ''
+            except ValueError as exc:
+                self._send_json(400, {'error': {'code': 'invalid_header', 'message': str(exc)}})
+                return
+            try:
+                payload = json.loads(raw.decode('utf-8')) if raw else {}
+            except (ValueError, RecursionError):
+                self._send_json(400, {'error': {'code': 'invalid_json', 'message': 'JSON 格式无效'}})
+                return
+            try:
+                status, body = app.handle_notify_paid(client_ip, m_paid.group(1), secret, payload)
+            except (PaymentError, BillingError) as exc:
+                st = getattr(exc, 'status', 400)
+                code = getattr(exc, 'code', 'notify_paid_error')
+                self._send_json(st, {'error': {'code': code, 'message': str(exc)}})
+                return
+            self._send_json(status, body)
+            return
+
+        if path in ('/pay/api/review/inspect', '/pay/api/review/approve', '/pay/api/review/cancel'):
+            try:
+                rtok = _single_header(self.headers, 'X-Review-Token', '') or ''
+            except ValueError as exc:
+                self._send_json(400, {'error': {'code': 'invalid_header', 'message': str(exc)}})
+                return
+            try:
+                payload = json.loads(raw.decode('utf-8')) if raw else {}
+            except (ValueError, RecursionError):
+                self._send_json(400, {'error': {'code': 'invalid_json', 'message': 'JSON 格式无效'}})
+                return
+            try:
+                if path == '/pay/api/review/inspect':
+                    if not isinstance(payload, dict) or payload:
+                        self._send_json(400, {'error': {'code': 'invalid_request', 'message': '查询请求不需要额外字段'}})
+                        return
+                    status, body = app.handle_review_inspect(client_ip, rtok)
+                elif path == '/pay/api/review/approve':
+                    status, body = app.handle_review_approve(client_ip, rtok, payload)
+                else:
+                    status, body = app.handle_review_cancel(client_ip, rtok, payload)
+            except (PaymentError, BillingError) as exc:
+                st = getattr(exc, 'status', 400)
+                code = getattr(exc, 'code', 'review_error')
                 self._send_json(st, {'error': {'code': code, 'message': str(exc)}})
                 return
             self._send_json(status, body)

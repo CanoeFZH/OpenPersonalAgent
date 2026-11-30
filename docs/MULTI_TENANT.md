@@ -172,3 +172,14 @@ python3 ops/tenants.py pay orders
 python3 ops/tenants.py pay approve <ORDER_ID> --receipt-ref <TRANSFER_REF> --amount-cny 19.90 --note "verified"
 python3 ops/tenants.py pay reconcile
 ```
+
+### Personal QR (`manual_qr`) WeChat One-Tap Review Workflow
+
+When `manual_qr` mode is active and the owner's personal WeChat is linked on the host backend:
+
+1. **Buyer trigger**: After scanning and paying, the buyer taps **「我已完成付款，通知管理员核款」** on `/pay` (`POST /pay/api/orders/<order_id>/notify-paid` with `X-Order-Secret` and optional 80-char single-line note). Opening the QR, polling, and official Alipay modes never trigger owner alerts.
+2. **Host dispatch (zero cross-container trust break)**: `pa-tenant-provisioner.service` (`provision-loop`) claims due review requests with expiring leases, validates the canonical HTTPS domain, and sends a fixed-template WeChat notification (containing **zero untrusted buyer text/URLs** and **exactly one** `https://<domain>/pay/review/rv...` link) through the verified owner backend container's genuine loopback `POST /api/admin/system-notifications` endpoint. `/api/admin/*` is blocked at both static and generated Caddy ingress and rejected for non-loopback, tenant, or non-admin callers.
+3. **One-tap mobile confirmation (`/pay/review/<token>`)**: `GET /pay/review/<token>` returns a static CSP-protected HTML shell (`Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex, nofollow`, zero order data in HTML). JS immediately scrubs the URL path via `history.replaceState` before read-only `POST /pay/api/review/inspect`.
+   - **Receipt policy**: Entering the real Alipay serial preserves cross-order duplicate-serial protection; leaving it blank for one-tap approval records a synthetic `wx-one-tap-<order_id>` reference tagged `[wx-one-tap]` in `operator_note` (recommended to enter the real serial whenever multiple equal-price orders are pending).
+   - **Single-use & atomic**: Approving or cancelling runs in a single `BEGIN IMMEDIATE` transaction (post-lock clock, exact `order_id` and integer fen check before any receipt write). CLI approval/cancellation or order expiry immediately closes the review link.
+4. **Coordinated rollout**: Upgrade the owner backend (`ops/cloud_update.py publish`), rebuild/pin `pa-billing-gateway` via `tenants.py billing init --image personal-agent:local` + `tenants.py apply`, and restart `pa-tenant-provisioner.service` so the host daemon runs the updated dispatcher.

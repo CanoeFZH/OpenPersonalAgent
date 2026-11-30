@@ -17,6 +17,7 @@ _REDACT_PATTERNS = (
     (re.compile(r'\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}\b'), '[REDACTED_API_KEY]'),
     (re.compile(r'\bAIza[0-9A-Za-z_-]{24,}\b'), '[REDACTED_GOOGLE_KEY]'),
     (re.compile(r'\bAKIA[0-9A-Z]{16}\b'), '[REDACTED_AWS_KEY]'),
+    (re.compile(r'rv[0-9a-f]{48}'), '[REDACTED_REVIEW_TOKEN]'),
     (re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----'), '[REDACTED_PRIVATE_KEY]'),
     (re.compile(r'(?i)(token|secret|password|api[_-]?key)\s*[:=]\s*["\']?[A-Za-z0-9._-]{12,}["\']?'), r'\1=[REDACTED]'),
     (re.compile(r'\[([^\]]+)\]\(file://[^)]+\)'), r'\1'),

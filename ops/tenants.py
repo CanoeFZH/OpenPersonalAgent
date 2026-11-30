@@ -147,6 +147,7 @@ TENANT_BLOCKED_PATHS = (
     '/api/messages', '/api/wechat', '/api/wechat/*',
     '/api/outbox', '/api/outbox/*',
     '/api/v1/im', '/api/v1/im/*',
+    '/api/admin', '/api/admin/*',
 )
 
 OWNER_BLOCKED_PATHS = (
@@ -155,7 +156,14 @@ OWNER_BLOCKED_PATHS = (
     '/api/feature-runner', '/api/feature-runner/*',
     '/api/moa-runner', '/api/moa-runner/*',
     '/api/feature-coordinator', '/api/feature-coordinator/*',
+    '/api/admin', '/api/admin/*',
 )
+
+REVIEW_TOKEN_REDACT_RE = re.compile(r'rv[0-9a-f]{48}')
+
+
+def _redact_review_tokens(text: Any) -> str:
+    return REVIEW_TOKEN_REDACT_RE.sub('[REDACTED_REVIEW_TOKEN]', str(text or ''))
 
 
 class TenantError(RuntimeError):
@@ -2054,19 +2062,23 @@ def _run_billing_cli(
         identity: dict[str, Any] = {}
         if os.geteuid() == 0:
             identity = {'user': uid, 'group': gid, 'extra_groups': []}
-        proc = subprocess.run(
-            [sys.executable, '-I', str(REPO_ROOT / 'server' / 'billing_gateway.py'),
-             '--billing-dir', str(bdir.resolve()), *cli_args],
-            cwd=str(REPO_ROOT),
-            env={'PATH': os.defpath, 'PYTHONIOENCODING': 'utf-8'},
-            input=input_text,
-            capture_output=True,
-            text=True,
-            timeout=30.0,
-            **identity,
-        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, '-I', str(REPO_ROOT / 'server' / 'billing_gateway.py'),
+                 '--billing-dir', str(bdir.resolve()), *cli_args],
+                cwd=str(REPO_ROOT),
+                env={'PATH': os.defpath, 'PYTHONIOENCODING': 'utf-8'},
+                input=input_text,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                **identity,
+            )
+        except subprocess.TimeoutExpired:
+            raise TenantError('计费命令执行超时') from None
         if proc.returncode != 0:
-            raise TenantError(f'计费命令执行失败（exit={proc.returncode}）：{(proc.stderr or proc.stdout).strip()[:300]}')
+            safe_detail = _redact_review_tokens((proc.stderr or proc.stdout).strip())[:300]
+            raise TenantError(f'计费命令执行失败（exit={proc.returncode}）：{safe_detail}')
         return parse_strict_json(proc.stdout.encode('utf-8'), 'billing_gateway 输出')
 
     cmd = _docker_cmd(docker_bin) + [
@@ -2083,7 +2095,10 @@ def _run_billing_cli(
             '--billing-dir', '/data/billing',
             *cli_args,
         ]
-    proc = _run_cmd(cmd, check=False, input_text=input_text, timeout=timeout)
+    try:
+        proc = _run_cmd(cmd, check=False, input_text=input_text, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise TenantError('计费命令执行超时') from None
     if proc.returncode != 0:
         raise TenantError(f'计费命令执行失败（exit={proc.returncode}）')
     return parse_strict_json(proc.stdout.encode('utf-8'), 'billing_gateway 输出')
@@ -5315,6 +5330,290 @@ def provision_one_pending_order(
         raise
 
 
+def _resolve_verified_owner_backend_cid(
+    owner_state_dir: Path,
+    *,
+    docker_bin: str = 'docker',
+    container_name: str = 'personal-agent-backend-1',
+) -> str:
+    """Resolve and strictly verify the running owner backend container before in-namespace loopback IPC."""
+    owner_rt = _resolve_owner_runtime_dir(owner_state_dir)
+    if owner_rt is None or not owner_rt.is_dir():
+        raise TenantError('主实例 runtime 状态目录不存在，无法发送微信核款提醒')
+    # Verify host admin.token file exists and is private 0600 (read inside container at runtime, never argv).
+    read_regular_file_bounded(owner_rt / 'admin.token', max_bytes=4096, label='主实例 admin.token', mode=0o600)
+    proc = _run_cmd(
+        _docker_cmd(docker_bin) + ['inspect', '--type', 'container', container_name],
+        check=False,
+        timeout=15.0,
+    )
+    if proc.returncode != 0:
+        raise TenantError(f'无法定位主实例后端容器：{container_name}')
+    try:
+        items = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise TenantError('主实例后端容器 inspect 输出无效') from exc
+    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+        raise TenantError('主实例后端容器 inspect 结果异常')
+    info = items[0]
+    cid = str(info.get('Id') or '')
+    labels = ((info.get('Config') or {}).get('Labels')) or {}
+    mounts = info.get('Mounts') or []
+    rt_mount = next((m for m in mounts if isinstance(m, dict) and m.get('Destination') == '/data/runtime'), None)
+    expected_src = str(owner_rt.resolve())
+    if not (
+        HEX64_RE.fullmatch(cid)
+        and (info.get('State') or {}).get('Running') is True
+        and labels.get('com.docker.compose.project') == 'personal-agent'
+        and labels.get('com.docker.compose.service') == 'backend'
+        and isinstance(rt_mount, dict)
+        and rt_mount.get('Type') == 'bind'
+        and rt_mount.get('RW') is True
+        and str(rt_mount.get('Source') or '') == expected_src
+    ):
+        raise TenantError('运行中的主实例后端容器与预期 Compose 身份或 runtime 挂载不符，拒绝发送通知')
+    return cid
+
+
+# Executed inside the verified owner container. HTTPConnection connects directly to
+# this socket and does not consult proxy settings or follow HTTP redirects.
+_OWNER_REVIEW_HELPER = r"""
+import http.client
+import json
+import re
+import sys
+
+def deliver():
+    payload = sys.stdin.buffer.read(8193)
+    with open("/data/runtime/admin.token", "rb") as token_file:
+        raw_token = token_file.read(4097)
+    if len(payload) > 8192 or len(raw_token) > 4096:
+        raise ValueError()
+    token = raw_token.decode("ascii").strip()
+    if len(token) < 32 or not all(33 <= ord(c) <= 126 for c in token):
+        raise ValueError()
+    conn = http.client.HTTPConnection("127.0.0.1", 8765, timeout=8)
+    try:
+        conn.request("POST", "/api/admin/system-notifications", body=payload,
+                     headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        resp = conn.getresponse()
+        raw = resp.read(8193)
+        if len(raw) > 8192:
+            raise ValueError()
+        if resp.status != 200:
+            code = "http_" + str(resp.status)
+            if resp.status == 409:
+                error = (json.loads(raw).get("error") or {}).get("code")
+                if error in ("wechat_unlinked", "dedupe_conflict"):
+                    code = error
+            return {"ok": False, "error_code": code}
+        body = json.loads(raw)
+        nid = body.get("notification_id")
+        status = body.get("status")
+        if body.get("ok") is not True or not isinstance(nid, str) or not re.fullmatch(r"sn-[a-f0-9]{32}", nid):
+            raise ValueError()
+        if status in ("failed", "blocked", "uncertain"):
+            return {"ok": False, "error_code": "owner_notification_" + status}
+        if status not in ("queued", "sent"):
+            raise ValueError()
+        return {"ok": True, "notification_id": nid, "status": status, "replayed": body.get("replayed") is True}
+    finally:
+        conn.close()
+
+try:
+    result = deliver()
+except Exception:
+    result = {"ok": False, "error_code": "loopback_io_error"}
+print(json.dumps(result))
+sys.exit(0 if result["ok"] else 2)
+"""
+
+
+def _send_owner_review_notification(
+    owner_state_dir: Path | None,
+    *,
+    order_id: str,
+    text: str,
+    docker_bin: str = 'docker',
+    offline_sender: Any = None,
+) -> dict[str, Any]:
+    """Deliver a manual-review alert to the verified owner backend over genuine container loopback."""
+    if callable(offline_sender):
+        res = offline_sender(order_id=order_id, text=text)
+        if not isinstance(res, dict) or not res.get('ok'):
+            err = _redact_review_tokens((res or {}).get('error') if isinstance(res, dict) else 'sender_failed')
+            raise TenantError(err or 'sender_failed')
+        return res
+    if owner_state_dir is None:
+        raise TenantError('未配置 --owner-state-dir，无法向主实例微信推送核款提醒')
+    payload = json.dumps({'source_type': 'payment_review', 'source_id': order_id, 'text': text}, ensure_ascii=False)
+    try:
+        cid = _resolve_verified_owner_backend_cid(owner_state_dir, docker_bin=docker_bin)
+        proc = _run_cmd(
+            _docker_cmd(docker_bin) + ['exec', '-i', cid, 'python', '-I', '-c', _OWNER_REVIEW_HELPER],
+            check=False, input_text=payload, timeout=20.0,
+        )
+    except subprocess.TimeoutExpired:
+        raise TenantError('owner_notify_timeout') from None
+    try:
+        out = json.loads(proc.stdout or '{}')
+    except ValueError:
+        out = {}
+    if proc.returncode != 0:
+        code = out.get('error_code') if isinstance(out, dict) else None
+        if isinstance(code, str) and re.fullmatch(
+            r'http_[1-5][0-9]{2}|wechat_unlinked|dedupe_conflict|loopback_io_error|owner_notification_(?:blocked|failed|uncertain)', code,
+        ):
+            raise TenantError(code)
+        raise TenantError(f'owner_notify_exec_exit_{proc.returncode}')
+    if not isinstance(out, dict) or out.get('ok') is not True or out.get('status') not in ('queued', 'sent'):
+        raise TenantError('owner_notify_rejected')
+    nid = out.get('notification_id')
+    if not isinstance(nid, str) or not re.fullmatch(r'sn-[0-9a-f]{32}', nid):
+        raise TenantError('owner_notify_rejected')
+    return {'ok': True, 'notification_id': nid, 'status': out['status'], 'replayed': out.get('replayed') is True}
+
+
+def _format_manual_review_wechat_text(notif: dict[str, Any], *, canonical_domain: str) -> str:
+    """Build fixed-template owner WeChat message with ZERO untrusted buyer text and EXACTLY ONE review link."""
+    dom = validate_domain(canonical_domain)
+    oid = str(notif['order_id']).strip()
+    token = str(notif['review_token']).strip()
+    if not re.fullmatch(r'rv[0-9a-f]{48}', token):
+        raise TenantError('review_token_format_invalid')
+    otype = str(notif.get('order_type') or '')
+    tid = str(notif.get('target_tenant_id') or '').strip()
+    type_line = f'已有租户续费（租户 {tid}）' if otype == 'topup' and tid else '新购独立助手'
+    plan_name = str(notif.get('plan_name') or '').replace('\r', ' ').replace('\n', ' ').strip()[:60]
+    # Names may be operator-configured URLs. Keep clickable addresses out of the description.
+    if any(not (c.isalnum() or c in ' -_（）()') for c in plan_name):
+        plan_name = '请在核实页查看'
+    price_cny = str(notif.get('price_cny') or '').strip()
+    exp_raw = str(notif.get('expires_at') or '').strip()
+    exp_display = exp_raw
+    try:
+        dt = datetime.fromisoformat(exp_raw.replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        bj = dt.astimezone(timezone(timedelta(hours=8)))
+        exp_display = bj.strftime('%Y-%m-%d %H:%M:%S') + '（北京时间）'
+    except ValueError:
+        pass
+    lines = [
+        '个人支付宝收款待核实',
+        f'订单号：{oid}',
+        f'类型：{type_line}',
+        f'套餐：{plan_name}',
+        f'应付金额：¥{price_cny}',
+    ]
+    if notif.get('has_buyer_note'):
+        lines.append('买家备注：已填写（请在核实页查看纯文本说明）')
+    lines.extend([
+        f'截止时间：{exp_display}',
+        '',
+        '请先在支付宝核对到账金额与备注订单号，再点此一键确认：',
+        f'https://{dom}/pay/review/{token}',
+    ])
+    return '\n'.join(lines)
+
+
+def dispatch_pending_review_notifications(
+    tenants_root: Path,
+    *,
+    owner_state_dir: Path | None = None,
+    worker_id: str | None = None,
+    max_batch: int = 5,
+    offline: bool = False,
+    docker_bin: str = 'docker',
+    offline_sender: Any = None,
+) -> dict[str, Any]:
+    """Host-side bounded dispatcher that queues pending manual_qr review alerts to the owner's WeChat outbox."""
+    if offline and not callable(offline_sender):
+        return {'ok': True, 'dispatched': 0, 'failed': 0, 'skipped': 'offline_sender_unavailable'}
+    wid = str(worker_id or f'prov-{os.getpid()}').strip()
+    batch_lim = max(1, min(20, int(max_batch)))
+    with tenants_lock(tenants_root) as root:
+        reg = load_registry(root)
+        bcfg = reg.get('billing') or {}
+        if not (bcfg.get('enabled') and bcfg.get('pay_enabled') and bcfg.get('pay_mode') == 'manual_qr'):
+            return {'ok': True, 'dispatched': 0, 'failed': 0}
+        bdir = billing_state_dir(root)
+        applied = load_applied(root)
+        applied_domain = str(applied.get('domain') or '').strip()
+        cfg_domain = str(bcfg.get('pay_public_domain') or '').strip()
+
+    dispatched = 0
+    failed = 0
+    for _ in range(batch_lim):
+        claim = _run_billing_cli(
+            bdir,
+            ['pay-claim-review-notify', '--worker-id', wid, '--lease-seconds', '60'],
+            uid=bcfg['uid'], gid=bcfg['gid'], image=bcfg['image'],
+            offline=offline, docker_bin=docker_bin,
+        )
+        if not claim.get('claimed'):
+            if claim.get('error') in ('seal_key_mismatch', 'lease_expired'):
+                failed += 1
+                print(f"人工核款提醒领取失败：{claim['error']}", file=sys.stderr, flush=True)
+                continue
+            break
+        notif = claim['notification']
+        oid = str(notif['order_id'])
+        lease_gen = int(notif['lease_gen'])
+        attempts = int(notif.get('attempts') or 1)
+        try:
+            # The registry is authoritative even before the first successful apply.
+            if (notif.get('public_domain') != cfg_domain
+                    or (applied_domain and validate_domain(applied_domain) != cfg_domain)):
+                raise TenantError('domain_mismatch')
+            msg_text = _format_manual_review_wechat_text(notif, canonical_domain=cfg_domain)
+            send_res = _send_owner_review_notification(
+                owner_state_dir,
+                order_id=oid,
+                text=msg_text,
+                docker_bin=docker_bin,
+                offline_sender=offline_sender,
+            )
+            _run_billing_cli(
+                bdir,
+                [
+                    'pay-ack-review-notify', oid,
+                    '--worker-id', wid,
+                    '--lease-gen', str(lease_gen),
+                    '--outcome', 'queued',
+                    '--owner-notification-id', str(send_res.get('notification_id') or ''),
+                ],
+                uid=bcfg['uid'], gid=bcfg['gid'], image=bcfg['image'],
+                offline=offline, docker_bin=docker_bin,
+            )
+            dispatched += 1
+        except (TenantError, OSError, ValueError) as exc:
+            failed += 1
+            safe_err = _redact_review_tokens(str(exc))[:180]
+            non_retryable = safe_err in (
+                'domain_mismatch', 'dedupe_conflict', 'review_token_format_invalid',
+                'owner_notification_blocked', 'owner_notification_failed', 'owner_notification_uncertain',
+            )
+            delay = 0 if non_retryable else min(120, 10 * (2 ** max(0, attempts - 1)))
+            try:
+                _run_billing_cli(
+                    bdir,
+                    [
+                        'pay-ack-review-notify', oid,
+                        '--worker-id', wid,
+                        '--lease-gen', str(lease_gen),
+                        '--outcome', 'failed',
+                        '--error', safe_err,
+                        '--retry-delay-seconds', str(delay),
+                    ],
+                    uid=bcfg['uid'], gid=bcfg['gid'], image=bcfg['image'],
+                    offline=offline, docker_bin=docker_bin,
+                )
+            except TenantError:
+                pass
+    return {'ok': True, 'dispatched': dispatched, 'failed': failed}
+
+
 def provision_loop(
     tenants_root: Path,
     *,
@@ -5322,23 +5621,46 @@ def provision_loop(
     max_iterations: int | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Host-side provisioning daemon loop: keeps capacity heartbeat fresh and provisions paid orders."""
+    """Host-side provisioning daemon loop: keeps capacity heartbeat fresh, dispatches review alerts & provisions paid orders."""
     interval = max(1.0, min(60.0, float(interval_seconds)))
     iterations = 0
     provisioned_count = 0
+    dispatched_reviews = 0
+    failed_reviews = 0
+    review_kwargs = {
+        k: kwargs[k]
+        for k in ('owner_state_dir', 'worker_id', 'offline', 'docker_bin', 'offline_sender')
+        if k in kwargs
+    }
+    prov_kwargs = {k: v for k, v in kwargs.items() if k != 'offline_sender'}
     while max_iterations is None or iterations < max_iterations:
         iterations += 1
+        did_provision = False
         try:
-            res = provision_one_pending_order(tenants_root, **kwargs)
+            res = provision_one_pending_order(tenants_root, **prov_kwargs)
             if res.get('provisioned'):
                 provisioned_count += 1
-                continue
+                did_provision = True
         except (TenantError, OSError) as exc:
-            print(f'自动开通巡检异常：{exc}', file=sys.stderr, flush=True)
+            print(f'自动开通巡检异常：{_redact_review_tokens(exc)}', file=sys.stderr, flush=True)
+        try:
+            rev_res = dispatch_pending_review_notifications(tenants_root, **review_kwargs)
+            dispatched_reviews += int(rev_res.get('dispatched') or 0)
+            failed_reviews += int(rev_res.get('failed') or 0)
+        except (TenantError, OSError) as exc:
+            print(f'人工核款提醒巡检异常：{_redact_review_tokens(exc)}', file=sys.stderr, flush=True)
+        if did_provision and (max_iterations is None or iterations < max_iterations):
+            continue
         if max_iterations is not None and iterations >= max_iterations:
             break
         time.sleep(interval)
-    return {'ok': True, 'iterations': iterations, 'provisioned_count': provisioned_count}
+    return {
+        'ok': True,
+        'iterations': iterations,
+        'provisioned_count': provisioned_count,
+        'dispatched_reviews': dispatched_reviews,
+        'failed_reviews': failed_reviews,
+    }
 
 
 def list_tenants_summary(tenants_root: Path) -> dict[str, Any]:
@@ -6033,5 +6355,5 @@ if __name__ == '__main__':
     try:
         sys.exit(main())
     except (TenantError, OSError, ValueError) as exc:
-        print(f'多租户操作失败：{exc}', file=sys.stderr)
+        print(f'多租户操作失败：{_redact_review_tokens(exc)}', file=sys.stderr)
         sys.exit(1)

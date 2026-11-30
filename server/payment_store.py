@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import hashlib
 import hmac
 import json
 import os
@@ -27,6 +28,7 @@ import secrets
 import sqlite3
 import sys
 from typing import Any
+import unicodedata
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -53,6 +55,7 @@ from server.billing_gateway import (
     _read_private_json,
     microcredits_to_amount,
     parse_utc_iso,
+    redact_review_tokens,
     sha256_text,
     utc_now,
     utc_now_iso,
@@ -63,6 +66,7 @@ from server.billing_gateway import (
 
 PLAN_ID_RE = re.compile(r'^[a-z0-9][a-z0-9-]{1,31}$')
 WORKER_ID_RE = re.compile(r'^[A-Za-z0-9._:-]{3,64}$')
+REVIEW_TOKEN_RE = re.compile(r'^rv[0-9a-f]{48}$')
 VALID_ORDER_TYPES = frozenset({'new_tenant', 'topup'})
 SALEABLE_GRANT_PRESETS = frozenset({'chat', 'assistant', 'full'})
 
@@ -73,6 +77,28 @@ DEFAULT_HEARTBEAT_MAX_AGE_SECONDS = 180
 DEFAULT_MAX_PENDING_PER_IP = 3
 DEFAULT_MAX_ORDERS_PER_IP_10M = 6
 DEFAULT_MAX_GLOBAL_PENDING = 30
+MAX_BUYER_NOTE_CHARS = 80
+MAX_REVIEW_NOTIFY_ATTEMPTS = 5
+
+
+def _derive_review_token(seal_key: bytes, *, order_id: str, salt: str) -> str:
+    """Derive canonical lowercase alphanumeric review token (WeChat auto-link safe, deterministic across retries)."""
+    msg = f'pay_review:v1:{order_id}:{salt}'.encode('utf-8')
+    digest = hmac.new(seal_key, msg, hashlib.sha256).hexdigest()[:48]
+    return f'rv{digest}'
+
+
+def _sanitize_single_line_text(raw: Any, *, field_name: str, max_chars: int) -> str:
+    if raw is None:
+        return ''
+    if not isinstance(raw, str):
+        raise PaymentError(f'{field_name} 必须为字符串', status=400, code='invalid_field')
+    if any(unicodedata.category(c) in ('Cc', 'Cs', 'Zl', 'Zp') for c in raw):
+        raise PaymentError(f'{field_name} 包含无效字符或换行', status=400, code='invalid_field')
+    val = raw.strip()
+    if len(val) > max_chars:
+        raise PaymentError(f'{field_name} 长度不能超过 {max_chars} 个字符', status=400, code='field_too_long')
+    return val
 
 DEFAULT_PLANS: tuple[dict[str, Any], ...] = (
     {
@@ -331,18 +357,28 @@ def ensure_claim_seal_key(billing_dir: Path, *, clock=utc_now) -> tuple[int, byt
     # Serialize the first publication across independent CLI and gateway processes.
     with closing(BillingStore(bdir)._connect()) as conn, conn:
         conn.execute('BEGIN IMMEDIATE')
-        if key_path.exists():
-            return load_claim_seal_key(bdir)
-        if conn.execute("SELECT 1 FROM payment_orders WHERE activation_ciphertext_b64 != '' LIMIT 1").fetchone():
-            raise PaymentError('未领取凭据的密封密钥缺失，请恢复原密钥或先吊销旧领取件')
-        raw_key = secrets.token_bytes(32)
-        doc = {
-            'version': 1,
-            'key_b64': base64.b64encode(raw_key).decode('ascii'),
-            'created_at': utc_now_iso(clock()),
-        }
-        _atomic_write_private(key_path, json.dumps(doc, indent=2) + '\n', mode=0o600)
-        return 1, raw_key
+        return _ensure_claim_seal_key_conn(conn, bdir, clock=clock)
+
+
+def _ensure_claim_seal_key_conn(conn: sqlite3.Connection, bdir: Path, *, clock) -> tuple[int, bytes]:
+    """Load or publish the key while the caller holds the ledger's write transaction."""
+    key_path = bdir / 'claim_seal.key'
+    if key_path.exists():
+        return load_claim_seal_key(bdir)
+    if conn.execute("SELECT 1 FROM payment_orders WHERE activation_ciphertext_b64 != '' LIMIT 1").fetchone():
+        raise PaymentError('未领取凭据的密封密钥缺失，请恢复原密钥或先吊销旧领取件')
+    if conn.execute(
+        "SELECT 1 FROM payment_review_requests WHERE review_token_hash != '' AND review_token_consumed_at = '' LIMIT 1"
+    ).fetchone():
+        raise PaymentError('待审核订单的密封密钥缺失，请恢复原密钥后再操作')
+    raw_key = secrets.token_bytes(32)
+    doc = {
+        'version': 1,
+        'key_b64': base64.b64encode(raw_key).decode('ascii'),
+        'created_at': utc_now_iso(clock()),
+    }
+    _atomic_write_private(key_path, json.dumps(doc, indent=2) + '\n', mode=0o600)
+    return 1, raw_key
 
 
 def load_claim_seal_key(billing_dir: Path) -> tuple[int, bytes]:
@@ -486,8 +522,27 @@ class PaymentStore:
         self.max_orders_per_ip_10m = max(1, int(max_orders_per_ip_10m))
         self.max_global_pending = max(1, int(max_global_pending))
 
+    def _close_review_request_conn(
+        self,
+        conn: sqlite3.Connection,
+        order_id: str,
+        *,
+        decision: str,
+        now_s: str,
+    ) -> None:
+        conn.execute(
+            '''UPDATE payment_review_requests
+               SET review_token_consumed_at = CASE WHEN review_token_consumed_at = '' THEN ? ELSE review_token_consumed_at END,
+                   review_decision = CASE WHEN review_decision = '' THEN ? ELSE review_decision END,
+                   notify_lease_worker_id = '',
+                   notify_lease_until = '',
+                   updated_at = ?
+               WHERE order_id = ?''',
+            (now_s, decision, now_s, order_id),
+        )
+
     def _reap_expired_conn(self, conn: sqlite3.Connection, now_s: str) -> dict[str, int]:
-        """Expire stale pending orders, manual create reservations, and unclaimed activation ciphertexts."""
+        """Expire stale pending orders, manual create reservations, review tokens, and unclaimed activations."""
         expired_orders = conn.execute(
             "SELECT order_id FROM payment_orders WHERE status='pending_payment' AND expires_at <= ?",
             (now_s,),
@@ -502,6 +557,19 @@ class PaymentStore:
                 "UPDATE capacity_reservations SET status='expired', updated_at=? WHERE slot_key=? AND status='reserved'",
                 (now_s, oid),
             )
+            self._close_review_request_conn(conn, oid, decision='expired', now_s=now_s)
+        conn.execute(
+            '''UPDATE payment_review_requests
+               SET review_token_consumed_at = ?,
+                   review_decision = CASE WHEN review_decision = '' THEN 'expired' ELSE review_decision END,
+                   notify_lease_worker_id = '',
+                   notify_lease_until = '',
+                   updated_at = ?
+               WHERE review_token_consumed_at = ''
+                 AND review_token_expires_at != ''
+                 AND review_token_expires_at <= ?''',
+            (now_s, now_s, now_s),
+        )
         cur_manual = conn.execute(
             "UPDATE capacity_reservations SET status='expired', updated_at=? "
             "WHERE status='reserved' AND expires_at != '' AND expires_at <= ?",
@@ -637,7 +705,13 @@ class PaymentStore:
             'updated_at': row['updated_at'],
         }
 
-    def _format_order_client(self, row: sqlite3.Row, now_s: str) -> dict[str, Any]:
+    def _format_order_client(
+        self,
+        row: sqlite3.Row,
+        now_s: str,
+        *,
+        review_row: sqlite3.Row | None = None,
+    ) -> dict[str, Any]:
         snap = json.loads(row['plan_snapshot_json'])
         claimable = bool(
             row['order_type'] == 'new_tenant'
@@ -666,12 +740,46 @@ class PaymentStore:
             'created_at': row['created_at'],
             'expires_at': row['expires_at'],
             'paid_at': row['paid_at'],
+            'manual_review_requested': bool(review_row is not None),
+            'manual_review_status': str(review_row['notify_status']) if review_row is not None else '',
+            'manual_review_requested_at': str(review_row['requested_at']) if review_row is not None else '',
         }
         if row['order_type'] == 'topup':
             out['target_tenant_id'] = row['target_tenant_id']
         elif row['status'] == 'completed':
             out['target_tenant_id'] = row['target_tenant_id']
             out['mcp_url'] = row['activation_mcp_url']
+        return out
+
+    def _format_review_summary(
+        self,
+        order_row: sqlite3.Row,
+        review_row: sqlite3.Row,
+        *,
+        actionable: bool,
+        include_details: bool,
+    ) -> dict[str, Any]:
+        """Strictly allowlisted mobile review projection (never leaks secrets, balances, receipts, or worker IDs)."""
+        snap = json.loads(order_row['plan_snapshot_json'])
+        out: dict[str, Any] = {
+            'order_id': order_row['order_id'],
+            'order_type': order_row['order_type'],
+            'plan_name': snap.get('name', ''),
+            'currency': order_row['currency'],
+            'price_cents': int(order_row['price_cents']),
+            'price_cny': cents_to_cny_str(int(order_row['price_cents'])),
+            'status': order_row['status'],
+            'review_decision': str(review_row['review_decision'] or ''),
+            'actionable': bool(actionable),
+            'already_handled': not bool(actionable),
+        }
+        if order_row['order_type'] == 'topup':
+            out['target_tenant_id'] = order_row['target_tenant_id']
+        if include_details:
+            out['buyer_note'] = str(review_row['buyer_note'] or '')
+            out['created_at'] = order_row['created_at']
+            out['expires_at'] = order_row['expires_at']
+            out['requested_at'] = review_row['requested_at']
         return out
 
     def create_order(
@@ -838,6 +946,217 @@ class PaymentStore:
 
         return self._format_order_client(row, now_s), order_secret
 
+    def _confirm_payment_conn(
+        self,
+        conn: sqlite3.Connection,
+        oid: str,
+        *,
+        mode: str,
+        provider_env: str,
+        trade_no: str,
+        amount_cents: int,
+        src: str,
+        note: str,
+        now_dt: datetime,
+        now_s: str,
+        close_review: bool = True,
+    ) -> dict[str, Any]:
+        """Connection-aware atomic payment settlement; caller owns BEGIN IMMEDIATE & COMMIT/ROLLBACK."""
+        # 1. Check receipt uniqueness first (cross-purge dedupe across ALL orders).
+        existing_rec = conn.execute(
+            'SELECT * FROM payment_receipts WHERE provider_mode=? AND provider_trade_no=?',
+            (mode, trade_no),
+        ).fetchone()
+        if existing_rec is not None:
+            if (
+                existing_rec['order_id'] == oid
+                and int(existing_rec['amount_cents']) == amount_cents
+                and existing_rec['provider_env'] == provider_env
+            ):
+                order_row = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+                return {
+                    'ok': True,
+                    'already_confirmed': True,
+                    'order': self._format_order_operator(order_row) if order_row else None,
+                }
+            raise PaymentConflictError(
+                f'收款流水 {trade_no} 已被订单 {existing_rec["order_id"]} 登记或金额冲突，拒绝重复入账',
+                code='duplicate_receipt_conflict',
+            )
+
+        order = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+        if order is None:
+            raise PaymentError(f'订单不存在：{oid}', status=404, code='order_not_found')
+        if order['provider_mode'] != mode or order['provider_env'] != provider_env:
+            raise PaymentConflictError(
+                f'订单 {oid} 属于 {order["provider_mode"]}/{order["provider_env"]}，拒绝以 {mode}/{provider_env} 确认',
+                code='provider_env_mismatch',
+            )
+
+        # Record immutable receipt fact inside the same transaction.
+        conn.execute(
+            '''INSERT INTO payment_receipts(
+                provider_mode, provider_trade_no, provider_env, order_id,
+                amount_cents, source, operator_note, received_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+            (mode, trade_no, provider_env, oid, amount_cents, src, note, now_s),
+        )
+
+        # 2. Check amount exact equality (fen integer).
+        if amount_cents != int(order['price_cents']):
+            reason = f'amount_mismatch:expected={order["price_cents"]},actual={amount_cents}'
+            conn.execute(
+                '''UPDATE payment_orders
+                   SET status='needs_review', review_reason=?, provider_trade_no=?,
+                       paid_amount_cents=?, paid_at=?, confirm_source=?, updated_at=?
+                   WHERE order_id=?''',
+                (reason, trade_no, amount_cents, now_s, src, now_s, oid),
+            )
+            conn.execute(
+                "UPDATE capacity_reservations SET status='released', updated_at=? WHERE slot_key=? AND status='reserved'",
+                (now_s, oid),
+            )
+            if close_review:
+                self._close_review_request_conn(conn, oid, decision='closed', now_s=now_s)
+            updated = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+            return {'ok': False, 'needs_review': True, 'reason': reason, 'order': self._format_order_operator(updated)}
+
+        cur_status = order['status']
+        # 3. Already paid/completed with a DIFFERENT trade_no -> flag needs_review, NEVER double-credit!
+        if cur_status in ('paid_pending_provision', 'provisioning', 'completed'):
+            if order['provider_trade_no'] == trade_no:
+                return {'ok': True, 'already_confirmed': True, 'order': self._format_order_operator(order)}
+            reason = f'duplicate_payment_different_trade_no:{trade_no}'
+            conn.execute(
+                '''UPDATE payment_orders
+                   SET status='needs_review', review_reason=?, updated_at=?
+                   WHERE order_id=?''',
+                (reason, now_s, oid),
+            )
+            if close_review:
+                self._close_review_request_conn(conn, oid, decision='closed', now_s=now_s)
+            updated = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+            return {'ok': False, 'needs_review': True, 'reason': reason, 'order': self._format_order_operator(updated)}
+
+        # 4. Late payment after expiry/cancel/failure -> record funds fact as paid_late_review, NEVER drop money or oversell!
+        is_late = (
+            cur_status in ('expired', 'cancelled', 'failed', 'paid_late_review', 'needs_review')
+            or (cur_status == 'pending_payment' and order['expires_at'] <= now_s)
+        )
+        if is_late:
+            reason = f'late_payment_after_{cur_status}'
+            conn.execute(
+                '''UPDATE payment_orders
+                   SET status='paid_late_review', review_reason=?, provider_trade_no=?,
+                       paid_amount_cents=?, paid_at=?, confirm_source=?, updated_at=?
+                   WHERE order_id=?''',
+                (reason, trade_no, amount_cents, now_s, src, now_s, oid),
+            )
+            conn.execute(
+                "UPDATE capacity_reservations SET status='expired', updated_at=? WHERE slot_key=? AND status='reserved'",
+                (now_s, oid),
+            )
+            if close_review:
+                self._close_review_request_conn(conn, oid, decision='closed', now_s=now_s)
+            updated = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+            return {'ok': True, 'late_payment': True, 'needs_review': True, 'reason': reason, 'order': self._format_order_operator(updated)}
+
+        # 5. Valid unexpired pending_payment order -> apply topup atomically OR mark paid_pending_provision!
+        if order['order_type'] == 'topup':
+            tid = order['target_tenant_id']
+            expected_iid = order['target_instance_id']
+            acct = conn.execute('SELECT * FROM billing_accounts WHERE tenant_id=?', (tid,)).fetchone()
+            if (
+                acct is None
+                or acct['status'] != 'active'
+                or not str(acct['instance_id'] or '')
+                or not expected_iid
+                or not hmac.compare_digest(str(acct['instance_id']), expected_iid)
+            ):
+                reason = 'target_account_mismatch_or_inactive'
+                conn.execute(
+                    '''UPDATE payment_orders
+                       SET status='needs_review', review_reason=?, provider_trade_no=?,
+                           paid_amount_cents=?, paid_at=?, confirm_source=?, updated_at=?
+                       WHERE order_id=?''',
+                    (reason, trade_no, amount_cents, now_s, src, now_s, oid),
+                )
+                if close_review:
+                    self._close_review_request_conn(conn, oid, decision='closed', now_s=now_s)
+                updated = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+                return {'ok': False, 'needs_review': True, 'reason': reason, 'order': self._format_order_operator(updated)}
+
+            plan = json.loads(order['plan_snapshot_json'])
+            ext_days = int(plan.get('extend_days') or 0)
+            acct_after = self.billing._apply_topup_conn(
+                conn,
+                tid,
+                delta_microcredits=int(plan.get('credit_microcredits') or 0),
+                delta_tokens=int(plan.get('grant_tokens') or 0),
+                extend_days=ext_days if ext_days > 0 else None,
+                note=f'自助续费 {oid} ({plan.get("id", "")})',
+                expected_instance_id=expected_iid,
+                require_active=True,
+                preserve_unlimited=True,
+                grant_order_id=oid,
+                grant_type='topup',
+                now_dt=now_dt,
+            )
+            conn.execute(
+                '''UPDATE payment_orders
+                   SET status='completed', provider_trade_no=?, paid_amount_cents=?,
+                       paid_at=?, confirm_source=?, updated_at=?
+                   WHERE order_id=?''',
+                (trade_no, amount_cents, now_s, src, now_s, oid),
+            )
+            if close_review:
+                self._close_review_request_conn(conn, oid, decision='approved', now_s=now_s)
+            updated = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+            return {
+                'ok': True,
+                'already_confirmed': False,
+                'order': self._format_order_operator(updated),
+                'account': self.billing._format_account(acct_after),
+            }
+
+        # New tenant order: verify its reserved slot is still intact before locking it indefinitely.
+        cap_row = conn.execute(
+            'SELECT status FROM capacity_reservations WHERE slot_key=?', (oid,)
+        ).fetchone()
+        if cap_row is None or cap_row['status'] != 'reserved':
+            reason = 'capacity_reservation_missing_or_expired'
+            conn.execute(
+                '''UPDATE payment_orders
+                   SET status='paid_late_review', review_reason=?, provider_trade_no=?,
+                       paid_amount_cents=?, paid_at=?, confirm_source=?, updated_at=?
+                   WHERE order_id=?''',
+                (reason, trade_no, amount_cents, now_s, src, now_s, oid),
+            )
+            if close_review:
+                self._close_review_request_conn(conn, oid, decision='closed', now_s=now_s)
+            updated = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+            return {'ok': True, 'late_payment': True, 'needs_review': True, 'reason': reason, 'order': self._format_order_operator(updated)}
+
+        conn.execute(
+            "UPDATE capacity_reservations SET expires_at='', updated_at=? WHERE slot_key=? AND status='reserved'",
+            (now_s, oid),
+        )
+        conn.execute(
+            '''UPDATE payment_orders
+               SET status='paid_pending_provision', provider_trade_no=?, paid_amount_cents=?,
+                   paid_at=?, confirm_source=?, updated_at=?
+               WHERE order_id=?''',
+            (trade_no, amount_cents, now_s, src, now_s, oid),
+        )
+        if close_review:
+            self._close_review_request_conn(conn, oid, decision='approved', now_s=now_s)
+        updated = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+        return {
+            'ok': True,
+            'already_confirmed': False,
+            'order': self._format_order_operator(updated),
+        }
+
     def confirm_payment(
         self,
         order_id: str,
@@ -867,201 +1186,26 @@ class PaymentStore:
             raise PaymentError('无效的确认来源', status=400, code='invalid_source')
         note = str(operator_note or '').strip()[:200]
 
-        now_dt = self.clock()
-        now_s = utc_now_iso(now_dt)
-
         with self.billing._lock, closing(self.billing._connect()) as conn:
             conn.execute('BEGIN IMMEDIATE')
             try:
-                # 1. Check receipt uniqueness first (cross-purge dedupe across ALL orders).
-                existing_rec = conn.execute(
-                    'SELECT * FROM payment_receipts WHERE provider_mode=? AND provider_trade_no=?',
-                    (mode, trade_no),
-                ).fetchone()
-                if existing_rec is not None:
-                    if (
-                        existing_rec['order_id'] == oid
-                        and int(existing_rec['amount_cents']) == amount_cents
-                        and existing_rec['provider_env'] == provider_env
-                    ):
-                        order_row = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
-                        conn.execute('COMMIT')
-                        return {
-                            'ok': True,
-                            'already_confirmed': True,
-                            'order': self._format_order_operator(order_row) if order_row else None,
-                        }
-                    raise PaymentConflictError(
-                        f'收款流水 {trade_no} 已被订单 {existing_rec["order_id"]} 登记或金额冲突，拒绝重复入账',
-                        code='duplicate_receipt_conflict',
-                    )
-
-                order = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
-                if order is None:
-                    raise PaymentError(f'订单不存在：{oid}', status=404, code='order_not_found')
-                if order['provider_mode'] != mode or order['provider_env'] != provider_env:
-                    raise PaymentConflictError(
-                        f'订单 {oid} 属于 {order["provider_mode"]}/{order["provider_env"]}，拒绝以 {mode}/{provider_env} 确认',
-                        code='provider_env_mismatch',
-                    )
-
-                # Record immutable receipt fact inside the same transaction.
-                conn.execute(
-                    '''INSERT INTO payment_receipts(
-                        provider_mode, provider_trade_no, provider_env, order_id,
-                        amount_cents, source, operator_note, received_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
-                    (mode, trade_no, provider_env, oid, amount_cents, src, note, now_s),
+                now_dt = self.clock()
+                now_s = utc_now_iso(now_dt)
+                res = self._confirm_payment_conn(
+                    conn,
+                    oid,
+                    mode=mode,
+                    provider_env=provider_env,
+                    trade_no=trade_no,
+                    amount_cents=amount_cents,
+                    src=src,
+                    note=note,
+                    now_dt=now_dt,
+                    now_s=now_s,
+                    close_review=True,
                 )
-
-                # 2. Check amount exact equality (fen integer).
-                if amount_cents != int(order['price_cents']):
-                    reason = f'amount_mismatch:expected={order["price_cents"]},actual={amount_cents}'
-                    conn.execute(
-                        '''UPDATE payment_orders
-                           SET status='needs_review', review_reason=?, provider_trade_no=?,
-                               paid_amount_cents=?, paid_at=?, confirm_source=?, updated_at=?
-                           WHERE order_id=?''',
-                        (reason, trade_no, amount_cents, now_s, src, now_s, oid),
-                    )
-                    conn.execute(
-                        "UPDATE capacity_reservations SET status='released', updated_at=? WHERE slot_key=? AND status='reserved'",
-                        (now_s, oid),
-                    )
-                    updated = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
-                    conn.execute('COMMIT')
-                    return {'ok': False, 'needs_review': True, 'reason': reason, 'order': self._format_order_operator(updated)}
-
-                cur_status = order['status']
-                # 3. Already paid/completed with a DIFFERENT trade_no -> flag needs_review, NEVER double-credit!
-                if cur_status in ('paid_pending_provision', 'provisioning', 'completed'):
-                    if order['provider_trade_no'] == trade_no:
-                        conn.execute('COMMIT')
-                        return {'ok': True, 'already_confirmed': True, 'order': self._format_order_operator(order)}
-                    reason = f'duplicate_payment_different_trade_no:{trade_no}'
-                    conn.execute(
-                        '''UPDATE payment_orders
-                           SET status='needs_review', review_reason=?, updated_at=?
-                           WHERE order_id=?''',
-                        (reason, now_s, oid),
-                    )
-                    updated = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
-                    conn.execute('COMMIT')
-                    return {'ok': False, 'needs_review': True, 'reason': reason, 'order': self._format_order_operator(updated)}
-
-                # 4. Late payment after expiry/cancel/failure -> record funds fact as paid_late_review, NEVER drop money or oversell!
-                is_late = (
-                    cur_status in ('expired', 'cancelled', 'failed', 'paid_late_review', 'needs_review')
-                    or (cur_status == 'pending_payment' and order['expires_at'] <= now_s)
-                )
-                if is_late:
-                    reason = f'late_payment_after_{cur_status}'
-                    conn.execute(
-                        '''UPDATE payment_orders
-                           SET status='paid_late_review', review_reason=?, provider_trade_no=?,
-                               paid_amount_cents=?, paid_at=?, confirm_source=?, updated_at=?
-                           WHERE order_id=?''',
-                        (reason, trade_no, amount_cents, now_s, src, now_s, oid),
-                    )
-                    conn.execute(
-                        "UPDATE capacity_reservations SET status='expired', updated_at=? WHERE slot_key=? AND status='reserved'",
-                        (now_s, oid),
-                    )
-                    updated = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
-                    conn.execute('COMMIT')
-                    return {'ok': True, 'late_payment': True, 'needs_review': True, 'reason': reason, 'order': self._format_order_operator(updated)}
-
-                # 5. Valid unexpired pending_payment order -> apply topup atomically OR mark paid_pending_provision!
-                if order['order_type'] == 'topup':
-                    tid = order['target_tenant_id']
-                    expected_iid = order['target_instance_id']
-                    acct = conn.execute('SELECT * FROM billing_accounts WHERE tenant_id=?', (tid,)).fetchone()
-                    if (
-                        acct is None
-                        or acct['status'] != 'active'
-                        or not str(acct['instance_id'] or '')
-                        or not expected_iid
-                        or not hmac.compare_digest(str(acct['instance_id']), expected_iid)
-                    ):
-                        reason = 'target_account_mismatch_or_inactive'
-                        conn.execute(
-                            '''UPDATE payment_orders
-                               SET status='needs_review', review_reason=?, provider_trade_no=?,
-                                   paid_amount_cents=?, paid_at=?, confirm_source=?, updated_at=?
-                               WHERE order_id=?''',
-                            (reason, trade_no, amount_cents, now_s, src, now_s, oid),
-                        )
-                        updated = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
-                        conn.execute('COMMIT')
-                        return {'ok': False, 'needs_review': True, 'reason': reason, 'order': self._format_order_operator(updated)}
-
-                    plan = json.loads(order['plan_snapshot_json'])
-                    ext_days = int(plan.get('extend_days') or 0)
-                    acct_after = self.billing._apply_topup_conn(
-                        conn,
-                        tid,
-                        delta_microcredits=int(plan.get('credit_microcredits') or 0),
-                        delta_tokens=int(plan.get('grant_tokens') or 0),
-                        extend_days=ext_days if ext_days > 0 else None,
-                        note=f'自助续费 {oid} ({plan.get("id", "")})',
-                        expected_instance_id=expected_iid,
-                        require_active=True,
-                        preserve_unlimited=True,
-                        grant_order_id=oid,
-                        grant_type='topup',
-                        now_dt=now_dt,
-                    )
-                    conn.execute(
-                        '''UPDATE payment_orders
-                           SET status='completed', provider_trade_no=?, paid_amount_cents=?,
-                               paid_at=?, confirm_source=?, updated_at=?
-                           WHERE order_id=?''',
-                        (trade_no, amount_cents, now_s, src, now_s, oid),
-                    )
-                    updated = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
-                    conn.execute('COMMIT')
-                    return {
-                        'ok': True,
-                        'already_confirmed': False,
-                        'order': self._format_order_operator(updated),
-                        'account': self.billing._format_account(acct_after),
-                    }
-
-                # New tenant order: verify its reserved slot is still intact before locking it indefinitely.
-                cap_row = conn.execute(
-                    'SELECT status FROM capacity_reservations WHERE slot_key=?', (oid,)
-                ).fetchone()
-                if cap_row is None or cap_row['status'] != 'reserved':
-                    reason = 'capacity_reservation_missing_or_expired'
-                    conn.execute(
-                        '''UPDATE payment_orders
-                           SET status='paid_late_review', review_reason=?, provider_trade_no=?,
-                               paid_amount_cents=?, paid_at=?, confirm_source=?, updated_at=?
-                           WHERE order_id=?''',
-                        (reason, trade_no, amount_cents, now_s, src, now_s, oid),
-                    )
-                    updated = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
-                    conn.execute('COMMIT')
-                    return {'ok': True, 'late_payment': True, 'needs_review': True, 'reason': reason, 'order': self._format_order_operator(updated)}
-
-                conn.execute(
-                    "UPDATE capacity_reservations SET expires_at='', updated_at=? WHERE slot_key=? AND status='reserved'",
-                    (now_s, oid),
-                )
-                conn.execute(
-                    '''UPDATE payment_orders
-                       SET status='paid_pending_provision', provider_trade_no=?, paid_amount_cents=?,
-                           paid_at=?, confirm_source=?, updated_at=?
-                       WHERE order_id=?''',
-                    (trade_no, amount_cents, now_s, src, now_s, oid),
-                )
-                updated = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
                 conn.execute('COMMIT')
-                return {
-                    'ok': True,
-                    'already_confirmed': False,
-                    'order': self._format_order_operator(updated),
-                }
+                return res
             except BaseException:
                 conn.execute('ROLLBACK')
                 raise
@@ -1094,30 +1238,480 @@ class PaymentStore:
             operator_note=operator_note,
         )
 
+    def _cancel_order_conn(
+        self,
+        conn: sqlite3.Connection,
+        oid: str,
+        *,
+        reason: str,
+        now_s: str,
+        close_review: bool = True,
+    ) -> sqlite3.Row:
+        row = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+        if row is None:
+            raise PaymentError(f'订单不存在：{oid}', status=404, code='order_not_found')
+        if row['status'] != 'pending_payment':
+            raise PaymentConflictError(f'仅待支付订单可取消（当前状态：{row["status"]}）')
+        conn.execute(
+            "UPDATE payment_orders SET status='cancelled', review_reason=?, updated_at=? WHERE order_id=?",
+            (str(reason or '')[:200], now_s, oid),
+        )
+        conn.execute(
+            "UPDATE capacity_reservations SET status='released', updated_at=? WHERE slot_key=? AND status='reserved'",
+            (now_s, oid),
+        )
+        if close_review:
+            self._close_review_request_conn(conn, oid, decision='cancelled', now_s=now_s)
+        return conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+
     def cancel_order(self, order_id: str, *, reason: str = 'operator_cancelled') -> dict[str, Any]:
         oid = str(order_id or '').strip()
         if not ORDER_ID_RE.fullmatch(oid):
             raise PaymentError('无效订单号')
-        now_s = utc_now_iso(self.clock())
         with self.billing._lock, closing(self.billing._connect()) as conn:
             conn.execute('BEGIN IMMEDIATE')
             try:
-                row = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
-                if row is None:
-                    raise PaymentError(f'订单不存在：{oid}', status=404, code='order_not_found')
-                if row['status'] != 'pending_payment':
-                    raise PaymentConflictError(f'仅待支付订单可取消（当前状态：{row["status"]}）')
-                conn.execute(
-                    "UPDATE payment_orders SET status='cancelled', review_reason=?, updated_at=? WHERE order_id=?",
-                    (str(reason or '')[:200], now_s, oid),
-                )
-                conn.execute(
-                    "UPDATE capacity_reservations SET status='released', updated_at=? WHERE slot_key=? AND status='reserved'",
-                    (now_s, oid),
-                )
-                updated = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+                now_s = utc_now_iso(self.clock())
+                updated = self._cancel_order_conn(conn, oid, reason=reason, now_s=now_s, close_review=True)
                 conn.execute('COMMIT')
                 return {'ok': True, 'order': self._format_order_operator(updated)}
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+
+    # -----------------------------------------------------------------------
+    # Manual-QR Buyer Review Trigger & One-Tap Mobile Review Token Lifecycle
+    # -----------------------------------------------------------------------
+    def request_manual_review(
+        self,
+        order_id: str,
+        *,
+        order_secret: str,
+        buyer_note: str = '',
+    ) -> dict[str, Any]:
+        """Buyer-triggered review notification request for a pending manual_qr order (idempotent, frozen note)."""
+        oid = str(order_id or '').strip()
+        if not ORDER_ID_RE.fullmatch(oid):
+            raise PaymentError('订单号格式无效', status=400, code='invalid_order_id')
+        if not isinstance(order_secret, str) or len(order_secret) < 16 or not order_secret.isascii():
+            raise PaymentError('缺少有效的订单访问密钥', status=403, code='forbidden')
+        supplied_hash = sha256_text(order_secret)
+
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                now_s = utc_now_iso(self.clock())
+                row = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+                if row is None or not hmac.compare_digest(row['order_secret_hash'], supplied_hash):
+                    raise PaymentError('订单不存在或访问密钥无效', status=403, code='forbidden')
+                if row['provider_mode'] != 'manual_qr' or row['provider_env'] != 'manual':
+                    raise PaymentConflictError('仅个人收款码订单支持人工核款提醒', code='not_manual_order')
+                if row['status'] != 'pending_payment' or row['expires_at'] <= now_s:
+                    raise PaymentConflictError('仅未过期的待支付订单可发起核款提醒', code='order_not_pending')
+
+                clean_note = _sanitize_single_line_text(buyer_note, field_name='付款说明', max_chars=MAX_BUYER_NOTE_CHARS)
+                existing = conn.execute('SELECT * FROM payment_review_requests WHERE order_id=?', (oid,)).fetchone()
+                if existing is not None:
+                    conn.execute('COMMIT')
+                    return {
+                        'ok': True,
+                        'already_requested': True,
+                        'order': self._format_order_client(row, now_s, review_row=existing),
+                    }
+
+                _, seal_key = _ensure_claim_seal_key_conn(conn, self.dir, clock=self.clock)
+                salt = secrets.token_hex(16)
+                token = _derive_review_token(seal_key, order_id=oid, salt=salt)
+                token_hash = sha256_text(token)
+                # Cap review token expiry strictly at order expiry (never extends reservation).
+                token_expires_at = row['expires_at']
+                conn.execute(
+                    '''INSERT INTO payment_review_requests(
+                        order_id, buyer_note, requested_at, notify_status, notify_attempts,
+                        notify_next_attempt_at, notify_lease_worker_id, notify_lease_gen, notify_lease_until,
+                        notify_owner_id, notify_last_error, notified_at,
+                        review_token_salt, review_token_hash, review_token_expires_at,
+                        review_token_consumed_at, review_decision, updated_at
+                    ) VALUES (?, ?, ?, 'pending', 0, ?, '', 0, '', '', '', '', ?, ?, ?, '', '', ?)''',
+                    (oid, clean_note, now_s, now_s, salt, token_hash, token_expires_at, now_s),
+                )
+                rev_row = conn.execute('SELECT * FROM payment_review_requests WHERE order_id=?', (oid,)).fetchone()
+                conn.execute('COMMIT')
+                return {
+                    'ok': True,
+                    'already_requested': False,
+                    'order': self._format_order_client(row, now_s, review_row=rev_row),
+                }
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+
+    def inspect_review_by_token(self, review_token: str) -> dict[str, Any]:
+        """Strictly read-only inspection of a manual_qr review token (zero state/DB mutation)."""
+        tok = str(review_token or '').strip()
+        if not REVIEW_TOKEN_RE.fullmatch(tok):
+            raise PaymentError('审核链接无效或已失效', status=404, code='invalid_review_token')
+        tok_hash = sha256_text(tok)
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            # Both reads must see the same snapshot while a separate worker settles the order.
+            conn.execute('BEGIN')
+            rev = conn.execute('SELECT * FROM payment_review_requests WHERE review_token_hash=?', (tok_hash,)).fetchone()
+            if rev is None:
+                raise PaymentError('审核链接无效或已失效', status=404, code='invalid_review_token')
+            order = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (rev['order_id'],)).fetchone()
+            if order is None:
+                raise PaymentError('审核链接无效或已失效', status=404, code='invalid_review_token')
+            now_s = utc_now_iso(self.clock())
+            if rev['review_token_expires_at'] and rev['review_token_expires_at'] <= now_s:
+                raise PaymentError('审核链接已过期或订单已关闭', status=410, code='review_expired')
+            if order['status'] == 'pending_payment' and order['expires_at'] <= now_s:
+                raise PaymentError('审核链接已过期或订单已关闭', status=410, code='review_expired')
+            actionable = bool(
+                order['provider_mode'] == 'manual_qr'
+                and order['provider_env'] == 'manual'
+                and order['status'] == 'pending_payment'
+                and rev['review_token_consumed_at'] == ''
+                and rev['review_decision'] == ''
+                and order['expires_at'] > now_s
+            )
+            return {
+                'ok': True,
+                'review': self._format_review_summary(
+                    order,
+                    rev,
+                    actionable=actionable,
+                    include_details=actionable,
+                ),
+            }
+
+    def approve_review_by_token(
+        self,
+        review_token: str,
+        *,
+        order_id: str,
+        amount_cents: int,
+        receipt_ref: str = '',
+        operator_note: str = '',
+        _after_settle_hook=None,
+    ) -> dict[str, Any]:
+        """Atomically verify single-use review token, settle manual_qr order, and consume token in ONE transaction."""
+        tok = str(review_token or '').strip()
+        if not REVIEW_TOKEN_RE.fullmatch(tok):
+            raise PaymentError('审核链接无效或已失效', status=404, code='invalid_review_token')
+        oid = str(order_id or '').strip()
+        if not ORDER_ID_RE.fullmatch(oid):
+            raise PaymentError('订单号格式无效', status=400, code='invalid_order_id')
+        if type(amount_cents) is not int or not 1 <= amount_cents <= MAX_ORDER_CENTS:
+            raise PaymentError('确认金额格式无效', status=400, code='invalid_amount')
+        raw_ref = _sanitize_single_line_text(receipt_ref, field_name='收款流水号', max_chars=80)
+        is_synthetic = not bool(raw_ref)
+        if is_synthetic:
+            eff_ref = f'wx-one-tap-{oid}'
+        else:
+            if not TRADE_NO_RE.fullmatch(raw_ref):
+                raise PaymentError('收款流水号格式无效（仅支持 4-80 位字母、数字、._-）', status=400, code='invalid_trade_no')
+            eff_ref = raw_ref
+        clean_note = _sanitize_single_line_text(operator_note, field_name='核款备注', max_chars=140)
+        tag = '[wx-one-tap]' if is_synthetic else '[wx-review]'
+        eff_note = f'{tag} {clean_note}'.strip()[:200]
+        tok_hash = sha256_text(tok)
+
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                now_dt = self.clock()
+                now_s = utc_now_iso(now_dt)
+                self._reap_expired_conn(conn, now_s)
+
+                rev = conn.execute('SELECT * FROM payment_review_requests WHERE review_token_hash=?', (tok_hash,)).fetchone()
+                if rev is None:
+                    raise PaymentError('审核链接无效或已失效', status=404, code='invalid_review_token')
+                order = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (rev['order_id'],)).fetchone()
+                if order is None:
+                    raise PaymentError('审核链接无效或已失效', status=404, code='invalid_review_token')
+
+                if rev['review_token_expires_at'] and rev['review_token_expires_at'] <= now_s:
+                    raise PaymentError('审核链接已过期或订单已关闭', status=410, code='review_expired')
+                if order['order_id'] != oid:
+                    raise PaymentConflictError('订单号与审核链接不匹配', code='review_order_mismatch')
+                if order['provider_mode'] != 'manual_qr' or order['provider_env'] != 'manual':
+                    raise PaymentConflictError('仅个人收款码订单支持人工审核链接', code='not_manual_order')
+                if rev['review_token_consumed_at'] != '' or rev['review_decision'] != '' or order['status'] != 'pending_payment':
+                    raise PaymentConflictError('该订单已处理完成，无需重复操作', code='review_already_handled')
+                if order['expires_at'] <= now_s:
+                    raise PaymentError('审核链接已过期或订单已关闭', status=410, code='review_expired')
+
+                # Validate exact integer fen BEFORE any receipt insertion so rejected requests leave zero receipt.
+                if amount_cents != int(order['price_cents']):
+                    raise PaymentError('确认金额与订单应付金额不一致，未入账', status=400, code='amount_mismatch')
+
+                # Pre-check receipt uniqueness with sanitized web error (never leaks another order_id).
+                dup_rec = conn.execute(
+                    'SELECT order_id FROM payment_receipts WHERE provider_mode=? AND provider_trade_no=?',
+                    ('manual_qr', eff_ref),
+                ).fetchone()
+                if dup_rec is not None:
+                    raise PaymentConflictError('该收款流水号已被其他订单登记，请核对后重试', code='duplicate_receipt_conflict')
+
+                settle = self._confirm_payment_conn(
+                    conn,
+                    oid,
+                    mode='manual_qr',
+                    provider_env='manual',
+                    trade_no=eff_ref,
+                    amount_cents=amount_cents,
+                    src='manual_approve',
+                    note=eff_note,
+                    now_dt=now_dt,
+                    now_s=now_s,
+                    close_review=False,
+                )
+                if callable(_after_settle_hook):
+                    _after_settle_hook(conn)
+                settled_status = str((settle.get('order') or {}).get('status') or '')
+                decision = 'approved' if settled_status in ('completed', 'paid_pending_provision') else 'closed'
+                self._close_review_request_conn(conn, oid, decision=decision, now_s=now_s)
+                updated_order = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+                updated_rev = conn.execute('SELECT * FROM payment_review_requests WHERE order_id=?', (oid,)).fetchone()
+                conn.execute('COMMIT')
+                return {
+                    'ok': True,
+                    'decision': decision,
+                    'outcome': settled_status,
+                    'needs_review': bool(settle.get('needs_review')),
+                    'synthetic_receipt': is_synthetic,
+                    'review': self._format_review_summary(
+                        updated_order,
+                        updated_rev,
+                        actionable=False,
+                        include_details=False,
+                    ),
+                }
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+
+    def cancel_review_by_token(
+        self,
+        review_token: str,
+        *,
+        order_id: str,
+        reason: str = 'operator_cancelled_web',
+        _after_cancel_hook=None,
+    ) -> dict[str, Any]:
+        """Atomically verify single-use review token, cancel pending manual_qr order, release slot & consume token."""
+        tok = str(review_token or '').strip()
+        if not REVIEW_TOKEN_RE.fullmatch(tok):
+            raise PaymentError('审核链接无效或已失效', status=404, code='invalid_review_token')
+        oid = str(order_id or '').strip()
+        if not ORDER_ID_RE.fullmatch(oid):
+            raise PaymentError('订单号格式无效', status=400, code='invalid_order_id')
+        clean_reason = _sanitize_single_line_text(reason, field_name='取消原因', max_chars=120) or 'operator_cancelled_web'
+        tok_hash = sha256_text(tok)
+
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                now_s = utc_now_iso(self.clock())
+                self._reap_expired_conn(conn, now_s)
+
+                rev = conn.execute('SELECT * FROM payment_review_requests WHERE review_token_hash=?', (tok_hash,)).fetchone()
+                if rev is None:
+                    raise PaymentError('审核链接无效或已失效', status=404, code='invalid_review_token')
+                order = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (rev['order_id'],)).fetchone()
+                if order is None:
+                    raise PaymentError('审核链接无效或已失效', status=404, code='invalid_review_token')
+
+                if rev['review_token_expires_at'] and rev['review_token_expires_at'] <= now_s:
+                    raise PaymentError('审核链接已过期或订单已关闭', status=410, code='review_expired')
+                if order['order_id'] != oid:
+                    raise PaymentConflictError('订单号与审核链接不匹配', code='review_order_mismatch')
+                if order['provider_mode'] != 'manual_qr' or order['provider_env'] != 'manual':
+                    raise PaymentConflictError('仅个人收款码订单支持人工审核链接', code='not_manual_order')
+                if rev['review_token_consumed_at'] != '' or rev['review_decision'] != '' or order['status'] != 'pending_payment':
+                    raise PaymentConflictError('该订单已处理完成，无需重复操作', code='review_already_handled')
+                if order['expires_at'] <= now_s:
+                    raise PaymentError('审核链接已过期或订单已关闭', status=410, code='review_expired')
+
+                self._cancel_order_conn(conn, oid, reason=clean_reason, now_s=now_s, close_review=False)
+                if callable(_after_cancel_hook):
+                    _after_cancel_hook(conn)
+                self._close_review_request_conn(conn, oid, decision='cancelled', now_s=now_s)
+                updated_order = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+                updated_rev = conn.execute('SELECT * FROM payment_review_requests WHERE order_id=?', (oid,)).fetchone()
+                conn.execute('COMMIT')
+                return {
+                    'ok': True,
+                    'decision': 'cancelled',
+                    'outcome': 'cancelled',
+                    'review': self._format_review_summary(
+                        updated_order,
+                        updated_rev,
+                        actionable=False,
+                        include_details=False,
+                    ),
+                }
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+
+    def claim_review_notification_lease(
+        self,
+        worker_id: str,
+        *,
+        lease_seconds: int = 60,
+    ) -> dict[str, Any]:
+        """Atomically claim one due manual-review notification with lease + fail-closed token re-derivation."""
+        wid = str(worker_id or '').strip()
+        if not WORKER_ID_RE.fullmatch(wid):
+            raise PaymentError('无效 worker_id')
+        lease_s = max(15, min(300, int(lease_seconds)))
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                now_dt = self.clock()
+                now_s = utc_now_iso(now_dt)
+                until_s = utc_now_iso(now_dt + timedelta(seconds=lease_s))
+                self._reap_expired_conn(conn, now_s)
+
+                row = conn.execute(
+                    '''SELECT r.*, o.order_type, o.plan_snapshot_json, o.currency, o.price_cents,
+                              o.target_tenant_id, o.expires_at AS order_expires_at, o.created_at AS order_created_at
+                       FROM payment_review_requests r
+                       JOIN payment_orders o ON o.order_id = r.order_id
+                       WHERE o.provider_mode = 'manual_qr'
+                         AND o.provider_env = 'manual'
+                         AND o.status = 'pending_payment'
+                         AND o.expires_at > ?
+                         AND r.review_token_consumed_at = ''
+                         AND r.review_decision = ''
+                         AND r.notify_status = 'pending'
+                         AND (r.notify_next_attempt_at = '' OR r.notify_next_attempt_at <= ?)
+                         AND (r.notify_lease_until = '' OR r.notify_lease_until <= ?)
+                       ORDER BY r.requested_at ASC, r.order_id ASC
+                       LIMIT 1''',
+                    (now_s, now_s, now_s),
+                ).fetchone()
+                if row is None:
+                    conn.execute('COMMIT')
+                    return {'ok': True, 'claimed': False}
+
+                oid = row['order_id']
+                if row['notify_attempts'] >= MAX_REVIEW_NOTIFY_ATTEMPTS:
+                    # The last worker exited before acknowledging its lease.
+                    failure = 'lease_expired'
+                else:
+                    _, seal_key = load_claim_seal_key(self.dir)
+                    derived = _derive_review_token(seal_key, order_id=oid, salt=row['review_token_salt'])
+                    failure = '' if hmac.compare_digest(sha256_text(derived), row['review_token_hash']) else 'seal_key_mismatch'
+                if failure:
+                    conn.execute(
+                        '''UPDATE payment_review_requests
+                           SET notify_status='failed', notify_last_error=?, notify_next_attempt_at='',
+                               notify_lease_worker_id='', notify_lease_until='', updated_at=?
+                           WHERE order_id=?''',
+                        (failure, now_s, oid),
+                    )
+                    conn.execute('COMMIT')
+                    return {'ok': True, 'claimed': False, 'error': failure, 'order_id': oid}
+
+                cfg = load_alipay_config(self.dir)
+                snap = json.loads(row['plan_snapshot_json'])
+                new_gen = int(row['notify_lease_gen']) + 1
+                new_attempts = int(row['notify_attempts']) + 1
+                conn.execute(
+                    '''UPDATE payment_review_requests
+                       SET notify_lease_worker_id=?, notify_lease_gen=?, notify_lease_until=?,
+                           notify_attempts=?, updated_at=?
+                       WHERE order_id=?''',
+                    (wid, new_gen, until_s, new_attempts, now_s, oid),
+                )
+                conn.execute('COMMIT')
+                return {
+                    'ok': True,
+                    'claimed': True,
+                    'notification': {
+                        'order_id': oid,
+                        'lease_gen': new_gen,
+                        'attempts': new_attempts,
+                        'max_attempts': MAX_REVIEW_NOTIFY_ATTEMPTS,
+                        'order_type': row['order_type'],
+                        'plan_name': snap.get('name', ''),
+                        'currency': row['currency'],
+                        'price_cents': int(row['price_cents']),
+                        'price_cny': cents_to_cny_str(int(row['price_cents'])),
+                        'target_tenant_id': row['target_tenant_id'] if row['order_type'] == 'topup' else '',
+                        'has_buyer_note': bool(row['buyer_note']),
+                        'created_at': row['order_created_at'],
+                        'expires_at': row['order_expires_at'],
+                        'public_domain': cfg['public_domain'],
+                        'review_token': derived,
+                    },
+                }
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+
+    def ack_review_notification_lease(
+        self,
+        order_id: str,
+        *,
+        worker_id: str,
+        lease_gen: int,
+        outcome: str,
+        owner_notification_id: str = '',
+        error_message: str = '',
+        retry_delay_seconds: int = 15,
+    ) -> dict[str, Any]:
+        """Lease-checked acknowledgment after host dispatches a review notification to owner backend."""
+        oid = str(order_id or '').strip()
+        if not ORDER_ID_RE.fullmatch(oid):
+            raise PaymentError('无效订单号')
+        wid = str(worker_id or '').strip()
+        if not WORKER_ID_RE.fullmatch(wid):
+            raise PaymentError('无效 worker_id')
+        if outcome not in ('queued', 'failed'):
+            raise PaymentError('无效通知回报结果（仅支持 queued / failed）')
+        safe_err = redact_review_tokens(str(error_message or '')).strip()[:200]
+        owner_nid = str(owner_notification_id or '').strip()[:80]
+
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                now_dt = self.clock()
+                now_s = utc_now_iso(now_dt)
+                row = conn.execute('SELECT * FROM payment_review_requests WHERE order_id=?', (oid,)).fetchone()
+                if row is None:
+                    raise PaymentError(f'审核记录不存在：{oid}', status=404, code='review_not_found')
+                if row['notify_lease_worker_id'] != wid or int(row['notify_lease_gen']) != int(lease_gen):
+                    raise PaymentConflictError('审核通知租约已失效或被其他进程接管', code='lease_lost')
+                if outcome == 'queued':
+                    conn.execute(
+                        '''UPDATE payment_review_requests
+                           SET notify_status='queued', notify_owner_id=?, notified_at=?,
+                               notify_last_error='', notify_next_attempt_at='',
+                               notify_lease_worker_id='', notify_lease_until='', updated_at=?
+                           WHERE order_id=?''',
+                        (owner_nid, now_s, now_s, oid),
+                    )
+                    new_status = 'queued'
+                else:
+                    delay_s = max(0, min(600, int(retry_delay_seconds)))
+                    if int(row['notify_attempts']) >= MAX_REVIEW_NOTIFY_ATTEMPTS or delay_s == 0:
+                        new_status = 'failed'
+                        next_at = ''
+                    else:
+                        new_status = 'pending'
+                        next_at = utc_now_iso(now_dt + timedelta(seconds=delay_s))
+                    conn.execute(
+                        '''UPDATE payment_review_requests
+                           SET notify_status=?, notify_last_error=?, notify_next_attempt_at=?,
+                               notify_lease_worker_id='', notify_lease_until='', updated_at=?
+                           WHERE order_id=?''',
+                        (new_status, safe_err or 'dispatch_failed', next_at, now_s, oid),
+                    )
+                conn.execute('COMMIT')
+                return {'ok': True, 'order_id': oid, 'notify_status': new_status}
             except BaseException:
                 conn.execute('ROLLBACK')
                 raise
@@ -1130,19 +1724,21 @@ class PaymentStore:
         if not isinstance(order_secret, str) or len(order_secret) < 16 or not order_secret.isascii():
             raise PaymentError('缺少有效的订单查询密钥', status=403, code='forbidden')
         supplied_hash = sha256_text(order_secret)
-        now_s = utc_now_iso(self.clock())
         with self.billing._lock, closing(self.billing._connect()) as conn:
             conn.execute('BEGIN IMMEDIATE')
             try:
+                auth = conn.execute('SELECT order_secret_hash FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+                if auth is None or not hmac.compare_digest(auth['order_secret_hash'], supplied_hash):
+                    raise PaymentError('订单不存在或访问密钥无效', status=403, code='forbidden')
+                now_s = utc_now_iso(self.clock())
                 self._reap_expired_conn(conn, now_s)
                 row = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+                rev_row = conn.execute('SELECT * FROM payment_review_requests WHERE order_id=?', (oid,)).fetchone()
                 conn.execute('COMMIT')
             except BaseException:
                 conn.execute('ROLLBACK')
                 raise
-        if row is None or not hmac.compare_digest(row['order_secret_hash'], supplied_hash):
-            raise PaymentError('订单不存在或访问密钥无效', status=403, code='forbidden')
-        return self._format_order_client(row, now_s)
+        return self._format_order_client(row, now_s, review_row=rev_row)
 
     def mark_order_queried(self, order_id: str) -> None:
         now_s = utc_now_iso(self.clock())

@@ -97,6 +97,10 @@ def sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode('utf-8')).hexdigest()
 
 
+def redact_review_tokens(value: str) -> str:
+    return re.sub(r'rv[0-9a-f]{48}', '[REDACTED_REVIEW_TOKEN]', value)
+
+
 def amount_to_microcredits(amount: float | int | str | Decimal) -> int:
     """Convert decimal currency amount (e.g. 10.50 CNY) to exact integer microcredits using Decimal."""
     if isinstance(amount, bool):
@@ -376,6 +380,38 @@ class BillingStore:
         conn.execute('CREATE INDEX IF NOT EXISTS idx_pay_orders_type_status ON payment_orders(order_type, status)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_pay_orders_ip_time ON payment_orders(client_ip_hash, created_at)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_cap_res_status ON capacity_reservations(status, kind, expires_at)')
+        BillingStore._init_payment_review_tables(conn)
+
+    @staticmethod
+    def _init_payment_review_tables(conn: sqlite3.Connection) -> None:
+        conn.execute('''CREATE TABLE IF NOT EXISTS payment_review_requests(
+            order_id TEXT PRIMARY KEY REFERENCES payment_orders(order_id) ON DELETE CASCADE,
+            buyer_note TEXT NOT NULL DEFAULT '',
+            requested_at TEXT NOT NULL,
+            notify_status TEXT NOT NULL DEFAULT 'pending' CHECK(notify_status IN ('pending', 'queued', 'failed')),
+            notify_attempts INTEGER NOT NULL DEFAULT 0,
+            notify_next_attempt_at TEXT NOT NULL DEFAULT '',
+            notify_lease_worker_id TEXT NOT NULL DEFAULT '',
+            notify_lease_gen INTEGER NOT NULL DEFAULT 0,
+            notify_lease_until TEXT NOT NULL DEFAULT '',
+            notify_owner_id TEXT NOT NULL DEFAULT '',
+            notify_last_error TEXT NOT NULL DEFAULT '',
+            notified_at TEXT NOT NULL DEFAULT '',
+            review_token_salt TEXT NOT NULL DEFAULT '',
+            review_token_hash TEXT NOT NULL DEFAULT '',
+            review_token_expires_at TEXT NOT NULL DEFAULT '',
+            review_token_consumed_at TEXT NOT NULL DEFAULT '',
+            review_decision TEXT NOT NULL DEFAULT '' CHECK(review_decision IN ('', 'approved', 'cancelled', 'expired', 'closed')),
+            updated_at TEXT NOT NULL
+        )''')
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_pay_review_token_hash "
+            "ON payment_review_requests(review_token_hash) WHERE review_token_hash != ''"
+        )
+        conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_pay_review_due '
+            'ON payment_review_requests(notify_status, notify_next_attempt_at, requested_at)'
+        )
 
     def _init_db(self) -> None:
         with self._lock, closing(self._connect()) as conn:
@@ -444,6 +480,9 @@ class BillingStore:
                         conn.execute("ALTER TABLE billing_accounts ADD COLUMN instance_id TEXT NOT NULL DEFAULT ''")
                     self._init_v2_payment_tables(conn)
                     conn.execute(f'PRAGMA user_version={BILLING_SCHEMA_VERSION}')
+                else:
+                    # Idempotent additive upgrade for existing v2 databases (preserves user_version=2).
+                    self._init_payment_review_tables(conn)
                 conn.execute('COMMIT')
             except BaseException:
                 conn.execute('ROLLBACK')
@@ -1571,6 +1610,19 @@ def main(argv: list[str] | None = None) -> int:
     p_fp.add_argument('--error', default='provision_failed')
     p_fp.add_argument('--permanent', action='store_true')
 
+    p_crn = sub.add_parser('pay-claim-review-notify', help='原子领取一条待推送微信核款提醒租约')
+    p_crn.add_argument('--worker-id', required=True)
+    p_crn.add_argument('--lease-seconds', type=int, default=60)
+
+    p_arn = sub.add_parser('pay-ack-review-notify', help='回报微信核款提醒入队或重试状态')
+    p_arn.add_argument('order_id')
+    p_arn.add_argument('--worker-id', required=True)
+    p_arn.add_argument('--lease-gen', type=int, required=True)
+    p_arn.add_argument('--outcome', required=True, choices=('queued', 'failed'))
+    p_arn.add_argument('--owner-notification-id', default='')
+    p_arn.add_argument('--error', default='')
+    p_arn.add_argument('--retry-delay-seconds', type=int, default=15)
+
     args = parser.parse_args(argv)
     if args.command == 'serve':
         app = BillingGatewayApp(args.billing_dir)
@@ -1815,6 +1867,21 @@ def main(argv: list[str] | None = None) -> int:
                 error_message=args.error,
                 permanent=bool(args.permanent),
             )
+        elif args.command == 'pay-claim-review-notify':
+            res = pstore.claim_review_notification_lease(
+                args.worker_id,
+                lease_seconds=args.lease_seconds,
+            )
+        elif args.command == 'pay-ack-review-notify':
+            res = pstore.ack_review_notification_lease(
+                args.order_id,
+                worker_id=args.worker_id,
+                lease_gen=args.lease_gen,
+                outcome=args.outcome,
+                owner_notification_id=args.owner_notification_id,
+                error_message=args.error,
+                retry_delay_seconds=args.retry_delay_seconds,
+            )
         else:
             parser.error('未知支付命令')
     else:
@@ -1830,5 +1897,6 @@ if __name__ == '__main__':
     try:
         sys.exit(main())
     except (BillingError, OSError, ValueError) as exc:
-        print(f'计费网关操作失败：{exc}', file=sys.stderr)
+        safe_msg = redact_review_tokens(str(exc))
+        print(f'计费网关操作失败：{safe_msg}', file=sys.stderr)
         sys.exit(1)

@@ -88,6 +88,59 @@ class BridgeBackendHTTPIntegration(unittest.TestCase):
         self.assertEqual(len(self.backend.call('GET', '/api/state')['items']), 1)
         self.assertEqual(len(self.api.sent), 3)
 
+    def test_payment_review_and_generic_notifications_deliver_once_after_lost_ack(self):
+        self.receive('bind-owner', '你好')
+        self.api.sent.clear()
+        route = '/api/admin/system-notifications'
+        order_id = 'PA20261130080000AABBCCDD11'
+        text = '个人收款待核实\nhttps://example.test/pay/review/rv' + 'a' * 48
+        payload = {'source_type': 'payment_review', 'source_id': order_id, 'text': text}
+        created = self.backend.call('POST', route, {**payload, 'text': '\u3000\t' + text + '\r\n'})
+        replayed = self.backend.call('POST', route, payload)
+        self.assertEqual(created, {**replayed, 'replayed': False})
+        self.assertTrue(replayed['replayed'])
+        review_id = created['notification_id']
+        with self.assertRaises(RequestError) as conflict:
+            self.backend.call('POST', route, {**payload, 'text': text.replace('\n', ' ')})
+        self.assertEqual((conflict.exception.code, conflict.exception.error_code), (409, 'dedupe_conflict'))
+
+        generic = self.app.store.enqueue_system_notification('feature_job', 'F-123', '普通通知', dedupe_key='job:F-123')
+        existing = self.app.store.enqueue_system_notification('feature_job', 'F-123', '重复', dedupe_key='job:F-123')
+        self.assertEqual(existing, generic)
+        self.assertEqual(
+            {(r['source_type'], r['text'], r['recipient_id']) for r in self.backend.outbox()},
+            {('payment_review', text, 'owner-1'), ('feature_job', '普通通知', 'owner-1')},
+        )
+
+        # The server commits the review ACK but the bridge loses its response.
+        acknowledge = self.backend.result
+
+        def lose_review_ack(row_id, *args):
+            response = acknowledge(row_id, *args)
+            if row_id == review_id:
+                raise RequestError('ACK response lost')
+            return response
+
+        with patch.object(self.backend, 'result', side_effect=lose_review_ack), self.assertRaises(RequestError):
+            self.bridge.drain_outbox()
+        self.assertFalse(self.bridge.state['outbox'][review_id]['acked'])
+        self.assertCountEqual([(recipient, body) for recipient, body, *_ in self.api.sent],
+                              [('owner-1', text), ('owner-1', '普通通知')])
+        self.bridge.drain_outbox()
+        self.assertTrue(self.bridge.state['outbox'][review_id]['acked'])
+        self.assertEqual(self.backend.call('POST', route, payload), {**replayed, 'status': 'sent'})
+        self.assertEqual(self.backend.outbox(), [])
+        self.assertEqual(len(self.api.sent), 2)
+
+        # A pre-existing generic row with a colliding key stays owned by its original writer.
+        other_order = 'PA20261130080000AABBCCDD12'
+        original = self.app.store.enqueue_system_notification('feature_job', 'F-124', text,
+                                                               dedupe_key='payment_review:' + other_order)
+        with self.assertRaises(RequestError) as collision:
+            self.backend.call('POST', route, {**payload, 'source_id': other_order})
+        self.assertEqual(collision.exception.error_code, 'dedupe_conflict')
+        self.assertEqual(self.app.store.list_system_notifications('queued'), [original])
+
     def test_real_http_oversize_input_does_not_block_next_message(self):
         first = incoming(mid='oversize', created=time.time())
         first['item_list'][0]['text_item']['text'] = 'x' * 12001

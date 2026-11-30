@@ -1,9 +1,10 @@
 """Multi-tenant physical isolation, boundary enforcement, egress containment, and backup tests."""
 import ast
 import base64
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
 import hashlib
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,8 @@ import secrets
 import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -68,10 +71,10 @@ class TestTenantBoundaryStaticAndBootstrap(unittest.TestCase):
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    self.assertFalse(alias.name == 'server' or alias.name.startswith('server.'),
+                    self.assertNotIn(alias.name.split('.')[0], ('bridge', 'server'),
                                      f'ops/tenants.py must not import {alias.name}')
             elif isinstance(node, ast.ImportFrom) and node.module:
-                self.assertFalse(node.module == 'server' or node.module.startswith('server.'),
+                self.assertNotIn(node.module.split('.')[0], ('bridge', 'server'),
                                  f'ops/tenants.py must not import from {node.module}')
         for protected in (
             'ops/tenants.py',
@@ -1713,6 +1716,184 @@ class TestTenantCloudCommands(unittest.TestCase):
                                                            f"PA_DATA_DIR='{literal_path}'"])
             self.assertEqual(tenants.parse_env_file(env)['PA_DATA_DIR'], str(data.resolve()))
             self.assertEqual(stat.S_IMODE(env.stat().st_mode), 0o600)
+
+
+class TestManualReviewDispatch(unittest.TestCase):
+    def test_claim_failures_domains_and_bounded_unlinked_retries(self):
+        from server import billing_gateway as bg, payment_store
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve() / 'tenants'
+            tenants.billing_init(root, base_url='https://model.example.org/v1', model='fixture',
+                                 api_key='fixture-key', offline=True)
+            tenants.pay_init(root, mode='manual_qr', public_domain='agent.example.org',
+                             manual_qr_payload='synthetic-qr', max_active_tenants=8, offline=True)
+            bdir = tenants.billing_state_dir(root)
+            store = payment_store.PaymentStore(bg.BillingStore(bdir))
+            sender = mock.Mock(return_value={'ok': False, 'error': 'wechat_unlinked'})
+
+            def order():
+                row, secret = store.create_order(order_type='new_tenant', plan_id='starter-30d')
+                store.request_manual_review(row['order_id'], order_secret=secret)
+                return row['order_id']
+
+            def dispatch():
+                return tenants.dispatch_pending_review_notifications(
+                    root, worker_id='fixture-ops', offline=True, offline_sender=sender,
+                )
+
+            def state(oid):
+                with closing(store.billing._connect()) as conn:
+                    return dict(conn.execute('SELECT * FROM payment_review_requests WHERE order_id=?', (oid,)).fetchone())
+
+            # A bad token hash fails one row permanently. It must count against the batch
+            # while allowing the dispatcher to reach the next valid row.
+            first = order()
+            second = order()
+            with mock.patch.object(tenants, '_send_owner_review_notification') as owner_send:
+                skipped = tenants.dispatch_pending_review_notifications(root, offline=True)
+                self.assertEqual(skipped['skipped'], 'offline_sender_unavailable')
+                self.assertEqual(state(first)['notify_attempts'], 0)
+                owner_send.assert_not_called()
+            with closing(store.billing._connect()) as conn, conn:
+                conn.execute("UPDATE payment_review_requests SET review_token_hash=?, requested_at='' WHERE order_id=?",
+                             ('0' * 64, first))
+            log = io.StringIO()
+            with redirect_stderr(log):
+                summary = dispatch()
+            self.assertIn('seal_key_mismatch', log.getvalue())
+            self.assertEqual((summary['dispatched'], summary['failed']), (0, 2))
+            self.assertEqual((state(first)['notify_status'], state(first)['notify_last_error']),
+                             ('failed', 'seal_key_mismatch'))
+            self.assertEqual(sender.call_count, 1)
+            self.assertEqual(state(second)['notify_status'], 'pending')
+            for attempt in range(2, payment_store.MAX_REVIEW_NOTIFY_ATTEMPTS + 1):
+                with closing(store.billing._connect()) as conn, conn:
+                    conn.execute("UPDATE payment_review_requests SET notify_next_attempt_at='' WHERE order_id=?", (second,))
+                self.assertEqual(dispatch()['failed'], 1)
+                row = state(second)
+                self.assertEqual(row['notify_attempts'], attempt)
+                self.assertEqual(row['notify_last_error'], 'wechat_unlinked')
+                if attempt < payment_store.MAX_REVIEW_NOTIFY_ATTEMPTS:
+                    self.assertEqual(row['notify_status'], 'pending')
+                    self.assertTrue(row['notify_next_attempt_at'])
+            self.assertEqual(state(second)['notify_status'], 'failed')
+            self.assertEqual(dispatch()['failed'], 0)
+            self.assertEqual(sender.call_count, payment_store.MAX_REVIEW_NOTIFY_ATTEMPTS)
+
+            # Independently drift the registry before applying and the applied Caddy domain.
+            for wrong_source in ('registry', 'applied'):
+                with self.subTest(wrong_source=wrong_source):
+                    oid = order()
+                    registry = tenants.load_registry(root)
+                    registry['billing']['pay_public_domain'] = (
+                        'other.example.org' if wrong_source == 'registry' else 'agent.example.org'
+                    )
+                    tenants.save_registry(root, registry)
+                    if wrong_source == 'applied':
+                        applied = tenants.load_applied(root)
+                        tenants.save_applied(root, {**applied, 'domain': 'other.example.org'})
+                    sender.reset_mock()
+                    self.assertEqual(dispatch()['failed'], 1)
+                    self.assertEqual((state(oid)['notify_status'], state(oid)['notify_last_error']),
+                                     ('failed', 'domain_mismatch'))
+                    sender.assert_not_called()
+
+    def test_container_helper_constrains_transport_and_output(self):
+        review_token = 'rv' + '9' * 48
+        admin_token = 'fixture-admin-' + 'a' * 32
+        nid = 'sn-' + 'a' * 32
+        msg = tenants._format_manual_review_wechat_text(
+            {'order_id': 'fixture', 'review_token': review_token, 'plan_name': 'See https://shop.example.org'},
+            canonical_domain='agent.example.org',
+        )
+        self.assertEqual(re.findall(r'https?://\S+', msg), ['https://agent.example.org/pay/review/' + review_token])
+        success = {'ok': True, 'notification_id': nid, 'status': 'queued', 'replayed': False}
+        cases = (
+            (200, success, None), (200, {**success, 'status': 'sent'}, None),
+            (200, {**success, 'status': 'uncertain'}, 'owner_notification_uncertain'),
+            (200, {**success, 'status': review_token}, 'loopback_io_error'),
+            (200, {**success, 'notification_id': review_token}, 'loopback_io_error'),
+            (409, {'error': {'code': 'wechat_unlinked'}}, 'wechat_unlinked'),
+            (409, {'error': {'code': 'dedupe_conflict'}}, 'dedupe_conflict'),
+            (409, {'error': {'code': admin_token + review_token}}, 'http_409'),
+            (307, {'location': 'https://other.example.org/' + review_token}, 'http_307'),
+            (200, b' ' * 8192 + json.dumps(success).encode(), 'loopback_io_error'),
+        )
+        for status, body, error in cases:
+            with self.subTest(status=status, error=error):
+                def fake_exec(args, *, check, input_text, timeout):
+                    self.assertFalse(check)
+                    self.assertNotIn(review_token, repr(args))
+                    self.assertNotIn(admin_token, repr(args))
+                    self.assertEqual(args[-4:-1], ['python', '-I', '-c'])
+                    self.assertEqual(json.loads(input_text)['text'], msg)
+                    conn = mock.MagicMock()
+                    resp = conn.getresponse.return_value
+                    resp.status = status
+                    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+                    resp.read.side_effect = lambda size: raw[:size]
+                    token_file = mock.mock_open(read_data=admin_token.encode())
+                    out, err = io.StringIO(), io.StringIO()
+                    stdin = mock.Mock(buffer=io.BytesIO(input_text.encode()))
+                    with mock.patch('builtins.open', token_file), mock.patch.object(sys, 'stdin', stdin), \
+                         mock.patch.object(http.client, 'HTTPConnection', return_value=conn) as connect, \
+                         redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as stopped:
+                        exec(compile(args[-1], '<owner-notify>', 'exec'), {})
+                    connect.assert_called_once_with('127.0.0.1', 8765, timeout=8)
+                    conn.request.assert_called_once_with('POST', '/api/admin/system-notifications',
+                        body=input_text.encode(), headers={'Authorization': 'Bearer ' + admin_token,
+                                                         'Content-Type': 'application/json'})
+                    conn.close.assert_called_once_with()
+                    token_file.assert_called_once_with('/data/runtime/admin.token', 'rb')
+                    token_file().read.assert_called_once_with(4097)
+                    resp.read.assert_called_once_with(8193)
+                    self.assertEqual(err.getvalue(), '')
+                    self.assertNotIn(admin_token, out.getvalue())
+                    self.assertNotIn(review_token, out.getvalue())
+                    return subprocess.CompletedProcess(args, stopped.exception.code, out.getvalue(), err.getvalue())
+
+                with mock.patch.object(tenants, '_resolve_verified_owner_backend_cid', return_value='f' * 64), \
+                     mock.patch.object(tenants, '_run_cmd', side_effect=fake_exec):
+                    if error:
+                        with self.assertRaises(tenants.TenantError) as caught:
+                            tenants._send_owner_review_notification(Path('/fixture-owner'), order_id='fixture', text=msg)
+                        self.assertEqual(str(caught.exception), error)
+                    else:
+                        sent = tenants._send_owner_review_notification(Path('/fixture-owner'), order_id='fixture', text=msg)
+                        self.assertEqual((sent['notification_id'], sent['status']), (nid, body['status']))
+
+    def test_billing_child_diagnostics_redact_review_tokens(self):
+        token = 'rv' + 'f' * 48
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'server').mkdir()
+            (root / 'server' / 'billing_gateway.py').write_text(
+                "import sys\nsys.stderr.write('fixture_error_" + token + "_suffix')\nsys.exit(9)\n",
+                encoding='utf-8',
+            )
+            with mock.patch.object(tenants, 'REPO_ROOT', root), self.assertRaises(tenants.TenantError) as caught:
+                tenants._run_billing_cli(root, ['pay-claim-review-notify'], offline=True,
+                                         uid=os.geteuid(), gid=os.getegid(), image='fixture-image')
+            self.assertIn('exit=9', str(caught.exception))
+            self.assertIn('fixture_error_[REDACTED_REVIEW_TOKEN]_suffix', str(caught.exception))
+            self.assertNotIn(token, str(caught.exception))
+            timeout = subprocess.TimeoutExpired(['fixture', token], 1, output=token, stderr=token)
+            for offline in (True, False):
+                with self.subTest(offline=offline):
+                    target = 'subprocess.run' if offline else 'ops.tenants._run_cmd'
+                    args = dict(uid=os.geteuid(), gid=os.getegid(), image='fixture-image', offline=offline)
+                    def timed_out_dispatch(*_args, **_kwargs):
+                        return tenants._run_billing_cli(root, ['pay-claim-review-notify'], **args)
+                    log = io.StringIO()
+                    with mock.patch(target, side_effect=timeout), \
+                         mock.patch.object(tenants, 'provision_one_pending_order', return_value={'provisioned': False}), \
+                         mock.patch.object(tenants, 'dispatch_pending_review_notifications', side_effect=timed_out_dispatch), \
+                         mock.patch.object(tenants.time, 'sleep'), redirect_stderr(log):
+                        loop = tenants.provision_loop(root, max_iterations=2)
+                    self.assertEqual(loop['iterations'], 2)
+                    self.assertEqual(log.getvalue().count('计费命令执行超时'), 2)
+                    self.assertNotIn(token, log.getvalue())
 
 
 class TestTenantProvisioningRegressions(unittest.TestCase):

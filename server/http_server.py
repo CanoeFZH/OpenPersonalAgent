@@ -61,6 +61,7 @@ MAX_BODY = 65536
 MAX_UPLOAD_BODY = 12 * 1024 * 1024
 MAX_WATCH_TARGET_CHARS = 200
 OWNER = 'single-local-owner'
+OWNER_NOTIFICATION_PATH = '/api/admin/system-notifications'
 
 
 def digest(value):
@@ -1436,6 +1437,37 @@ class Application:
         )
         return {'routine': routine}
 
+    def enqueue_payment_review_notification(self, payload):
+        if set(payload) != {'source_type', 'source_id', 'text'}:
+            raise ValueError('仅支持 source_type、source_id、text 字段')
+        if not isinstance(payload['source_type'], str) or payload['source_type'].strip() != 'payment_review':
+            raise ValueError('不支持的通知来源类型')
+        source_id = string(payload['source_id'], 'source_id', 80)
+        if not re.fullmatch(r'PA[0-9]{14}[0-9A-F]{10,16}', source_id):
+            raise ValueError('source_id 格式无效')
+        raw_text = payload['text']
+        if not isinstance(raw_text, str) or '\x00' in raw_text:
+            raise ValueError('通知正文无效')
+        text = string(raw_text, '通知正文', 1600)
+        dedupe_key = f'payment_review:{source_id}'
+        with self.store.transaction():
+            if not (self.meta_get('wechat_sender') or '').strip():
+                return 409, {'error': {'code': 'wechat_unlinked', 'message': '尚未绑定微信接收者'}}
+            existing = self.store.db.execute(
+                'SELECT id, source_type, source_id, text, status FROM system_notifications WHERE dedupe_key=?',
+                (dedupe_key,),
+            ).fetchone()
+            if existing is None:
+                notification = self.store.enqueue_system_notification(
+                    'payment_review', source_id, text, dedupe_key=dedupe_key,
+                )
+            else:
+                if (existing['source_type'], existing['source_id'], existing['text']) != ('payment_review', source_id, text):
+                    return 409, {'error': {'code': 'dedupe_conflict', 'message': '通知去重键与已有记录内容不一致'}}
+                notification = existing
+            return 200, {'ok': True, 'replayed': existing is not None,
+                         'notification_id': notification['id'], 'status': notification['status']}
+
     def outbox(self):
         """Legacy WeChat outbox: delegates to IMGateway for owner; uses single-WeChat store path in tenant mode."""
         if self.im_gateway is not None:
@@ -1605,6 +1637,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.json_response(501, {'error': {'code': 'unsupported', 'message': '当前隔离租户暂未开放图片/语音分析，请发文字或文档'}})
                     return False
         if self.command not in ('GET', 'POST', 'DELETE'):
+            if raw_path == OWNER_NOTIFICATION_PATH:
+                # Apply the same role and peer checks before the default 501 for unknown verbs.
+                self.dispatch()
+                return False
             if self.server.app.is_runner_header(auth_header):
                 self.json_response(403, {'error': {'code': 'forbidden', 'message': 'runner 令牌无权使用该方法'}})
                 return False
@@ -1857,6 +1893,9 @@ class Handler(BaseHTTPRequestHandler):
             or path.startswith('/api/moa-runner/')
         )
         coordinator_route = path.startswith('/api/feature-coordinator/')
+        if path.startswith('/api/admin/'):
+            if app.tenant_mode or role != 'admin' or not is_loopback or raw_path != path:
+                self.json_response(403, {'error': {'code': 'forbidden', 'message': '该接口仅允许主实例本机回环管理员访问'}}); return
         admin_only_route = (
             (wechat_bridge_route and not app.tenant_mode)
             or path in ('/api/proactive/run', '/api/watch/bootstrap', '/api/watch/run')
@@ -2379,6 +2418,14 @@ class Handler(BaseHTTPRequestHandler):
             result = app.im_gateway.outbox_item(parts[4], connector_id=cid_param)
         elif self.command == 'POST' and len(parts) == 6 and parts[:4] == ['api', 'v1', 'im', 'outbox'] and parts[5] == 'ack':
             result = app.im_gateway.ack_outbox(parts[4], self.body())
+        elif path == OWNER_NOTIFICATION_PATH:
+            if self.command != 'POST':
+                self.raw_response(405, {'Allow': 'POST', 'Content-Type': 'application/json; charset=utf-8'},
+                                  b'{"error":{"code":"method_not_allowed","message":"POST required"}}')
+                return
+            status, result = app.enqueue_payment_review_notification(self.body(8192))
+            self.json_response(status, result)
+            return
         else:
             self.json_response(404, {'error': {'code': 'not_found', 'message': '接口不存在'}}); return
         self.json_response(200, result)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline security, protocol, concurrency, crash-recovery & isolation tests for Alipay self-service payments (PA-124..PA-126)."""
+"""Offline security, protocol, concurrency, crash-recovery & isolation tests for Alipay self-service payments (PA-124..PA-127)."""
 from __future__ import annotations
 
 import ast
@@ -7,12 +7,14 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from html.parser import HTMLParser
 import http.client
 import io
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 from pathlib import Path
@@ -41,6 +43,22 @@ from tests.test_multi_tenant import _make_fake_linux_iptables
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def _node_runtime():
+    return shutil.which('node') or str(
+        Path.home() / '.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node')
+
+
+def _raw_pay_request(app, line, headers='', body=b''):
+    wire = (line + '\r\nHost: paytest.openagent.org\r\n' + headers
+            + f'Content-Length: {len(body)}\r\n\r\n').encode() + body
+    peer = mock.Mock()
+    peer.makefile.return_value = io.BytesIO(wire)
+    output = io.BytesIO()
+    peer.sendall.side_effect = output.write
+    pay_http._PayPortalHandler(peer, ('127.0.0.1', 12345), mock.Mock(app=app))
+    return output.getvalue()
+
+
 class _StrictCspParser(HTMLParser):
     """Inspect the explicitly closed checkout template, including its raw style and script blocks."""
 
@@ -52,6 +70,7 @@ class _StrictCspParser(HTMLParser):
         super().__init__()
         self.stack = []
         self.ids = set()
+        self.hidden_ids = set()
         self.nonces = {'style': [], 'script': []}
         self.blocks = {'style': '', 'script': ''}
         self.doctypes = []
@@ -72,6 +91,8 @@ class _StrictCspParser(HTMLParser):
             if values['id'] in self.ids:
                 raise ValueError(f'duplicate id {values["id"]}')
             self.ids.add(values['id'])
+            if 'hidden' in values.get('class', '').split():
+                self.hidden_ids.add(values['id'])
         if tag in self.nonces:
             self.nonces[tag].append(values.get('nonce'))
         if tag == 'script' and 'src' in values:
@@ -1031,8 +1052,6 @@ class TestPaymentInputBoundaries(unittest.TestCase):
         parser.feed(pay_http._render_pay_html('fixture').decode())
         parser.close()
         # Run the shipped listeners with the same offline Node runtime as the frontend gate.
-        node = shutil.which('node') or str(
-            Path.home() / '.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node')
         harness = r"""
 const assert = require('node:assert/strict');
 const page = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
@@ -1054,6 +1073,11 @@ class Element {
   remove() { this.parentElement.children = this.parentElement.children.filter(node => node !== this); }
   querySelector(tag) { return this.children.find(node => node.tag === tag); }
   setAttribute(key, value) { this.attrs[key] = value; }
+  set className(names) {
+    this.classList.clear();
+    for (const name of names.split(/\s+/).filter(Boolean)) this.classList.add(name);
+  }
+  get className() { return [...this.classList].join(' '); }
   addEventListener(type, fn) { this[type] = fn; }
   focus() { document.activeElement = this; }
 }
@@ -1065,26 +1089,47 @@ const plans = [
 ].map(p => ({...p, order_types:['new_tenant'], price_cny:'10.00'}));
 const orders = [];
 let providerMode = 'alipay_sandbox';
+let order;
+let nextPoll;
+let nextNotify;
+const notices = [];
+function response(body) { return {ok:true, json:async () => body}; }
+function deferred() {
+  let resolve;
+  const promise = new Promise(r => { resolve = r; });
+  return {promise, resolve};
+}
 async function fetch(url, options) {
   if (url === '/pay/api/catalog') {
     return {ok:true, json:async () => ({ok:true, plans, new_tenant_available:true})};
   }
-  assert.equal(url, '/pay/api/orders');
-  orders.push(JSON.parse(options.body));
-  return {ok:true, json:async () => ({
-    ok:true, order:{order_id:'synthetic', status:'pending_payment', provider_mode:providerMode},
-    order_secret:'synthetic-secret', qr_png_base64:'synthetic-png',
-  })};
+  if (url === '/pay/api/orders') {
+    orders.push(JSON.parse(options.body));
+    order = {order_id:'synthetic-' + orders.length, status:'pending_payment', provider_mode:providerMode};
+    return response({ok:true, order:{...order}, order_secret:order.order_id + '-secret', qr_png_base64:'synthetic-png'});
+  }
+  assert.equal(options.headers['X-Order-Secret'], order.order_id + '-secret');
+  if (url.endsWith('/notify-paid')) {
+    assert.equal(url, '/pay/api/orders/' + order.order_id + '/notify-paid');
+    assert.equal(options.method, 'POST');
+    notices.push(JSON.parse(options.body));
+    order = {...order, manual_review_requested:true, manual_review_status:'pending'};
+    return nextNotify ? nextNotify.promise : response({ok:true, order:{...order}});
+  }
+  assert.equal(url, '/pay/api/orders/' + order.order_id);
+  return nextPoll ? nextPoll.promise : response({ok:true, order:{...order}, qr_png_base64:'synthetic-png'});
 }
 const copies = [];
 const timers = new Map();
+let poll;
 function setTimeout(fn, ms) { timers.set(fn, ms); return fn; }
 elements.copyUrlBtn.textContent = '复制 URL';
 elements.copyAuthBtn.textContent = '复制 Bearer';
 require('node:vm').runInNewContext(page.script, {
   document, fetch, navigator:{clipboard:{writeText:async text => copies.push(text)}},
   setTimeout, clearTimeout:timer => timers.delete(timer),
-  setInterval:() => 1, clearInterval() {},
+  setInterval(fn, ms) { assert.equal(ms, 3000); poll = fn; return fn; },
+  clearInterval() { poll = null; },
 });
 async function check() {
   await new Promise(resolve => setImmediate(resolve)); // allow the catalog and its JSON to resolve
@@ -1121,6 +1166,54 @@ async function check() {
   await elements.submitBtn.click();
   const manual = elements.qrWrap.querySelector('img');
   assert.ok(manual && !manual.classList.has('generated-qr'));
+  const {payerNoteInput, notifyPaidBtn, notifyPaidStatus, qrWrap, manualPaidBox} = elements;
+  assert.ok(!manualPaidBox.classList.has('hidden'));
+  payerNoteInput.value = '  转账尾号 1234  ';
+  await poll();
+  assert.equal(payerNoteInput.value, '  转账尾号 1234  ');
+  assert.equal(notifyPaidBtn.disabled, false);
+  const beforeNotify = {...order};
+  nextPoll = deferred();
+  const slowPoll = poll();
+  await notifyPaidBtn.click();
+  assert.deepEqual(notices, [{buyer_note:'转账尾号 1234'}]);
+  assert.equal(qrWrap.querySelector('img'), manual, 'notification must leave the same QR on screen');
+  assert.ok(!qrWrap.classList.has('hidden'));
+  assert.ok(notifyPaidBtn.disabled && payerNoteInput.disabled);
+  assert.match(notifyPaidStatus.textContent, /已提交核款申请/);
+  nextPoll.resolve(response({ok:true, order:beforeNotify, qr_png_base64:'synthetic-png'}));
+  await slowPoll;
+  nextPoll = null;
+  assert.ok(notifyPaidBtn.disabled, 'late pre-submit poll must not undo the accepted review');
+  order.manual_review_status = 'queued';
+  await poll();
+  assert.match(notifyPaidStatus.textContent, /已将核款提醒加入/);
+  assert.equal(qrWrap.querySelector('img'), manual);
+
+  elements.backBtn.click();
+  await elements.submitBtn.click();
+  assert.equal(payerNoteInput.value, '');
+  await notifyPaidBtn.click();
+  order.manual_review_status = 'failed';
+  await poll();
+  assert.match(notifyPaidStatus.textContent, /推送暂时失败.*联系管理员/);
+  assert.ok(notifyPaidBtn.disabled && payerNoteInput.disabled);
+  order.status = 'completed';
+  await poll();
+  assert.ok(qrWrap.classList.has('hidden') && manualPaidBox.classList.has('hidden'));
+
+  // A slow notification for an abandoned order must not reopen it or disable a new order.
+  elements.backBtn.click();
+  await elements.submitBtn.click();
+  nextNotify = deferred();
+  const abandoned = notifyPaidBtn.click();
+  const oldOrder = {...order};
+  elements.backBtn.click();
+  await elements.submitBtn.click();
+  nextNotify.resolve(response({ok:true, order:oldOrder}));
+  await abandoned;
+  assert.equal(notifyPaidBtn.disabled, false);
+  assert.ok(notifyPaidStatus.classList.has('hidden'));
 
   elements.resUrl.textContent = 'synthetic-url';
   elements.resAuth.textContent = 'synthetic-bearer';
@@ -1142,7 +1235,7 @@ async function check() {
 check().catch(error => { console.error(error); process.exitCode = 1; });
 """
         page = {'ids': sorted(parser.ids), 'script': parser.blocks['script']}
-        result = subprocess.run([node, '-e', harness], input=json.dumps(page),
+        result = subprocess.run([_node_runtime(), '-e', harness], input=json.dumps(page),
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -1189,14 +1282,7 @@ check().catch(error => { console.error(error); process.exitCode = 1; });
         app = mock.Mock(enforce_trusted_peer=False)
         app.handle_alipay_notify.return_value = (200, b'success')
         app.resolve_client_ip.return_value = '127.0.0.1'
-        def request(line, headers='', body=b''):
-            wire = (line + '\r\n' + headers + f'Content-Length: {len(body)}\r\n\r\n').encode() + body
-            peer = mock.Mock()
-            peer.makefile.return_value = io.BytesIO(wire)
-            output = io.BytesIO()
-            peer.sendall.side_effect = output.write
-            pay_http._PayPortalHandler(peer, ('127.0.0.1', 12345), mock.Mock(app=app))
-            return output.getvalue()
+        request = partial(_raw_pay_request, app)
         line = 'POST /pay/alipay/notify HTTP/1.1'
         form = 'Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\n'
         for hdr, body in (('', b'a=1'), ('Content-Type: text/plain\r\n', b'a=1'),
@@ -1619,6 +1705,969 @@ class TestPaymentLifecycle(unittest.TestCase):
                 with self.subTest(field=next(iter(changes))), mock.patch.dict(docker.networks[ingress], changes):
                     with self.assertRaises(tenants.TenantError):
                         self.apply()
+
+
+class TestManualWeChatReviewAndOneTapApproval(unittest.TestCase):
+    """Comprehensive tests for buyer-triggered WeChat manual review and one-tap approval (PA-127)."""
+
+    def _setup_manual_store(self, td: Path, *, clock=None):
+        bdir = td / 'billing'
+        bdir.mkdir(parents=True, exist_ok=True)
+        clk = clock or _MutableClock()
+        bg.save_upstream_config(
+            bdir,
+            base_url='https://api.deepseek.com',
+            model='deepseek-chat',
+            api_key='sk-review-test',
+            currency='CNY',
+            default_input_price_micro=2_000_000,
+            default_output_price_micro=3_000_000,
+        )
+        alipay.save_alipay_config(
+            bdir,
+            mode='manual_qr',
+            public_domain='paytest.openagent.org',
+            manual_qr_payload='https://qr.alipay.com/fkx1234567890abcdef',
+            manual_payee_name='个人助手',
+            manual_notice='付款后请点击通知核款',
+        )
+        pstore_mod.ensure_claim_seal_key(bdir, clock=clk)
+        pstore_mod.ensure_default_plans(bdir, clock=clk)
+        pstore_mod.save_capacity_snapshot(
+            bdir,
+            max_active_tenants=4,
+            current_tenant_ids=['alice'],
+            headroom_ok=True,
+            provisioner_enabled=True,
+            provisioner_heartbeat_at=bg.utc_now_iso(clk()),
+            clock=clk,
+        )
+        bstore = bg.BillingStore(bdir, clock=clk)
+        bstore.upsert_account(
+            'alice',
+            virtual_key='pa_vk_alice_review_test_0001_0123456789',
+            instance_id='a' * 32,
+            initial_microcredits=5_000_000,
+            note='seed',
+        )
+        pstore = pstore_mod.PaymentStore(bstore)
+        return bdir, bstore, pstore, clk
+
+    def test_review_key_is_initialized_only_for_an_eligible_request(self):
+        with tempfile.TemporaryDirectory() as td:
+            bdir, billing, store, clock = self._setup_manual_store(Path(td))
+            key = bdir / 'claim_seal.key'
+            key.unlink()
+            order, secret = store.create_order(order_type='new_tenant', plan_id='starter-30d')
+            oid = order['order_id']
+            expiring, expiring_secret = store.create_order(order_type='new_tenant', plan_id='starter-30d')
+            with closing(billing._connect()) as conn:
+                conn.execute('UPDATE payment_orders SET expires_at=? WHERE order_id=?',
+                             (bg.utc_now_iso(clock()), expiring['order_id']))
+            def reject(order_id, supplied, code):
+                with self.assertRaises(pstore_mod.PaymentError) as caught:
+                    store.request_manual_review(order_id, order_secret=supplied)
+                self.assertEqual(caught.exception.code, code)
+                self.assertFalse(key.exists())
+                with closing(billing._connect()) as conn:
+                    self.assertEqual(conn.execute('SELECT count(*) FROM payment_review_requests').fetchone()[0], 0)
+                    status = conn.execute('SELECT status FROM payment_orders WHERE order_id=?',
+                                          (expiring['order_id'],)).fetchone()[0]
+                    self.assertEqual(status, 'pending_payment')
+
+            with self.assertRaises(pstore_mod.PaymentError) as poll_error:
+                store.get_order_for_client(oid, order_secret='incorrect-order-secret')
+            self.assertEqual(poll_error.exception.code, 'forbidden')
+            reject(oid, '', 'forbidden')
+            reject(oid, 'incorrect-order-secret', 'forbidden')
+            reject('PA20261130080000AABBCCDD1122', secret, 'forbidden')
+            reject(expiring['order_id'], expiring_secret, 'order_not_pending')
+            with closing(billing._connect()) as conn:
+                conn.execute("UPDATE payment_orders SET provider_mode='alipay_prod', provider_env='prod' WHERE order_id=?", (oid,))
+            reject(oid, secret, 'not_manual_order')
+            with closing(billing._connect()) as conn:
+                conn.execute("UPDATE payment_orders SET provider_mode='manual_qr', provider_env='manual' WHERE order_id=?", (oid,))
+
+            # The CLI and two independent stores may publish the first key simultaneously.
+            stores = [pstore_mod.PaymentStore(bg.BillingStore(bdir, clock=clock)) for _ in range(2)]
+            barrier = threading.Barrier(3)
+            def request(instance):
+                barrier.wait(timeout=5)
+                return instance.request_manual_review(oid, order_secret=secret)
+            def initialize():
+                barrier.wait(timeout=5)
+                return pstore_mod.ensure_claim_seal_key(bdir, clock=clock)
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                requests = [pool.submit(request, instance) for instance in stores]
+                initialized = pool.submit(initialize)
+                self.assertEqual(sorted(f.result()['already_requested'] for f in requests), [False, True])
+                self.assertEqual(initialized.result(), pstore_mod.load_claim_seal_key(bdir))
+            claim = store.claim_review_notification_lease('init-worker')
+            self.assertTrue(claim['claimed'])
+            self.assertTrue(store.inspect_review_by_token(claim['notification']['review_token'])['review']['actionable'])
+            key.unlink()
+            self.assertTrue(store.request_manual_review(oid, order_secret=secret)['already_requested'])
+            self.assertFalse(key.exists())
+
+    def test_review_dispatch_empty_queue_and_abandoned_final_lease(self):
+        with tempfile.TemporaryDirectory() as td:
+            bdir, billing, store, clock = self._setup_manual_store(Path(td))
+            key = bdir / 'claim_seal.key'
+            key.unlink()
+            self.assertEqual(store.claim_review_notification_lease('idle-worker'), {'ok': True, 'claimed': False})
+            self.assertFalse(key.exists())
+            order, secret = store.create_order(order_type='new_tenant', plan_id='starter-30d')
+            oid = order['order_id']
+            store.request_manual_review(oid, order_secret=secret)
+            for attempt in range(1, pstore_mod.MAX_REVIEW_NOTIFY_ATTEMPTS + 1):
+                claim = store.claim_review_notification_lease('crash-worker', lease_seconds=15)
+                self.assertTrue(claim['claimed'])
+                self.assertEqual(claim['notification']['attempts'], attempt)
+                self.assertFalse(store.claim_review_notification_lease('waiting-worker')['claimed'])
+                clock.advance(16)
+            expired = store.claim_review_notification_lease('recovery-worker')
+            self.assertFalse(expired['claimed'])
+            self.assertEqual((expired['error'], expired['order_id']), ('lease_expired', oid))
+            self.assertEqual(store.get_order_for_client(oid, order_secret=secret)['manual_review_status'], 'failed')
+            self.assertEqual(store.claim_review_notification_lease('recovery-worker'), {'ok': True, 'claimed': False})
+            with self.assertRaises(pstore_mod.PaymentConflictError) as caught:
+                store.ack_review_notification_lease(oid, worker_id='crash-worker',
+                                                    lease_gen=claim['notification']['lease_gen'], outcome='queued')
+            self.assertEqual(caught.exception.code, 'lease_lost')
+
+    def test_review_errors_redact_tokens_adjacent_to_other_text(self):
+        from ops import feature_diag
+
+        token = 'rv' + 'c' * 48
+        detail = 'owner_error_' + token + '。处理失败'
+        self.assertNotIn(token, feature_diag.redact_text(detail))
+        with tempfile.TemporaryDirectory() as td:
+            _, billing, store, _ = self._setup_manual_store(Path(td))
+            order, secret = store.create_order(order_type='new_tenant', plan_id='starter-30d')
+            oid = order['order_id']
+            store.request_manual_review(oid, order_secret=secret)
+            claim = store.claim_review_notification_lease('error-worker')
+            store.ack_review_notification_lease(oid, worker_id='error-worker',
+                                                lease_gen=claim['notification']['lease_gen'],
+                                                outcome='failed', error_message=detail)
+            with closing(billing._connect()) as conn:
+                error = conn.execute('SELECT notify_last_error FROM payment_review_requests WHERE order_id=?',
+                                     (oid,)).fetchone()[0]
+            self.assertIn('[REDACTED_REVIEW_TOKEN]', error)
+            self.assertNotIn(token, error)
+
+    def test_inspect_uses_one_snapshot_and_checks_expiry_after_lock(self):
+        with tempfile.TemporaryDirectory() as td:
+            bdir, billing, store, clock = self._setup_manual_store(Path(td))
+            order, secret = store.create_order(order_type='new_tenant', plan_id='starter-30d')
+            oid = order['order_id']
+            store.request_manual_review(oid, order_secret=secret)
+            token = store.claim_review_notification_lease('inspect-worker')['notification']['review_token']
+            writer = pstore_mod.PaymentStore(bg.BillingStore(bdir, clock=clock))
+
+            # A separate process can cancel after inspect reads the review, before it reads the order.
+            with closing(billing._connect()) as reader:
+                def cancel_between_reads(query):
+                    if query.startswith('SELECT * FROM payment_orders'):
+                        writer.cancel_order(oid)
+                reader.set_trace_callback(cancel_between_reads)
+                with mock.patch.object(billing, '_connect', return_value=reader):
+                    view = store.inspect_review_by_token(token)['review']
+            self.assertEqual((view['status'], view['review_decision'], view['actionable']),
+                             ('pending_payment', '', True))
+            current = store.inspect_review_by_token(token)['review']
+            self.assertEqual((current['status'], current['review_decision']), ('cancelled', 'cancelled'))
+
+            # Acquiring the reader connection can span the remainder of the link lifetime.
+            connect = billing._connect
+            def connect_after_expiry():
+                clock.advance(pstore_mod.DEFAULT_ORDER_TTL_SECONDS + 1)
+                return connect()
+            with mock.patch.object(billing, '_connect', side_effect=connect_after_expiry):
+                with self.assertRaises(pstore_mod.PaymentError) as caught:
+                    store.inspect_review_by_token(token)
+            self.assertEqual(caught.exception.status, 410)
+
+    def test_v2_upgrade_seal_key_guard_and_buyer_notify_paid_boundaries(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            bdir, bstore, pstore, clk = self._setup_manual_store(base)
+
+            # Simulate an existing live v2 billing.sqlite3 created before payment_review_requests existed.
+            order_before, secret_before = pstore.create_order(
+                order_type='new_tenant', plan_id='starter-30d', client_ip='203.0.113.10',
+            )
+            with closing(bstore._connect()) as conn, conn:
+                conn.execute('DROP TABLE payment_review_requests')
+                uv = int(conn.execute('PRAGMA user_version').fetchone()[0])
+                self.assertEqual(uv, bg.BILLING_SCHEMA_VERSION)
+            # Re-initializing BillingStore on v2 DB must idempotently create payment_review_requests & indexes.
+            bstore2 = bg.BillingStore(bdir, clock=clk)
+            pstore = pstore_mod.PaymentStore(bstore2)
+            with closing(bstore2._connect()) as conn:
+                tbl = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='payment_review_requests'"
+                ).fetchone()
+                self.assertIsNotNone(tbl)
+                self.assertEqual(int(conn.execute('PRAGMA user_version').fetchone()[0]), bg.BILLING_SCHEMA_VERSION)
+                # Existing balance & in-flight order survived upgrade untouched.
+                acct = conn.execute("SELECT balance_microcredits FROM billing_accounts WHERE tenant_id='alice'").fetchone()
+                self.assertEqual(int(acct['balance_microcredits']), 5_000_000)
+                cnt = conn.execute('SELECT COUNT(*) FROM payment_review_requests').fetchone()[0]
+                self.assertEqual(cnt, 0)
+
+            # QR creation & status polling NEVER create review requests.
+            polled = pstore.get_order_for_client(order_before['order_id'], order_secret=secret_before)
+            self.assertFalse(polled['manual_review_requested'])
+            self.assertEqual(polled['manual_review_status'], '')
+
+            # Official alipay_prod order rejects manual review trigger.
+            priv, pub = _gen_rsa_pair()
+            prod_dir = base / 'prod-billing'
+            prod_dir.mkdir()
+            bg.save_upstream_config(
+                prod_dir, base_url='https://api.deepseek.com', model='deepseek-chat', api_key='sk-prod',
+            )
+            alipay.save_alipay_config(
+                prod_dir, mode='alipay_prod', public_domain='paytest.openagent.org',
+                app_id='2021000123456789', seller_id='2088102146225135',
+                app_private_key_pem=priv, alipay_public_key_pem=pub,
+            )
+            pstore_mod.ensure_claim_seal_key(prod_dir, clock=clk)
+            pstore_mod.ensure_default_plans(prod_dir, clock=clk)
+            pstore_mod.save_capacity_snapshot(
+                prod_dir, max_active_tenants=4, current_tenant_ids=[], headroom_ok=True,
+                provisioner_enabled=True, provisioner_heartbeat_at=bg.utc_now_iso(clk()), clock=clk,
+            )
+            prod_store = pstore_mod.PaymentStore(bg.BillingStore(prod_dir, clock=clk))
+            fake_cli = mock.Mock()
+            fake_cli.precreate.return_value = {'qr_code': 'https://qr.alipay.com/bax_prod_fixture'}
+            prod_ord, prod_sec = prod_store.create_order(
+                order_type='new_tenant', plan_id='starter-30d', client_ip='203.0.113.11', alipay_client=fake_cli,
+            )
+            with self.assertRaises(pstore_mod.PaymentConflictError) as ctx:
+                prod_store.request_manual_review(prod_ord['order_id'], order_secret=prod_sec, buyer_note='hi')
+            self.assertEqual(ctx.exception.code, 'not_manual_order')
+
+            # Input boundary checks on /pay/api/orders/<id>/notify-paid.
+            portal = pay_http.PayPortalApp(pstore, clock_mono=clk.monotonic)
+            oid = order_before['order_id']
+            # Wrong secret rejected.
+            with self.assertRaises(pstore_mod.PaymentError) as ctx_s:
+                portal.handle_notify_paid('203.0.113.10', oid, 'wrong-secret-0123456789', {'buyer_note': 'x'})
+            self.assertEqual(ctx_s.exception.status, 403)
+            # Unsupported fields, overlong note, and control characters rejected without creating rows.
+            self.assertEqual(portal.handle_notify_paid('203.0.113.10', oid, secret_before, {'extra': 1})[0], 400)
+            with self.assertRaises(pstore_mod.PaymentError):
+                portal.handle_notify_paid('203.0.113.10', oid, secret_before, {'buyer_note': 'a' * 81})
+            with self.assertRaises(pstore_mod.PaymentError):
+                portal.handle_notify_paid('203.0.113.10', oid, secret_before, {'buyer_note': 'line1\nline2'})
+            with closing(bstore2._connect()) as conn:
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM payment_review_requests').fetchone()[0], 0)
+
+            # Concurrent buyer clicks with different notes freeze the FIRST accepted note & yield ONE row/token.
+            def _click(note):
+                return pstore.request_manual_review(oid, order_secret=secret_before, buyer_note=note)
+
+            first = _click('原始备注 8899')
+            self.assertFalse(first['already_requested'])
+            self.assertTrue(first['order']['manual_review_requested'])
+            self.assertEqual(first['order']['manual_review_status'], 'pending')
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                reps = list(pool.map(_click, ['改写1', '改写2', '改写3', '改写4']))
+            self.assertTrue(all(r['already_requested'] for r in reps))
+            with closing(bstore2._connect()) as conn:
+                rows = conn.execute('SELECT * FROM payment_review_requests WHERE order_id=?', (oid,)).fetchall()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]['buyer_note'], '原始备注 8899')
+                stored_hash = rows[0]['review_token_hash']
+
+            # Pending review yields identical token across restart; missing or replaced key fails closed!
+            claim1 = pstore.claim_review_notification_lease('worker-1', lease_seconds=30)
+            self.assertTrue(claim1['claimed'])
+            tok1 = claim1['notification']['review_token']
+            self.assertRegex(tok1, r'^rv[0-9a-f]{48}$')
+            self.assertEqual(bg.sha256_text(tok1), stored_hash)
+            # Fail lease and retry after fresh PaymentStore restart -> identical token!
+            pstore.ack_review_notification_lease(
+                oid, worker_id='worker-1', lease_gen=claim1['notification']['lease_gen'],
+                outcome='failed', error_message='transient', retry_delay_seconds=10,
+            )
+            clk.advance(15)
+            pstore_restarted = pstore_mod.PaymentStore(bg.BillingStore(bdir, clock=clk))
+            claim2 = pstore_restarted.claim_review_notification_lease('worker-2', lease_seconds=30)
+            self.assertTrue(claim2['claimed'])
+            self.assertEqual(claim2['notification']['review_token'], tok1)
+            pstore_restarted.ack_review_notification_lease(
+                oid, worker_id='worker-2', lease_gen=claim2['notification']['lease_gen'],
+                outcome='failed', error_message='transient2', retry_delay_seconds=10,
+            )
+            clk.advance(15)
+
+            # Missing claim_seal.key cannot silently regenerate while an unconsumed review exists.
+            orig_key_bytes = (bdir / 'claim_seal.key').read_bytes()
+            (bdir / 'claim_seal.key').unlink()
+            with self.assertRaisesRegex(pstore_mod.PaymentError, '密封密钥缺失'):
+                pstore_mod.ensure_claim_seal_key(bdir, clock=clk)
+            # Replaced claim_seal.key fails closed on dispatch without issuing a mismatched link!
+            bad_key = {'version': 1, 'key_b64': base64.b64encode(b'\x11' * 32).decode('ascii'), 'created_at': bg.utc_now_iso(clk())}
+            (bdir / 'claim_seal.key').write_text(json.dumps(bad_key))
+            os.chmod(bdir / 'claim_seal.key', 0o600)
+            bad_claim = pstore_restarted.claim_review_notification_lease('worker-3', lease_seconds=30)
+            self.assertFalse(bad_claim['claimed'])
+            self.assertEqual(bad_claim.get('error'), 'seal_key_mismatch')
+            # Restore original key cleanly.
+            (bdir / 'claim_seal.key').write_bytes(orig_key_bytes)
+            os.chmod(bdir / 'claim_seal.key', 0o600)
+
+            # Rate limit exhaustion on notify-paid creates zero work.
+            for _ in range(15):
+                st, _ = portal.handle_notify_paid('198.51.100.5', oid, secret_before, {'buyer_note': 'spam'})
+            self.assertEqual(st, 429)
+
+    def test_atomic_review_settlement_races_rollback_cli_closure_and_honest_outcomes(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            bdir, bstore, pstore, clk = self._setup_manual_store(base)
+
+            def _make_order_and_token(order_type='topup', plan_id='topup-20', target_tid='alice', note=''):
+                ord_d, sec = pstore.create_order(
+                    order_type=order_type, plan_id=plan_id, target_tenant_id=target_tid,
+                    client_ip=f'203.0.113.{secrets.randbelow(200) + 10}',
+                )
+                pstore.request_manual_review(ord_d['order_id'], order_secret=sec, buyer_note=note)
+                cl = pstore.claim_review_notification_lease('w-test', lease_seconds=30)
+                self.assertTrue(cl['claimed'])
+                tok = cl['notification']['review_token']
+                pstore.ack_review_notification_lease(
+                    ord_d['order_id'], worker_id='w-test', lease_gen=cl['notification']['lease_gen'],
+                    outcome='queued', owner_notification_id='sys-1',
+                )
+                return ord_d, sec, tok
+
+            # 1. Invalid token, wrong order_id, wrong amount_cents create ZERO receipts/grants.
+            ord1, _, tok1 = _make_order_and_token('topup', 'topup-20', 'alice', 'alice topup')
+            with self.assertRaises(pstore_mod.PaymentError) as e_bad:
+                pstore.approve_review_by_token('rv' + '0' * 48, order_id=ord1['order_id'], amount_cents=2000)
+            self.assertEqual(e_bad.exception.status, 404)
+            with self.assertRaises(pstore_mod.PaymentConflictError) as e_oid:
+                pstore.approve_review_by_token(tok1, order_id='PA20260101000000ABCDEF012345', amount_cents=2000)
+            self.assertEqual(e_oid.exception.code, 'review_order_mismatch')
+            with self.assertRaises(pstore_mod.PaymentError) as e_amt:
+                pstore.approve_review_by_token(tok1, order_id=ord1['order_id'], amount_cents=1999)
+            self.assertEqual(e_amt.exception.code, 'amount_mismatch')
+            with closing(bstore._connect()) as conn:
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM payment_receipts').fetchone()[0], 0)
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM entitlement_grants').fetchone()[0], 0)
+
+            # 2. Injected failure between settlement and token consumption rolls back BOTH!
+            def _boom(_conn):
+                raise RuntimeError('injected crash before token consume')
+
+            with self.assertRaisesRegex(RuntimeError, 'injected crash'):
+                pstore.approve_review_by_token(
+                    tok1, order_id=ord1['order_id'], amount_cents=2000, _after_settle_hook=_boom,
+                )
+            with closing(bstore._connect()) as conn:
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM payment_receipts').fetchone()[0], 0)
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM entitlement_grants').fetchone()[0], 0)
+                rev_row = conn.execute('SELECT * FROM payment_review_requests WHERE order_id=?', (ord1['order_id'],)).fetchone()
+                self.assertEqual(rev_row['review_token_consumed_at'], '')
+                self.assertEqual(int(conn.execute("SELECT balance_microcredits FROM billing_accounts WHERE tenant_id='alice'").fetchone()[0]), 5_000_000)
+
+            # 3. Race approve vs approve on independent connections -> credits EXACTLY ONCE!
+            def _approve_race(_idx):
+                try:
+                    return ('ok', pstore.approve_review_by_token(
+                        tok1, order_id=ord1['order_id'], amount_cents=2000, receipt_ref='ALI2026REAL0001',
+                    ))
+                except pstore_mod.PaymentError as exc:
+                    return ('err', exc.code)
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                outcomes = list(pool.map(_approve_race, range(4)))
+            oks = [r for k, r in outcomes if k == 'ok']
+            errs = [r for k, r in outcomes if k == 'err']
+            self.assertEqual(len(oks), 1)
+            self.assertEqual(len(errs), 3)
+            self.assertTrue(all(c == 'review_already_handled' for c in errs))
+            self.assertEqual(oks[0]['outcome'], 'completed')
+            self.assertNotIn('account', oks[0])  # strict allowlist: never leaks account internals
+            with closing(bstore._connect()) as conn:
+                bal = int(conn.execute("SELECT balance_microcredits FROM billing_accounts WHERE tenant_id='alice'").fetchone()[0])
+                self.assertEqual(bal, 25_000_000)  # 5 + 20 exactly once!
+
+            # 4. Duplicate genuine receipt across orders rejected with sanitized error NOT naming ord1!
+            ord2, _, tok2 = _make_order_and_token('topup', 'topup-20', 'alice')
+            with self.assertRaises(pstore_mod.PaymentConflictError) as e_dup:
+                pstore.approve_review_by_token(
+                    tok2, order_id=ord2['order_id'], amount_cents=2000, receipt_ref='ALI2026REAL0001',
+                )
+            self.assertEqual(e_dup.exception.code, 'duplicate_receipt_conflict')
+            self.assertNotIn(ord1['order_id'], str(e_dup.exception))
+
+            # 5. Race approve vs cancel -> exactly ONE wins!
+            def _race_ac(kind):
+                try:
+                    if kind == 'approve':
+                        return ('approve', pstore.approve_review_by_token(tok2, order_id=ord2['order_id'], amount_cents=2000))
+                    return ('cancel', pstore.cancel_review_by_token(tok2, order_id=ord2['order_id']))
+                except pstore_mod.PaymentError as exc:
+                    return ('err', exc.code)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                res_ac = list(pool.map(_race_ac, ['approve', 'cancel']))
+            winners = [k for k, _ in res_ac if k in ('approve', 'cancel')]
+            self.assertEqual(len(winners), 1)
+
+            # 6. New purchase one-tap approve -> paid_pending_provision, [wx-one-tap] audit tag, buyer-only claim preserved.
+            ord_new, sec_new, tok_new = _make_order_and_token('new_tenant', 'starter-30d', '')
+            app_new = pstore.approve_review_by_token(tok_new, order_id=ord_new['order_id'], amount_cents=1990)
+            self.assertEqual(app_new['outcome'], 'paid_pending_provision')
+            self.assertTrue(app_new['synthetic_receipt'])
+            with closing(bstore._connect()) as conn:
+                rec = conn.execute('SELECT * FROM payment_receipts WHERE order_id=?', (ord_new['order_id'],)).fetchone()
+                self.assertEqual(rec['provider_trade_no'], f'wx-one-tap-{ord_new["order_id"]}')
+                self.assertIn('[wx-one-tap]', rec['operator_note'])
+            # Buyer cannot claim until provisioned; inspect shows minimal already_handled status.
+            insp = pstore.inspect_review_by_token(tok_new)
+            self.assertFalse(insp['review']['actionable'])
+            self.assertTrue(insp['review']['already_handled'])
+            self.assertNotIn('buyer_note', insp['review'])
+
+            # 7. Cancel releases reserved capacity slot.
+            ord_c, _, tok_c = _make_order_and_token('new_tenant', 'starter-30d', '')
+            canc_res = pstore.cancel_review_by_token(tok_c, order_id=ord_c['order_id'], reason='unpaid')
+            self.assertEqual(canc_res['outcome'], 'cancelled')
+            with closing(bstore._connect()) as conn:
+                cap = conn.execute('SELECT status FROM capacity_reservations WHERE slot_key=?', (ord_c['order_id'],)).fetchone()
+                self.assertEqual(cap['status'], 'released')
+
+            # 8. CLI decision immediately invalidates web review token.
+            ord_cli, _, tok_cli = _make_order_and_token('topup', 'topup-20', 'alice')
+            pstore.cancel_order(ord_cli['order_id'], reason='cli_cancelled')
+            with self.assertRaises(pstore_mod.PaymentConflictError) as e_cli:
+                pstore.approve_review_by_token(tok_cli, order_id=ord_cli['order_id'], amount_cents=2000)
+            self.assertEqual(e_cli.exception.code, 'review_already_handled')
+
+            # 9. Frozen topup target reports honest needs_review outcome without crediting.
+            ord_frz, _, tok_frz = _make_order_and_token('topup', 'topup-20', 'alice')
+            bstore.set_status('alice', 'frozen')
+            frz_res = pstore.approve_review_by_token(tok_frz, order_id=ord_frz['order_id'], amount_cents=2000)
+            self.assertEqual(frz_res['outcome'], 'needs_review')
+            self.assertTrue(frz_res['needs_review'])
+            bstore.set_status('alice', 'active')
+
+            # 10. Missing capacity reservation on new_tenant reports honest paid_late_review.
+            ord_ns, _, tok_ns = _make_order_and_token('new_tenant', 'starter-30d', '')
+            with closing(bstore._connect()) as conn, conn:
+                conn.execute("UPDATE capacity_reservations SET status='expired' WHERE slot_key=?", (ord_ns['order_id'],))
+            ns_res = pstore.approve_review_by_token(tok_ns, order_id=ord_ns['order_id'], amount_cents=1990)
+            self.assertEqual(ns_res['outcome'], 'paid_late_review')
+            self.assertTrue(ns_res['needs_review'])
+
+            # 11. Expired token/order rejected with 410 and leaves zero receipt.
+            ord_exp, _, tok_exp = _make_order_and_token('topup', 'topup-20', 'alice')
+            clk.advance(pstore.order_ttl_seconds + 5)
+            with self.assertRaises(pstore_mod.PaymentError) as e_exp:
+                pstore.approve_review_by_token(tok_exp, order_id=ord_exp['order_id'], amount_cents=2000)
+            self.assertEqual(e_exp.exception.status, 410)
+            with self.assertRaises(pstore_mod.PaymentError) as e_exp_i:
+                pstore.inspect_review_by_token(tok_exp)
+            self.assertEqual(e_exp_i.exception.status, 410)
+
+    def test_buyer_notify_and_review_raw_http_boundaries(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, billing, store, clk = self._setup_manual_store(Path(td))
+            portal = pay_http.PayPortalApp(store, clock_mono=clk.monotonic)
+            order, secret = store.create_order(
+                order_type='topup', plan_id='topup-20', target_tenant_id='alice', client_ip='192.0.2.1')
+            oid = order['order_id']
+            notify = f'/pay/api/orders/{oid}/notify-paid'
+            buyer_header = f'X-Order-Secret: {secret}\r\n'
+            review_prefix = '/pay/api/review/'
+
+            def post(path, headers, body, expected_status, error=''):
+                wire = _raw_pay_request(portal, f'POST {path} HTTP/1.1',
+                                        'Content-Type: application/json\r\n' + headers, body)
+                head, raw = wire.split(b'\r\n\r\n', 1)
+                line, fields = head.split(b'\r\n', 1)
+                self.assertEqual(int(line.split()[1]), expected_status, path)
+                reply_headers = http.client.parse_headers(io.BytesIO(fields))
+                self.assertEqual(reply_headers.get_content_type(), 'application/json')
+                self.assertEqual(reply_headers['Cache-Control'], 'no-store')
+                if path.startswith(review_prefix):
+                    self.assertEqual(reply_headers.get_all('X-Robots-Tag'), ['noindex, nofollow'])
+                doc = json.loads(raw)
+                if error:
+                    self.assertEqual(doc['error']['code'], error, path)
+                return doc
+
+            too_large = b' ' * (pay_http.MAX_API_BODY_BYTES + 1)
+            post(notify, buyer_header * 2, b'{}', 400, 'invalid_header')
+            post(notify, buyer_header, too_large, 413, 'payload_too_large')
+            post(notify, buyer_header, b'{', 400, 'invalid_json')
+            post(notify, buyer_header, br'{"buyer_note":"\ud800"}', 400, 'invalid_field')
+            with closing(billing._connect()) as conn:
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM payment_review_requests').fetchone()[0], 0)
+            self.assertTrue(post(notify, buyer_header, b'{}', 200)['order']['manual_review_requested'])
+            claimed = store.claim_review_notification_lease('wire-test')
+            token = claimed['notification']['review_token']
+            owner_header = f'X-Review-Token: {token}\r\n'
+            bodies = {
+                'inspect': {},
+                'approve': {'order_id': oid, 'amount_cents': 2000},
+                'cancel': {'order_id': oid},
+            }
+            for action, fields in bodies.items():
+                with self.subTest(action=action):
+                    path = review_prefix + action
+                    valid_body = json.dumps(fields).encode()
+                    post(path, owner_header * 2, valid_body, 400, 'invalid_header')
+                    post(path, owner_header, json.dumps({**fields, 'extra': 1}).encode(), 400, 'invalid_request')
+                    post(path, owner_header, b'{', 400, 'invalid_json')
+                    post(path, owner_header, too_large, 413, 'payload_too_large')
+                    post(path, owner_header + 'X-PA-Client-IP: invalid\r\n', valid_body, 400, 'invalid_client_ip')
+            preview = _raw_pay_request(portal, f'HEAD /pay/review/{token} HTTP/1.1')
+            head, raw = preview.split(b'\r\n\r\n', 1)
+            self.assertEqual(head.split()[1], b'405')
+            self.assertIn(b'X-Robots-Tag: noindex, nofollow', head)
+            self.assertEqual(raw, b'')
+
+            # Independent synthetic clients exercise both quotas against the real limiter.
+            inspector = owner_header + 'X-PA-Client-IP: 192.0.2.2\r\n'
+            for _ in range(30):
+                post(review_prefix + 'inspect', inspector, b'{}', 200)
+            post(review_prefix + 'inspect', inspector, b'{}', 429, 'rate_limit_exceeded')
+            operator = owner_header + 'X-PA-Client-IP: 192.0.2.3\r\n'
+            for _ in range(10):
+                for action in ('approve', 'cancel'):
+                    post(review_prefix + action, operator, b'{"extra":1}', 400, 'invalid_request')
+            for action in ('approve', 'cancel'):
+                post(review_prefix + action, operator, json.dumps(bodies[action]).encode(), 429, 'rate_limit_exceeded')
+            self.assertTrue(post(review_prefix + 'inspect', owner_header, b'{}', 200)['review']['actionable'])
+            with closing(billing._connect()) as conn:
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM payment_receipts').fetchone()[0], 0)
+                self.assertEqual(conn.execute("SELECT balance_microcredits FROM billing_accounts WHERE tenant_id='alice'").fetchone()[0], 5_000_000)
+            approved = post(review_prefix + 'approve', owner_header, json.dumps(bodies['approve']).encode(), 200)
+            self.assertEqual(approved['outcome'], 'completed')
+            post(review_prefix + 'cancel', owner_header, json.dumps(bodies['cancel']).encode(), 409, 'review_already_handled')
+            second, second_secret = store.create_order(
+                order_type='topup', plan_id='topup-20', target_tenant_id='alice', client_ip='192.0.2.4')
+            second_oid = second['order_id']
+            store.request_manual_review(second_oid, order_secret=second_secret)
+            second_token = store.claim_review_notification_lease('wire-test')['notification']['review_token']
+            cancelled = post(review_prefix + 'cancel', f'X-Review-Token: {second_token}\r\n',
+                             json.dumps({'order_id': second_oid}).encode(), 200)
+            self.assertEqual(cancelled['outcome'], 'cancelled')
+
+    def test_review_portal_csp_headless_js_and_preview_zero_side_effects(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            _, bstore, pstore, clk = self._setup_manual_store(base)
+            ord_d, sec = pstore.create_order(order_type='topup', plan_id='topup-20', target_tenant_id='alice', client_ip='203.0.113.20')
+            pstore.request_manual_review(
+                ord_d['order_id'], order_secret=sec, buyer_note='<img src=x> https://evil.example/phish',
+            )
+            cl = pstore.claim_review_notification_lease('w-ui', lease_seconds=30)
+            tok = cl['notification']['review_token']
+
+            portal = pay_http.PayPortalApp(pstore, clock_mono=clk.monotonic)
+            _req = partial(_raw_pay_request, portal)
+
+            # Two consecutive GET /pay/review/<token> responses: distinct nonces, strict CSP, noindex, ZERO order data/token!
+            nonces = []
+            for _ in range(2):
+                resp = _req(f'GET /pay/review/{tok} HTTP/1.1')
+                head, html = resp.split(b'\r\n\r\n', 1)
+                status, raw_hdrs = head.split(b'\r\n', 1)
+                self.assertEqual(status.split()[1], b'200')
+                hdrs = http.client.parse_headers(io.BytesIO(raw_hdrs))
+                self.assertEqual(hdrs['Cache-Control'], 'no-store')
+                self.assertEqual(hdrs['Referrer-Policy'], 'no-referrer')
+                self.assertEqual(hdrs['X-Robots-Tag'], 'noindex, nofollow')
+                self.assertNotIn(tok.encode(), html)
+                self.assertNotIn(ord_d['order_id'].encode(), html)
+                self.assertNotIn(b'evil.example', html)
+                parser = _StrictCspParser()
+                parser.feed(html.decode('utf-8'))
+                parser.close()
+                nonce, = parser.nonces['script']
+                self.assertEqual(parser.nonces['style'], [nonce])
+                csp, = hdrs.get_all('Content-Security-Policy')
+                self.assertCountEqual([item.strip() for item in csp.split(';')], [
+                    "default-src 'none'", f"script-src 'nonce-{nonce}'", f"style-src 'nonce-{nonce}'",
+                    "img-src data:", "connect-src 'self'", "frame-ancestors 'none'", "base-uri 'none'", "form-action 'none'",
+                ])
+                nonces.append(nonce)
+                # Contrast check on review page palette.
+                colors = dict(re.findall(r'--([\w-]+):\s*#([0-9a-fA-F]{6})\b', parser.blocks['style']))
+                self.assertIn('mint-btn', colors)
+                self.assertIn('err-text', colors)
+            self.assertNotEqual(*nonces)
+
+            # Inspect via POST /pay/api/review/inspect has ZERO financial/DB side effects.
+            insp_resp = _req('POST /pay/api/review/inspect HTTP/1.1', f'X-Review-Token: {tok}\r\n', b'{}')
+            self.assertIn(b' 200 ', insp_resp)
+            insp_json = json.loads(insp_resp.split(b'\r\n\r\n', 1)[1])
+            self.assertTrue(insp_json['review']['actionable'])
+            self.assertEqual(insp_json['review']['buyer_note'], '<img src=x> https://evil.example/phish')
+            with closing(bstore._connect()) as conn:
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM payment_receipts').fetchone()[0], 0)
+                self.assertEqual(conn.execute("SELECT status FROM payment_orders WHERE order_id=?", (ord_d['order_id'],)).fetchone()[0], 'pending_payment')
+
+            # Execute the shipped review script on both the original link and its scrubbed reload.
+            rev_parser = _StrictCspParser()
+            rev_parser.feed(pay_http._render_review_html('fixture').decode('utf-8'))
+            rev_parser.close()
+            rev_harness = r"""
+const assert = require('assert/strict');
+const fs = require('fs');
+const page = JSON.parse(fs.readFileSync(0, 'utf8'));
+function mkEl(id) {
+  const cls = new Set();
+  const listeners = {};
+  return {
+    id, value: '', textContent: '', disabled: false, children: [],
+    classList: {
+      add: (...c) => c.forEach(x => cls.add(x)),
+      remove: (...c) => c.forEach(x => cls.delete(x)),
+      has: (x) => cls.has(x),
+    },
+    set className(v) { cls.clear(); String(v).split(/\s+/).filter(Boolean).forEach(x => cls.add(x)); },
+    get className() { return [...cls].join(' '); },
+    appendChild(ch) { this.children.push(ch); return ch; },
+    addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
+    async click() { for (const fn of listeners.click || []) await fn(); },
+  };
+}
+function newPage() {
+  const elements = Object.fromEntries(page.ids.map(id => [id, mkEl(id)]));
+  for (const id of page.hiddenIds) elements[id].classList.add('hidden');
+  return elements;
+}
+let els = newPage();
+const events = [];
+global.document = {
+  getElementById: (id) => els[id] || null,
+  createElement: (tag) => mkEl(tag),
+};
+global.window = {
+  location: { pathname: '/pay/review/' + page.token },
+  history: {
+    replaceState: (_s, _t, url) => {
+      events.push(['replaceState', url]);
+      global.window.location.pathname = url;
+    },
+  },
+};
+global.fetch = async (url, init) => {
+  events.push(['fetch', url, global.window.location.pathname, init.headers['X-Review-Token']]);
+  if (url === '/pay/api/review/inspect') {
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true,
+        review: {
+          order_id: page.order_id, order_type: 'topup', plan_name: '余额加油包',
+          price_cents: 2000, price_cny: '20.00', status: 'pending_payment',
+          target_tenant_id: 'alice', buyer_note: '<img src=x> https://evil.example/phish',
+          actionable: true, already_handled: false,
+        },
+      }),
+    };
+  }
+  if (url === '/pay/api/review/approve') {
+    const body = JSON.parse(init.body);
+    events.push(['approveBody', body]);
+    return {
+      ok: true,
+      json: async () => ({
+        ok: true, outcome: 'completed',
+        review: { order_id: page.order_id, order_type: 'topup', plan_name: '余额加油包', price_cents: 2000, price_cny: '20.00', status: 'completed', actionable: false, already_handled: true },
+      }),
+    };
+  }
+  throw new Error('unexpected ' + url);
+};
+// Ensure no localStorage/sessionStorage usage.
+assert.equal(page.script.includes('localStorage'), false);
+assert.equal(page.script.includes('sessionStorage'), false);
+new Function(page.script)();
+(async () => {
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(events[0], ['replaceState', '/pay/review']);
+  assert.deepEqual(events[1], ['fetch', '/pay/api/review/inspect', '/pay/review', page.token]);
+  assert.equal(els.revBuyerNote.textContent, '<img src=x> https://evil.example/phish');
+  assert.equal(els.revBuyerNote.children.length, 0);
+  await els.approveBtn.click();
+  assert.equal(events[3][0], 'approveBody');
+  assert.equal(events[3][1].order_id, page.order_id);
+  assert.equal(events[3][1].amount_cents, 2000);
+  assert.ok(els.actionSection.classList.has('hidden'));
+  assert.ok(els.stateBox.textContent.includes('即时到账'));
+
+  const previousEvents = events.length;
+  els = newPage();
+  new Function(page.script)();  // simulate a fresh document at the scrubbed URL
+  await new Promise(r => setImmediate(r));
+  assert.equal(events.length, previousEvents, 'reload without a token must issue no request');
+  assert.ok(!els.stateBox.classList.has('hidden'));
+  assert.match(els.stateBox.textContent, /重新点击原收款核实链接/);
+  assert.ok(els.reviewBody.classList.has('hidden'));
+  assert.ok(els.actionSection.classList.has('hidden'));
+  els = newPage();
+  global.window.location.pathname = '/pay/review/' + page.token;
+  global.window.location.replace = path => { global.window.location.pathname = path; };
+  global.window.history.replaceState = () => { throw new Error('History API unavailable'); };
+  new Function(page.script)();
+  await new Promise(r => setImmediate(r));
+  assert.equal(global.window.location.pathname, '/pay/review');
+  assert.equal(events.length, previousEvents, 'a failed history scrub must not use the token');
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+            proc = subprocess.run(
+                [_node_runtime(), '-e', rev_harness],
+                input=json.dumps({'ids': sorted(rev_parser.ids), 'hiddenIds': sorted(rev_parser.hidden_ids),
+                                  'script': rev_parser.blocks['script'], 'token': tok, 'order_id': ord_d['order_id']}),
+                text=True, capture_output=True, timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_host_dispatcher_leases_nonstarving_loop_owner_endpoint_roles_and_redaction(self):
+        import server.http_server as hs
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # 1. Start ephemeral owner HTTP backend (NEVER touches host port 8765!).
+            owner_state = base / 'owner-state'
+            owner_rt = owner_state / 'runtime'
+            owner_rt.mkdir(parents=True)
+            app = hs.Application(
+                state_dir=owner_rt,
+                tenant_mode=False,
+                runner_token='runner_test_token_0123456789abcdef',
+                mcp_token='mcp_test_token_0123456789abcdef01',
+            )
+            srv = hs.Server(('127.0.0.1', 0), app)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            port = srv.server_address[1]
+            try:
+                def _post_notify(body_bytes, *, token=app.admin_token, method='POST', extra_headers=None, path='/api/admin/system-notifications'):
+                    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+                    hdrs = {'Content-Type': 'application/json'}
+                    if token is not None:
+                        hdrs['Authorization'] = f'Bearer {token}'
+                    if extra_headers:
+                        hdrs.update(extra_headers)
+                    conn.request(method, path, body=body_bytes, headers=hdrs)
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    conn.close()
+                    return resp.status, json.loads(raw.decode('utf-8'))
+
+                sample_oid = 'PA20261130080000AABBCCDD1122'
+                good_body = json.dumps({
+                    'source_type': 'payment_review',
+                    'source_id': sample_oid,
+                    'text': '个人支付宝收款待核实\nhttps://paytest.openagent.org/pay/review/rv' + 'a' * 48,
+                }).encode('utf-8')
+
+                # Unauthenticated, wrong role tokens (device/runner/mcp), and non-POST rejected pre-body.
+                self.assertEqual(_post_notify(good_body, token=None)[0], 401)
+                self.assertEqual(_post_notify(good_body, token=app.runner_token)[0], 403)
+                self.assertEqual(_post_notify(good_body, token=app.mcp_token)[0], 403)
+                dev = app.pair(app.issue_pair())
+                self.assertEqual(_post_notify(good_body, token=dev['token'])[0], 403)
+                self.assertEqual(_post_notify(b'', method='GET')[0], 405)
+
+                # Remote admin (even with spoofed X-Forwarded-For: 127.0.0.1) rejected pre-body!
+                with mock.patch.object(hs.Handler, '_is_loopback_peer', return_value=False):
+                    st_rem, _ = _post_notify(good_body, extra_headers={'X-Forwarded-For': '127.0.0.1'})
+                    self.assertEqual(st_rem, 403)
+
+                # Unlinked owner WeChat returns 409 wechat_unlinked.
+                st_un, body_un = _post_notify(good_body)
+                self.assertEqual(st_un, 409)
+                self.assertEqual(body_un['error']['code'], 'wechat_unlinked')
+
+                # Link owner WeChat -> POST succeeds, replay is idempotent (1 row), mismatched text rejected!
+                app.meta_set('wechat_sender', 'wx-owner-1')
+                st_ok, body_ok = _post_notify(good_body)
+                self.assertEqual(st_ok, 200)
+                self.assertTrue(body_ok['ok'])
+                self.assertFalse(body_ok['replayed'])
+                st_rep, body_rep = _post_notify(good_body)
+                self.assertEqual(st_rep, 200)
+                self.assertTrue(body_rep['replayed'])
+                self.assertEqual(body_rep['notification_id'], body_ok['notification_id'])
+                bad_diff = json.dumps({
+                    'source_type': 'payment_review', 'source_id': sample_oid, 'text': 'different text',
+                }).encode('utf-8')
+                st_conf, body_conf = _post_notify(bad_diff)
+                self.assertEqual(st_conf, 409)
+                self.assertEqual(body_conf['error']['code'], 'dedupe_conflict')
+
+                # Outbox serves exactly ONE notification to WeChat bridge.
+                outbox_items = [i for i in app.outbox()['items'] if i.get('source_type') == 'payment_review']
+                self.assertEqual(len(outbox_items), 1)
+                self.assertEqual(outbox_items[0]['source_id'], sample_oid)
+
+                # Tenant mode rejects /api/admin/system-notifications even for loopback admin!
+                t_rt = base / 'tenant-rt'
+                t_rt.mkdir()
+                (t_rt / 'admin.token').write_text('tenant_admin_tok_0123456789abcdef01\n')
+                (t_rt / 'mcp.token').write_text('tenant_mcp_token_0123456789abcdef01\n')
+                (t_rt / 'bridge.token').write_text('bridge_test_token_0123456789abcdef\n')
+                (t_rt / 'mcp_policy.json').write_text(json.dumps({
+                    'grants': ['chat'], 'allowed_origins': [], 'allow_admin_access': True,
+                    'external_model_target': 'default', 'max_concurrency': 2,
+                }))
+                for fn in ('admin.token', 'mcp.token', 'bridge.token', 'mcp_policy.json'):
+                    os.chmod(t_rt / fn, 0o600)
+                t_app = hs.Application(
+                    state_dir=t_rt, tenant_mode=True, tenant_id='friend',
+                    tenant_wechat_enabled=True, allow_tenant_bootstrap=True,
+                )
+                t_srv = hs.Server(('127.0.0.1', 0), t_app)
+                t_th = threading.Thread(target=t_srv.serve_forever, daemon=True)
+                t_th.start()
+                try:
+                    for tok_t in (t_app.admin_token, t_app.bridge_token):
+                        t_conn = http.client.HTTPConnection('127.0.0.1', t_srv.server_address[1], timeout=5)
+                        t_conn.request('POST', '/api/admin/system-notifications', body=good_body, headers={
+                            'Authorization': f'Bearer {tok_t}', 'Content-Type': 'application/json',
+                        })
+                        self.assertEqual(t_conn.getresponse().status, 403)
+                        t_conn.close()
+                finally:
+                    t_srv.shutdown()
+                    t_srv.server_close()
+
+                # 2. Static Caddyfile & generated multi-tenant Caddyfile BOTH block /api/admin*.
+                static_caddy = (REPO_ROOT / 'ops' / 'Caddyfile').read_text('utf-8')
+                self.assertIn('/api/admin', static_caddy)
+                self.assertIn('/api/admin/*', static_caddy)
+                gen_caddy = tenants.render_caddyfile([], pay_enabled=True)
+                self.assertIn('/api/admin', gen_caddy)
+                self.assertIn('/api/admin/*', gen_caddy)
+
+                # 3. Host dispatcher end-to-end: message safety, retry dedupe, lease takeover, domain mismatch, redaction!
+                troot = base / 'tenants'
+                tenants.billing_init(
+                    troot, base_url='https://api.deepseek.com', model='deepseek-chat', api_key='sk-host',
+                    owner_state_dir=owner_state, offline=True,
+                )
+                tenants.pay_init(
+                    troot, mode='manual_qr', public_domain='agent.example.org',
+                    manual_qr_payload='https://qr.alipay.com/fkx1234567890abcdef',
+                    manual_payee_name='个人助手', offline=True,
+                )
+                bdir = tenants.billing_state_dir(troot)
+                clk = _MutableClock()
+                pstore_mod.save_capacity_snapshot(
+                    bdir, max_active_tenants=4, current_tenant_ids=[], headroom_ok=True,
+                    provisioner_enabled=True, provisioner_heartbeat_at=bg.utc_now_iso(clk()), clock=clk,
+                )
+                pstore = pstore_mod.PaymentStore(bg.BillingStore(bdir, clock=clk))
+                ord_d, sec = pstore.create_order(order_type='new_tenant', plan_id='starter-30d', client_ip='203.0.113.30')
+                pstore.request_manual_review(
+                    ord_d['order_id'], order_secret=sec,
+                    buyer_note='点这里 https://phish.example.com/steal',
+                )
+
+                # Simulate owner commit succeeded on 1st call, response dropped -> retry sends identical token -> ONE owner row!
+                calls = []
+                def _flaky_sender(*, order_id, text):
+                    calls.append((order_id, text))
+                    # Message must contain ZERO untrusted buyer URL and EXACTLY ONE trusted https:// review link!
+                    urls = re.findall(r'https?://\S+', text)
+                    self.assertEqual(len(urls), 1)
+                    self.assertTrue(urls[0].startswith('https://agent.example.org/pay/review/rv'))
+                    self.assertNotIn('phish.example.com', text)
+                    st, body = _post_notify(json.dumps({
+                        'source_type': 'payment_review', 'source_id': order_id, 'text': text,
+                    }).encode('utf-8'))
+                    self.assertEqual(st, 200)
+                    if len(calls) == 1:
+                        return {'ok': False, 'error': 'simulated_response_timeout'}
+                    return body
+
+                d1 = tenants.dispatch_pending_review_notifications(
+                    troot, owner_state_dir=owner_state, worker_id='w-disp-1', offline=True, offline_sender=_flaky_sender,
+                )
+                self.assertEqual(d1['failed'], 1)
+                # Force next_attempt_at due and retry -> succeeds with replayed=True & ONE owner outbox row!
+                with closing(bg.BillingStore(bdir)._connect()) as conn, conn:
+                    conn.execute("UPDATE payment_review_requests SET notify_next_attempt_at='' WHERE order_id=?", (ord_d['order_id'],))
+                d2 = tenants.dispatch_pending_review_notifications(
+                    troot, owner_state_dir=owner_state, worker_id='w-disp-2', offline=True, offline_sender=_flaky_sender,
+                )
+                self.assertEqual(d2['dispatched'], 1)
+                self.assertEqual(calls[0][1], calls[1][1])  # IDENTICAL token & text across crash retry!
+                review_rows = [i for i in app.outbox()['items'] if i.get('source_id') == ord_d['order_id']]
+                self.assertEqual(len(review_rows), 1)
+
+                # Lease takeover rejects stale worker ACK.
+                ord_l, sec_l = pstore.create_order(order_type='new_tenant', plan_id='starter-30d', client_ip='203.0.113.31')
+                pstore.request_manual_review(ord_l['order_id'], order_secret=sec_l)
+                c1 = pstore.claim_review_notification_lease('w-old', lease_seconds=30)
+                clk.advance(40)
+                c2 = pstore.claim_review_notification_lease('w-new', lease_seconds=30)
+                self.assertTrue(c2['claimed'])
+                with self.assertRaises(pstore_mod.PaymentConflictError) as e_lease:
+                    pstore.ack_review_notification_lease(
+                        ord_l['order_id'], worker_id='w-old', lease_gen=c1['notification']['lease_gen'],
+                        outcome='queued', owner_notification_id='late',
+                    )
+                self.assertEqual(e_lease.exception.code, 'lease_lost')
+
+                # Restored/replayed owner WeChat message link cannot re-act after order is closed!
+                tok_replayed = re.search(r'(rv[0-9a-f]{48})', calls[0][1]).group(1)
+                pstore.approve_review_by_token(tok_replayed, order_id=ord_d['order_id'], amount_cents=1990)
+                with self.assertRaises(pstore_mod.PaymentConflictError) as e_rep:
+                    pstore.approve_review_by_token(tok_replayed, order_id=ord_d['order_id'], amount_cents=1990)
+                self.assertEqual(e_rep.exception.code, 'review_already_handled')
+
+                # Token redaction across tenants.py & feature_diag.py!
+                import ops.feature_diag as fdiag
+                fake_tok = 'rv' + 'f' * 48
+                self.assertNotIn(fake_tok, tenants._redact_review_tokens(f'boom {fake_tok}'))
+                self.assertNotIn(fake_tok, fdiag.redact_text(f'log line https://x/pay/review/{fake_tok}'))
+
+                # Verified owner container identity check accepts valid backend & rejects spoofed mount/labels.
+                good_cid = 'a' * 64
+                good_inspect = json.dumps([{
+                    'Id': good_cid,
+                    'State': {'Running': True},
+                    'Config': {'Labels': {'com.docker.compose.project': 'personal-agent', 'com.docker.compose.service': 'backend'}},
+                    'Mounts': [{'Type': 'bind', 'Source': str(owner_rt.resolve()), 'Destination': '/data/runtime', 'RW': True}],
+                }])
+                with mock.patch.object(tenants, '_run_cmd', return_value=mock.Mock(returncode=0, stdout=good_inspect)):
+                    self.assertEqual(tenants._resolve_verified_owner_backend_cid(owner_state), good_cid)
+                bad_inspect = json.dumps([{
+                    'Id': good_cid,
+                    'State': {'Running': True},
+                    'Config': {'Labels': {'com.docker.compose.project': 'spoof', 'com.docker.compose.service': 'backend'}},
+                    'Mounts': [{'Type': 'bind', 'Source': str(owner_rt.resolve()), 'Destination': '/data/runtime', 'RW': True}],
+                }])
+                with mock.patch.object(tenants, '_run_cmd', return_value=mock.Mock(returncode=0, stdout=bad_inspect)):
+                    with self.assertRaises(tenants.TenantError):
+                        tenants._resolve_verified_owner_backend_cid(owner_state)
+
+                # Non-starving provision_loop: busy provisioning still invokes review dispatch!
+                prov_calls = []
+                disp_calls = []
+                with mock.patch.object(tenants, 'provision_one_pending_order', side_effect=lambda *a, **kw: (prov_calls.append(1), {'ok': True, 'provisioned': True})[1]), \
+                     mock.patch.object(tenants, 'dispatch_pending_review_notifications', side_effect=lambda *a, **kw: (disp_calls.append(1), {'ok': True, 'dispatched': 1, 'failed': 0})[1]):
+                    loop_res = tenants.provision_loop(troot, max_iterations=2, interval_seconds=1.0, offline=True)
+                self.assertEqual(loop_res['provisioned_count'], 2)
+                self.assertEqual(loop_res['dispatched_reviews'], 2)
+                self.assertEqual(len(disp_calls), 2)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == '__main__':
