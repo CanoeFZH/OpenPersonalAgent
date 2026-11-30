@@ -764,6 +764,47 @@ class TestIMAgnosticEncryptedBackup(unittest.TestCase):
         finally:
             app.close()
 
+    def test_tenant_backup_excludes_wechat_bind_artifacts_and_requires_reverify(self):
+        from ops import tenants
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            troot = base / 'tenants-root'
+            owner = base / 'owner'
+            (owner / 'runtime').mkdir(parents=True)
+            tenants.create_tenant(troot, 'alice', grants=['chat'], owner_state_dir=owner, offline_bootstrap=True)
+            tdir = troot / 'tenants' / 'alice'
+            rt = tdir / 'runtime'
+            wdir = tdir / 'wechat'
+            wdir.mkdir(mode=0o700)
+            (wdir / 'state.json').write_text('{"version":1,"account":{"bot_token":"secret-wx-tok"}}', encoding='utf-8')
+            os.chmod(wdir / 'state.json', 0o600)
+            stage = tdir / '.wechat-login-deadbeefdeadbeefdeadbeef'
+            stage.mkdir(mode=0o700)
+            (stage / 'state.json').write_text('{"version":1,"login":{"qrcode":"secret-qr-tok","pin":"654321"}}', encoding='utf-8')
+            (tdir / '.wechat-commit-intent.json').write_text('{"version":1,"session_id":"wb' + '1' * 24 + '"}', encoding='utf-8')
+            bdir = troot / 'billing'
+            bdir.mkdir(mode=0o700)
+            (bdir / 'billing.sqlite3').write_text('fake-billing-db', encoding='utf-8')
+            (bdir / 'claim_seal.key').write_text('fake-seal-key', encoding='utf-8')
+
+            key = base / 'tenant-backup.key'
+            cloud_backup.generate_key_file(key)
+            bk = cloud_backup.run_backup(
+                runtime_dir=rt, tenant_id='alice',
+                backup_dir=base / 'archives', meta_dir=base / 'meta',
+                key_file=key, update_lock_path=None,
+            )
+            ring = cloud_backup.load_key_ring(key)
+            dest = base / 'restored'
+            res = cloud_backup.restore_archive(
+                Path(bk['archive_path']), dest, ring,
+                active_state_dir=rt, expected_tenant_id='alice', revoked_token_hashes=[],
+            )
+            self.assertTrue(res['wechat_channel_disabled_until_reverified'])
+            restored_files = [str(p.relative_to(dest)) for p in dest.rglob('*')]
+            for forbidden in ('wechat', '.wechat-login', '.wechat-commit-intent', 'billing.sqlite3', 'claim_seal.key', 'bridge.token'):
+                self.assertFalse(any(forbidden in f for f in restored_files), f'unexpected {forbidden} in {restored_files}')
+
 
 if __name__ == '__main__':
     unittest.main()

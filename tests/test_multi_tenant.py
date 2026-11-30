@@ -2930,8 +2930,11 @@ class TestTenantWeChatIdentityAndQrLogin(unittest.TestCase):
                 return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'qr_url': qr_url}) + '\n', '')
             st = next(poll_steps)
             if st == 'confirmed':
-                self.assertIn('--pin', cmd)
-                self.assertEqual(cmd[cmd.index('--pin') + 1], '123456')
+                self.assertIn('-i', cmd)
+                self.assertIn('--pin-stdin', cmd)
+                self.assertNotIn('--pin', cmd)
+                self.assertNotIn('123456', cmd)
+                self.assertEqual(kw.get('input_text'), '123456\n')
                 _write_wechat_state_file(sdir, owner_id='wx-alice-fresh', bot_id='bot-alice-fresh', bot_token='btok-alice-fresh-1')
             return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'status': st}) + '\n', '')
 
@@ -3334,6 +3337,602 @@ class TestTenantWeChatBackupAndRestore(unittest.TestCase):
                     wrong_root, tenants.load_registry(wrong_root)['tenants']['alice'],
                     used_owner_hashes=set(), used_bot_hashes=set(), used_token_hashes=set(),
                 )
+
+
+class TestSelfServeWeChatBindHostOrchestration(unittest.TestCase):
+    """PA-128: Host worker orchestration, identity immutability, dual-writer merge, 5-point crash recovery, races & non-starving loop."""
+
+    def _make_docker(self, root: Path, owner_state: Path):
+        from tests.test_billing_gateway import _BillingApplyDocker
+        from subprocess import CompletedProcess
+
+        class _WxBindDocker(_BillingApplyDocker):
+            def __init__(self, test, r, d):
+                super().__init__(test, r, d)
+                self.image_supports_wechat = True
+                self.run_handler = None
+                self.fail_next_apply_wechat = False
+                self.apply_count = 0
+
+            def __call__(self, cmd, **kwargs):
+                args = cmd[1:]
+                if args[:2] == ['ps', '-aq']:
+                    # Match --filter label=k=v against tracked containers
+                    req = {}
+                    for i, tok in enumerate(args):
+                        if tok == '--filter' and i + 1 < len(args) and args[i + 1].startswith('label='):
+                            kv = args[i + 1].removeprefix('label=')
+                            k, _, v = kv.partition('=')
+                            req[k] = v
+                    matched = []
+                    for cname, rec in self.containers.items():
+                        lbls = (rec.get('Config') or {}).get('Labels') or {}
+                        if all(lbls.get(k) == v for k, v in req.items()):
+                            matched.append(rec['Id'])
+                    return CompletedProcess(cmd, 0, '\n'.join(matched) + ('\n' if matched else ''), '')
+                if args[0] == 'run' and 'bridge.wechat_bridge' in args:
+                    if self.run_handler:
+                        return self.run_handler(cmd, **kwargs)
+                    return CompletedProcess(cmd, 1, '', 'no run_handler')
+                if args[0] == 'exec' and self._resolve_container_name(args[1]) is not None:
+                    cname = self._resolve_container_name(args[1])
+                    script = args[-1] if args else ''
+                    if 'resolve_tenant_wechat_env' in script:
+                        self.events.append('probe ' + cname)
+                        if not self.image_supports_wechat:
+                            return CompletedProcess(cmd, 1, '', 'old image missing --pin-stdin')
+                        return CompletedProcess(cmd, 0, '', '')
+                    if '/api/outbox' in script:
+                        self.events.append('bridge-auth ' + cname)
+                        return CompletedProcess(cmd, 0, '', '')
+                    return super().__call__(cmd, **kwargs)
+                if args[0] == 'compose' and 'up' in args and 'https-gateway' not in args:
+                    doc = json.loads(Path(args[args.index('-f') + 1]).read_text())
+                    up_idx = args.index('up')
+                    requested = [a for a in args[up_idx + 1:] if not a.startswith('-')]
+                    if requested and all(s.startswith('wechat-tenant-') for s in requested):
+                        self.events.append('up wechat')
+                        if self.fail_next_apply_wechat:
+                            self.fail_next_apply_wechat = False
+                            return CompletedProcess(cmd, 1, '', 'injected sidecar start failure')
+                        for svc_name in requested:
+                            svc = doc['services'][svc_name]
+                            name = svc['container_name']
+                            tid = svc['labels']['pa.tenant_id']
+                            bcid = self.containers[tenants.tenant_container_name(tid)]['Id']
+                            mounts = [{
+                                'Type': 'bind', 'RW': not v.get('read_only', False),
+                                'Destination': v['target'], 'Source': v['source'].replace('$$', '$'),
+                            } for v in svc['volumes']]
+                            self.containers[name] = {
+                                'Id': self._next_cid(name),
+                                'Config': {'Labels': {**svc['labels'], 'com.docker.compose.project': doc['name']},
+                                           'User': svc['user'], 'Image': svc['image']},
+                                'State': {'Running': True},
+                                'HostConfig': {'ReadonlyRootfs': svc['read_only'], 'Privileged': False,
+                                               'CapDrop': svc['cap_drop'], 'SecurityOpt': svc['security_opt'],
+                                               'NetworkMode': f'container:{bcid}'},
+                                'Mounts': mounts,
+                                'NetworkSettings': {'Networks': {}},
+                            }
+                        return CompletedProcess(cmd, 0, '', '')
+                    self.apply_count += 1
+                return super().__call__(cmd, **kwargs)
+
+        return _WxBindDocker(self, root, owner_state)
+
+    def _setup_env(self, base: Path):
+        from server import billing_gateway as bg, payment_store as pstore_mod
+        root = base / 'tenants-root'
+        owner = base / 'owner'
+        (owner / 'runtime').mkdir(parents=True)
+        (owner / 'runtime' / 'admin.token').write_text('owner-admin-tok-' + 'o' * 32 + '\n', encoding='utf-8')
+        os.chmod(owner / 'runtime' / 'admin.token', 0o600)
+        _write_wechat_state_file(owner / 'wechat', owner_id='wx-host-owner', bot_id='bot-host-owner', bot_token='btok-host-owner')
+        env = owner / 'https.env'
+        env.write_text(f'PA_PUBLIC_DOMAIN=agent.example.org\nPA_DATA_DIR={owner}\n', encoding='utf-8')
+        tenants.billing_init(root, base_url='https://model.example.org/v1', model='fixture', api_key='fixture-key', offline=True)
+        tenants.pay_init(root, mode='manual_qr', public_domain='agent.example.org',
+                         manual_qr_payload='synthetic-qr', max_active_tenants=6, offline=True)
+        docker = self._make_docker(root, owner)
+        bstore = bg.BillingStore(root / 'billing')
+        pstore = pstore_mod.PaymentStore(bstore)
+        return root, owner, env, docker, bstore, pstore
+
+    def test_real_image_probe_and_commit_ack_recovery_on_reconnect(self):
+        def run_probe(cmd, **kwargs):
+            self.assertEqual(cmd[3:5], ['python', '-c'])
+            return subprocess.run([sys.executable, *cmd[4:]], cwd=tenants.REPO_ROOT, capture_output=True)
+
+        with mock.patch.object(tenants, '_run_cmd', side_effect=run_probe):
+            tenants._probe_backend_wechat_support('fixture-cid', tenant_id='alice', docker_bin='docker')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, owner, env, docker, _, store = self._setup_env(Path(tmp))
+            _bootstrap_tenant(root, 'alice', owner_state_dir=owner)
+            tenants.billing_enable(root, 'alice', amount=10, owner_state_dir=owner, offline=True)
+            _configure_tenant_wechat_binding(root, 'alice', owner_id='wx-owner', bot_id='bot', bot_token='fixture-old')
+            opts = dict(https_env_file=env, owner_state_dir=owner, skip_admission_check=True, skip_firewall_check=True)
+            ipath = tenants._wechat_commit_intent_path(root, 'alice')
+            original_cli = tenants._run_billing_cli
+
+            def confirmed(cmd, **kwargs):
+                if 'poll' in cmd:
+                    stage = Path(cmd[cmd.index('-v') + 1].split(':', 1)[0])
+                    _write_wechat_state_file(stage, owner_id='wx-owner', bot_id='bot', bot_token='fixture-new')
+                    doc = {'ok': True, 'status': 'confirmed'}
+                else:
+                    doc = {'ok': True, 'qr_url': 'https://weixin.qq.com/qr/synthetic'}
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(doc) + '\n', '')
+
+            docker.run_handler = confirmed
+
+            def claim():
+                tok = (tenants.tenant_runtime_dir(root, 'alice') / 'mcp.token').read_text().strip()
+                session, secret = store.create_wechat_bind_session(
+                    auth_mode='tenant', tenant_id='alice', tenant_token=tok, client_ip='198.51.100.99',
+                )
+                claimed = store.claim_wechat_bind_session_lease('w-test')['session']
+                return claimed, secret, lambda: store.get_wechat_bind_session(session['session_id'], bind_secret=secret)['status']
+
+            def fail_finish(bdir, args, **kwargs):
+                if args[0] == 'pay-wechat-finish-session':
+                    raise tenants.TenantError('simulated billing unavailability')
+                return original_cli(bdir, args, **kwargs)
+
+            with mock.patch.object(tenants, '_run_cmd', side_effect=docker), \
+                 mock.patch.object(tenants, '_available_host_ram_mib', return_value=1600):
+                tenants.apply_tenants(root, **opts, offline_billing=True)
+                tenants.pay_sync_capacity(root, wechat_worker_enabled=True, offline=True)
+
+                # ACK loss after the durable commit boundary. Retry an unavailable ledger without losing intent.
+                session, session_secret, status = claim()
+
+                def lose_begin_ack(bdir, args, **kwargs):
+                    response = original_cli(bdir, args, **kwargs)
+                    if args[0] == 'pay-wechat-begin-commit':
+                        raise tenants.TenantError('simulated lost CLI reply')
+                    return response
+
+                with mock.patch.object(tenants, '_run_billing_cli', side_effect=lose_begin_ack):
+                    res = tenants.process_wechat_bind_session(root, session, worker_id='w-test', offline=True, **opts)
+                self.assertEqual((res['outcome'], status(), ipath.exists()), ('committing', 'committing', True))
+                with self.assertRaisesRegex(tenants.TenantError, '待恢复'):
+                    tenants.wechat_login_tenant(root, 'alice', wait=True, timeout_s=30, owner_state_dir=owner,
+                                                skip_firewall_check=True, render_terminal=False)
+                with mock.patch.object(tenants, '_run_billing_cli', side_effect=fail_finish):
+                    tenants.recover_wechat_commit_intents(root, **opts, offline=True)
+                self.assertTrue(ipath.exists())
+                tenants.recover_wechat_commit_intents(root, **opts, offline=True)
+                self.assertEqual((status(), ipath.exists()), ('failed', False))
+
+                # Crash between state replacement and registry save during an existing tenant reconnect.
+                session, session_secret, status = claim()
+                def interrupt(*args):
+                    raise RuntimeError('fixture interruption')
+                with self.assertRaisesRegex(RuntimeError, 'fixture interruption'):
+                    tenants.process_wechat_bind_session(
+                        root, session, worker_id='w-test', offline=True, **opts,
+                        test_hooks={'after_state_write': interrupt},
+                    )
+                self.assertNotIn('pa-wechat-tenant-alice', docker.containers)
+                self.assertEqual(status(), 'committing')
+                with mock.patch.object(tenants, '_run_billing_cli', side_effect=fail_finish):
+                    result = tenants.recover_wechat_commit_intents(root, **opts, offline=True)
+                self.assertTrue(result['applied'])
+                self.assertEqual((status(), ipath.exists()), ('committing', True))
+                result = tenants.recover_wechat_commit_intents(root, **opts, offline=True)
+                self.assertFalse(result['applied'])
+                self.assertEqual((status(), ipath.exists()), ('completed', False))
+                self.assertIn('pa-wechat-tenant-alice', docker.containers)
+                alice = tenants.load_registry(root)['tenants']['alice']
+                self.assertEqual(alice['wechat_bot_token_hash'], tenants.sha256_text('fixture-new'))
+
+                # Deterministic upstream rejection ends a PIN attempt without replaying, retrying or exposing output.
+                session, session_secret, status = claim()
+                polls = []
+                def rejected_pin(cmd, **kwargs):
+                    if 'poll' not in cmd:
+                        return confirmed(cmd, **kwargs)
+                    polls.append('--pin-stdin' in cmd)
+                    if len(polls) == 1:
+                        return subprocess.CompletedProcess(cmd, 0, '{"status":"need_verifycode"}', '')
+                    return subprocess.CompletedProcess(cmd, 1, '{"error_code":"login_rejected"}', 'private-fixture')
+
+                def submit_once(bdir, args, **kwargs):
+                    response = original_cli(bdir, args, **kwargs)
+                    if args[0] == 'pay-wechat-update-session' and 'need_pin' in args:
+                        store.submit_wechat_bind_pin(session['session_id'], bind_secret=session_secret, pin='123456')
+                    return response
+
+                docker.run_handler = rejected_pin
+                with mock.patch.object(tenants, '_run_billing_cli', side_effect=submit_once):
+                    res = tenants.process_wechat_bind_session(root, session, worker_id='w-test', offline=True, **opts)
+                self.assertEqual((res['outcome'], status(), polls), ('failed', 'failed', [False, True]))
+                self.assertNotIn('private-fixture', str(res))
+                self.assertEqual(store.get_wechat_bind_session(session['session_id'], bind_secret=session_secret)['error_code'],
+                                 'login_rejected')
+
+                # A Docker client timeout can leave the daemon-side helper alive. Reclaim only this challenge.
+                challenge = '1' * 24
+                helper_labels = {'pa.bind_challenge_id': challenge, 'pa.tenant_id': 'alice',
+                                 'pa.bind_session_id': session['session_id']}
+                def time_out(cmd, **kwargs):
+                    name = cmd[cmd.index('--name') + 1]
+                    docker.containers[name] = {
+                        'Id': '7' * 64, 'State': {'Running': True}, 'Config': {'Labels': {
+                            **helper_labels, 'pa.tenant_role': tenants.WECHAT_BIND_HELPER_LABEL_ROLE,
+                            'pa.managed_by': 'pa-tenants',
+                        }},
+                    }
+                    raise subprocess.TimeoutExpired(cmd, 45)
+
+                docker.run_handler = time_out
+                with self.assertRaisesRegex(tenants.TenantError, '超时'):
+                    tenants._run_ephemeral_wechat_bridge(
+                        ['poll', '--login', '--json-output'], stage_dir=Path(tmp),
+                        backend_cid='0' * 64, image='fixture', uid=1000, gid=1000,
+                        docker_bin='docker', timeout=45, label='fixture', extra_labels=helper_labels,
+                    )
+                self.assertNotIn('pa-wx-login-' + challenge, docker.containers)
+
+                # The manual CLI must also discard a confirmation that comes back after its absolute deadline.
+                elapsed = [5.0]
+                def late_confirm(cmd, **kwargs):
+                    response = confirmed(cmd, **kwargs)
+                    if 'poll' in cmd:
+                        elapsed[0] += 40
+                    return response
+                docker.run_handler = late_confirm
+                with mock.patch.object(tenants.time, 'monotonic', side_effect=lambda: elapsed[0]):
+                    with self.assertRaisesRegex(tenants.TenantError, '过期'):
+                        tenants.wechat_login_tenant(
+                            root, 'alice', wait=True, timeout_s=30, owner_state_dir=owner,
+                            skip_firewall_check=True, render_terminal=False,
+                        )
+                self.assertEqual(tenants.load_registry(root)['tenants']['alice']['wechat_revision'], alice['wechat_revision'])
+
+    def test_reconnect_immutability_before_first_message_dual_writer_merge_and_orphan_cleanup(self):
+        from subprocess import CompletedProcess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, owner, env, docker, bstore, pstore = self._setup_env(Path(tmp))
+            _bootstrap_tenant(root, 'alice', owner_state_dir=owner)
+            _bootstrap_tenant(root, 'neighbor', owner_state_dir=owner)
+            tenants.billing_enable(root, 'alice', amount=10, owner_state_dir=owner, offline=True)
+            tenants.billing_enable(root, 'neighbor', amount=10, owner_state_dir=owner, offline=True)
+            _configure_tenant_wechat_binding(root, 'alice', owner_id='wx-alice', bot_id='bot-alice', bot_token='btok-alice-1')
+            _configure_tenant_wechat_binding(root, 'neighbor', owner_id='wx-neighbor', bot_id='bot-neighbor', bot_token='btok-neighbor-1')
+            # Explicitly leave alice's DB wechat_sender EMPTY (before first message!)
+            with mock.patch.object(tenants, '_run_cmd', side_effect=docker):
+                tenants.apply_tenants(root, https_env_file=env, owner_state_dir=owner, skip_admission_check=True, skip_firewall_check=True)
+                neighbor_sidecar_cid = docker.containers['pa-wechat-tenant-neighbor']['Id']
+
+                # 1) Attempting to replace owner OR replace bot_id (same owner!) BEFORE first message MUST FAIL CLOSED!
+                for label, bad_owner, bad_bot in (
+                    ('change owner before first msg', 'wx-stranger', 'bot-stranger'),
+                    ('change bot same owner before first msg', 'wx-alice', 'bot-alice-different'),
+                ):
+                    with self.subTest(case=label):
+                        def bad_login(cmd, **kw):
+                            sdir = Path(cmd[cmd.index('-v') + 1].split(':', 1)[0])
+                            if 'login' in cmd and 'poll' not in cmd:
+                                return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'qr_url': 'https://weixin.qq.com/qr/x'}) + '\n', '')
+                            _write_wechat_state_file(sdir, owner_id=bad_owner, bot_id=bad_bot, bot_token='btok-new-bad')
+                            return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'status': 'confirmed'}) + '\n', '')
+                        docker.run_handler = bad_login
+                        with self.assertRaisesRegex(tenants.TenantError, '已登记的微信身份'):
+                            tenants.wechat_login_tenant(
+                                root, 'alice', wait=True, timeout_s=30, owner_state_dir=owner,
+                                skip_firewall_check=True, render_terminal=False,
+                            )
+                        # Original alice binding & neighbor sidecar untouched!
+                        cur_state = json.loads((tenants.tenant_wechat_dir(root, 'alice') / 'state.json').read_text())
+                        self.assertEqual(cur_state['account']['owner_id'], 'wx-alice')
+                        self.assertEqual(cur_state['account']['bot_id'], 'bot-alice')
+                        self.assertEqual(docker.containers['pa-wechat-tenant-neighbor']['Id'], neighbor_sidecar_cid)
+
+                # 2) Valid reconnect stops ONLY alice's old sidecar BEFORE reading latest state.json under bridge.lock & merges cursor/contexts/outbox!
+                w_a = tenants.tenant_wechat_dir(root, 'alice')
+                _write_wechat_state_file(
+                    w_a, owner_id='wx-alice', bot_id='bot-alice', bot_token='btok-alice-1',
+                    cursor='cursor-latest-99', contexts={'wx-alice': {'token': 'ctx-99', 'received_at': 200}},
+                    inbox={'m1': {'text': 'pending'}}, outbox={'d1': {'status': 'uncertain'}},
+                )
+                def good_relogin(cmd, **kw):
+                    sdir = Path(cmd[cmd.index('-v') + 1].split(':', 1)[0])
+                    if 'login' in cmd and 'poll' not in cmd:
+                        return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'qr_url': 'https://weixin.qq.com/qr/ok'}) + '\n', '')
+                    _write_wechat_state_file(sdir, owner_id='wx-alice', bot_id='bot-alice', bot_token='btok-alice-refreshed')
+                    return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'status': 'confirmed'}) + '\n', '')
+                docker.run_handler = good_relogin
+                docker.events.clear()
+                tenants.wechat_login_tenant(
+                    root, 'alice', wait=True, timeout_s=30, owner_state_dir=owner,
+                    skip_firewall_check=True, render_terminal=False,
+                )
+                # Verified alice's old sidecar was stopped while neighbor's sidecar stayed untouched!
+                self.assertNotIn('pa-wechat-tenant-alice', docker.containers)
+                self.assertEqual(docker.containers['pa-wechat-tenant-neighbor']['Id'], neighbor_sidecar_cid)
+                merged = json.loads((w_a / 'state.json').read_text())
+                self.assertEqual(merged['account']['bot_token'], 'btok-alice-refreshed')
+                self.assertEqual(merged['cursor'], 'cursor-latest-99')
+                self.assertEqual(merged['contexts']['wx-alice']['token'], 'ctx-99')
+                self.assertEqual(merged['inbox']['m1']['text'], 'pending')
+                self.assertEqual(merged['outbox']['d1']['status'], 'uncertain')
+
+                # 3) Orphaned helper container cleanup removes ONLY verified wechat-bind-helper containers!
+                docker.containers['orphan-helper'] = {
+                    'Id': 'c' * 64,
+                    'Config': {'Labels': {
+                        'pa.managed_by': 'pa-tenants', 'pa.tenant_role': tenants.WECHAT_BIND_HELPER_LABEL_ROLE,
+                        'pa.tenant_id': 'alice', 'pa.bind_session_id': 'wb' + '1' * 24,
+                    }},
+                    'State': {'Running': True},
+                }
+                docker.containers['unrelated-user'] = {
+                    'Id': 'd' * 64,
+                    'Config': {'Labels': {'pa.managed_by': 'other-app', 'pa.tenant_role': tenants.WECHAT_BIND_HELPER_LABEL_ROLE}},
+                    'State': {'Running': True},
+                }
+                removed = tenants._cleanup_wechat_bind_helper_containers(docker_bin='docker')
+                self.assertEqual(removed, 1)
+                self.assertNotIn('orphan-helper', docker.containers)
+                self.assertIn('unrelated-user', docker.containers)
+                self.assertEqual(docker.containers['pa-wechat-tenant-neighbor']['Id'], neighbor_sidecar_cid)
+
+    def test_five_crash_points_cancel_race_uncertain_pin_old_image_legacy_id_and_nonstarving_loop(self):
+        from subprocess import CompletedProcess
+        from server import payment_store as pstore_mod
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, owner, env, docker, bstore, pstore = self._setup_env(Path(tmp))
+            _bootstrap_tenant(root, 'alice', owner_state_dir=owner)
+            _bootstrap_tenant(root, 'legacy', owner_state_dir=owner)
+            tenants.billing_enable(root, 'alice', amount=10, owner_state_dir=owner, offline=True)
+            tenants.billing_enable(root, 'legacy', amount=10, owner_state_dir=owner, offline=True)
+
+            # Simulate legacy tenant with empty instance_id in BOTH registry.json & billing_accounts!
+            reg = tenants.load_registry(root)
+            reg['tenants']['legacy']['instance_id'] = ''
+            tenants.save_registry(root, reg)
+            with closing(bstore._connect()) as conn, conn:
+                conn.execute("UPDATE billing_accounts SET instance_id='' WHERE tenant_id='legacy'")
+
+            with mock.patch.object(tenants, '_run_cmd', side_effect=docker), \
+                 mock.patch.object(tenants, '_available_host_ram_mib', return_value=2048):
+                tenants.apply_tenants(root, https_env_file=env, owner_state_dir=owner, skip_admission_check=True, skip_firewall_check=True)
+                sync_res = tenants.pay_sync_capacity(root, provisioner_enabled=True, wechat_worker_enabled=True, offline=True)
+                self.assertIn('legacy', sync_res['instance_backfill']['updated'])
+                # Verify persistent instance_id was backfilled into registry, billing_accounts & tenant_auth_hashes!
+                legacy_iid = tenants.load_registry(root)['tenants']['legacy']['instance_id']
+                self.assertTrue(legacy_iid)
+                self.assertEqual(bstore.usage_report('legacy')['accounts'][0]['instance_id'], legacy_iid)
+
+                alice_tok = (tenants.tenant_runtime_dir(root, 'alice') / 'mcp.token').read_text().strip()
+                legacy_tok = (tenants.tenant_runtime_dir(root, 'legacy') / 'mcp.token').read_text().strip()
+
+                # A) Old pinned image without --pin-stdin fails BEFORE showing QR with image_upgrade_required!
+                docker.image_supports_wechat = False
+                s_old, sec_old = pstore.create_wechat_bind_session(
+                    auth_mode='tenant', tenant_id='alice', tenant_token=alice_tok, client_ip='198.51.100.10',
+                )
+                c_old = pstore.claim_wechat_bind_session_lease('w-old', lease_seconds=90)
+                tenants.process_wechat_bind_session(
+                    root, c_old['session'], worker_id='w-old', https_env_file=env, owner_state_dir=owner,
+                    skip_admission_check=True, skip_firewall_check=True, offline=True,
+                )
+                v_old = pstore.get_wechat_bind_session(s_old['session_id'], bind_secret=sec_old)
+                self.assertEqual(v_old['status'], 'failed')
+                self.assertEqual(v_old['error_code'], 'image_upgrade_required')
+                self.assertEqual(v_old['qr_png_base64'], '')
+                docker.image_supports_wechat = True
+
+                # B) Uncertain PIN delivery NEVER auto-resends same PIN!
+                pin_polls = []
+                def uncertain_pin_flow(cmd, **kw):
+                    sdir = Path(cmd[cmd.index('-v') + 1].split(':', 1)[0])
+                    if 'login' in cmd and 'poll' not in cmd:
+                        return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'qr_url': 'https://weixin.qq.com/qr/pin-test'}) + '\n', '')
+                    pin_polls.append(('--pin-stdin' in cmd, kw.get('input_text')))
+                    if len(pin_polls) == 1:
+                        return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'status': 'need_verifycode'}) + '\n', '')
+                    if len(pin_polls) == 2:
+                        # PIN sent via stdin, then upstream times out (uncertain)!
+                        self.assertEqual(kw.get('input_text'), '778899\n')
+                        self.assertNotIn('778899', cmd)
+                        return CompletedProcess(cmd, 1, '', 'simulated timeout')
+                    # 3rd poll MUST NOT resend --pin-stdin!
+                    self.assertNotIn('--pin-stdin', cmd)
+                    self.assertIsNone(kw.get('input_text'))
+                    _write_wechat_state_file(sdir, owner_id='wx-legacy-1', bot_id='bot-legacy-1', bot_token='btok-legacy-1')
+                    return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'status': 'confirmed'}) + '\n', '')
+
+                docker.run_handler = uncertain_pin_flow
+                s_pin, sec_pin = pstore.create_wechat_bind_session(
+                    auth_mode='tenant', tenant_id='legacy', tenant_token=legacy_tok, client_ip='198.51.100.11',
+                )
+                c_pin = pstore.claim_wechat_bind_session_lease('w-pin', lease_seconds=90)
+                # Submit PIN asynchronously once session hits need_pin
+                def submit_pin_when_ready():
+                    for _ in range(100):
+                        st = pstore.get_wechat_bind_session(s_pin['session_id'], bind_secret=sec_pin)
+                        if st['status'] == 'need_pin':
+                            pstore.submit_wechat_bind_pin(s_pin['session_id'], bind_secret=sec_pin, pin='778899')
+                            return
+                        time.sleep(0.02)
+                t_pin = threading.Thread(target=submit_pin_when_ready, daemon=True)
+                t_pin.start()
+                res_pin = tenants.process_wechat_bind_session(
+                    root, c_pin['session'], worker_id='w-pin', https_env_file=env, owner_state_dir=owner,
+                    skip_admission_check=True, skip_firewall_check=True, offline=True,
+                )
+                t_pin.join(timeout=5)
+                self.assertEqual(res_pin['outcome'], 'completed')
+                self.assertEqual(pin_polls, [(False, None), (True, '778899\n'), (False, None)])
+                self.assertIn('pa-wechat-tenant-legacy', docker.containers)
+
+                # C) Concurrent cancel BEFORE committing wins with ZERO disk/container mutation!
+                def confirmed_alice(cmd, **kw):
+                    sdir = Path(cmd[cmd.index('-v') + 1].split(':', 1)[0])
+                    if 'login' in cmd and 'poll' not in cmd:
+                        return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'qr_url': 'https://weixin.qq.com/qr/alice'}) + '\n', '')
+                    _write_wechat_state_file(sdir, owner_id='wx-alice-web', bot_id='bot-alice-web', bot_token='btok-alice-web')
+                    return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'status': 'confirmed'}) + '\n', '')
+                docker.run_handler = confirmed_alice
+
+                s_can, sec_can = pstore.create_wechat_bind_session(
+                    auth_mode='tenant', tenant_id='alice', tenant_token=alice_tok, client_ip='198.51.100.12',
+                )
+                c_can = pstore.claim_wechat_bind_session_lease('w-can', lease_seconds=90)
+                res_can = tenants.process_wechat_bind_session(
+                    root, c_can['session'], worker_id='w-can', https_env_file=env, owner_state_dir=owner,
+                    skip_admission_check=True, skip_firewall_check=True, offline=True,
+                    test_hooks={'after_stage_confirmed': lambda sid, tid, sd: pstore.cancel_wechat_bind_session(sid, bind_secret=sec_can)},
+                )
+                self.assertEqual(res_can['outcome'], 'closed')
+                self.assertFalse(tenants.load_registry(root)['tenants']['alice']['wechat_enabled'])
+                self.assertFalse((tenants.tenant_wechat_dir(root, 'alice') / 'state.json').exists())
+                self.assertNotIn('pa-wechat-tenant-alice', docker.containers)
+
+                # D) Crash point 2: crash AFTER writing intent & state.json BEFORE save_registry -> normal apply recovers cleanly WITHOUT launching sidecar!
+                s_c2, sec_c2 = pstore.create_wechat_bind_session(
+                    auth_mode='tenant', tenant_id='alice', tenant_token=alice_tok, client_ip='198.51.100.13',
+                )
+                c_c2 = pstore.claim_wechat_bind_session_lease('w-c2', lease_seconds=90)
+                class _SimCrash(RuntimeError):
+                    pass
+                with self.assertRaises(_SimCrash):
+                    tenants.process_wechat_bind_session(
+                        root, c_c2['session'], worker_id='w-c2', https_env_file=env, owner_state_dir=owner,
+                        skip_admission_check=True, skip_firewall_check=True, offline=True,
+                        test_hooks={'after_state_write': lambda *a: (_ for _ in ()).throw(_SimCrash('crash after state write'))},
+                    )
+                self.assertTrue(tenants._wechat_commit_intent_path(root, 'alice').is_file())
+                tenants.apply_tenants(root, https_env_file=env, owner_state_dir=owner, skip_admission_check=True, skip_firewall_check=True, offline_billing=True)
+                self.assertFalse(tenants._wechat_commit_intent_path(root, 'alice').exists())
+                self.assertEqual(pstore.get_wechat_bind_session(s_c2['session_id'], bind_secret=sec_c2)['status'], 'failed')
+                self.assertNotIn('pa-wechat-tenant-alice', docker.containers)
+                self.assertFalse((tenants.tenant_wechat_dir(root, 'alice') / 'state.json').exists())
+
+                # E) Crash point 3: crash AFTER save_registry BEFORE apply -> recovery runs apply ONCE and finishes as completed!
+                s_c3, sec_c3 = pstore.create_wechat_bind_session(
+                    auth_mode='tenant', tenant_id='alice', tenant_token=alice_tok, client_ip='198.51.100.14',
+                )
+                c_c3 = pstore.claim_wechat_bind_session_lease('w-c3', lease_seconds=90)
+                with self.assertRaises(_SimCrash):
+                    tenants.process_wechat_bind_session(
+                        root, c_c3['session'], worker_id='w-c3', https_env_file=env, owner_state_dir=owner,
+                        skip_admission_check=True, skip_firewall_check=True, offline=True,
+                        test_hooks={'after_registry_save': lambda *a: (_ for _ in ()).throw(_SimCrash('crash after registry save'))},
+                    )
+                # While intent is pending in committing, user cancel MUST get 409!
+                with self.assertRaises(pstore_mod.PaymentConflictError) as e_com:
+                    pstore.cancel_wechat_bind_session(s_c3['session_id'], bind_secret=sec_c3)
+                self.assertEqual(e_com.exception.code, 'bind_committing')
+                rec3 = tenants.recover_wechat_commit_intents(
+                    root, https_env_file=env, owner_state_dir=owner, skip_admission_check=True, skip_firewall_check=True, offline=True,
+                )
+                self.assertTrue(rec3['applied'])
+                self.assertEqual(pstore.get_wechat_bind_session(s_c3['session_id'], bind_secret=sec_c3)['status'], 'completed')
+                self.assertIn('pa-wechat-tenant-alice', docker.containers)
+                self.assertFalse(tenants._wechat_commit_intent_path(root, 'alice').exists())
+
+                # F) Crash point 4: intent left after apply already succeeded -> recovery finishes directly WITHOUT duplicate apply!
+                s_c4, sec_c4 = pstore.create_wechat_bind_session(
+                    auth_mode='tenant', tenant_id='alice', tenant_token=alice_tok, client_ip='198.51.100.15',
+                )
+                c_c4 = pstore.claim_wechat_bind_session_lease('w-c4', lease_seconds=90)
+                pstore.begin_wechat_bind_commit(s_c4['session_id'], worker_id='w-c4', lease_gen=c_c4['session']['lease_gen'])
+                cur_a = tenants.load_registry(root)['tenants']['alice']
+                tenants._write_wechat_commit_intent(tenants._wechat_commit_intent_path(root, 'alice'), {
+                    'version': 1, 'session_id': s_c4['session_id'], 'tenant_id': 'alice',
+                    'instance_id': cur_a['instance_id'], 'worker_id': 'w-c4', 'lease_gen': c_c4['session']['lease_gen'],
+                    'from_wechat_revision': cur_a['wechat_revision'] - 1, 'target_wechat_revision': cur_a['wechat_revision'],
+                    'prev_wechat_enabled': True, 'created_at': tenants.utc_now_iso(),
+                })
+                before_applies = docker.apply_count
+                rec4 = tenants.recover_wechat_commit_intents(
+                    root, https_env_file=env, owner_state_dir=owner, skip_admission_check=True, skip_firewall_check=True, offline=True,
+                )
+                self.assertFalse(rec4['applied'])
+                self.assertEqual(docker.apply_count, before_applies)
+                self.assertEqual(pstore.get_wechat_bind_session(s_c4['session_id'], bind_secret=sec_c4)['status'], 'completed')
+
+                # G) First-bind apply failure rolls back registry & removes bridge.token so later normal apply NEVER starts failed bind!
+                _bootstrap_tenant(root, 'carol', owner_state_dir=owner)
+                tenants.billing_enable(root, 'carol', amount=10, owner_state_dir=owner, offline=True)
+                tenants.apply_tenants(root, https_env_file=env, owner_state_dir=owner, skip_admission_check=True, skip_firewall_check=True)
+                tenants.pay_sync_capacity(root, provisioner_enabled=True, wechat_worker_enabled=True, offline=True)
+                carol_tok = (tenants.tenant_runtime_dir(root, 'carol') / 'mcp.token').read_text().strip()
+                def confirmed_carol(cmd, **kw):
+                    sdir = Path(cmd[cmd.index('-v') + 1].split(':', 1)[0])
+                    if 'login' in cmd and 'poll' not in cmd:
+                        return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'qr_url': 'https://weixin.qq.com/qr/carol'}) + '\n', '')
+                    _write_wechat_state_file(sdir, owner_id='wx-carol-web', bot_id='bot-carol-web', bot_token='btok-carol-web')
+                    return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'status': 'confirmed'}) + '\n', '')
+                docker.run_handler = confirmed_carol
+                docker.fail_next_apply_wechat = True
+                s_rb, sec_rb = pstore.create_wechat_bind_session(
+                    auth_mode='tenant', tenant_id='carol', tenant_token=carol_tok, client_ip='198.51.100.16',
+                )
+                c_rb = pstore.claim_wechat_bind_session_lease('w-rb', lease_seconds=90)
+                res_rb = tenants.process_wechat_bind_session(
+                    root, c_rb['session'], worker_id='w-rb', https_env_file=env, owner_state_dir=owner,
+                    skip_admission_check=True, skip_firewall_check=True, offline=True,
+                )
+                self.assertFalse(res_rb['ok'])
+                self.assertEqual(res_rb['outcome'], 'failed')
+                self.assertEqual(pstore.get_wechat_bind_session(s_rb['session_id'], bind_secret=sec_rb)['status'], 'failed')
+                self.assertFalse(tenants.load_registry(root)['tenants']['carol']['wechat_enabled'])
+                self.assertFalse((tenants.tenant_runtime_dir(root, 'carol') / 'bridge.token').exists())
+                # Subsequent normal apply MUST NOT start carol's sidecar!
+                tenants.apply_tenants(root, https_env_file=env, owner_state_dir=owner, skip_admission_check=True, skip_firewall_check=True)
+                self.assertNotIn('pa-wechat-tenant-carol', docker.containers)
+
+                # H) Non-starving provision_loop: while a WeChat bind worker is blocked in a long-poll, heartbeat + order provisioning + review notification ALL proceed!
+                long_poll_started = threading.Event()
+                long_poll_release = threading.Event()
+                def blocking_bind_flow(cmd, **kw):
+                    if 'login' in cmd and 'poll' not in cmd:
+                        return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'qr_url': 'https://weixin.qq.com/qr/slow'}) + '\n', '')
+                    long_poll_started.set()
+                    long_poll_release.wait(timeout=5.0)
+                    return CompletedProcess(cmd, 0, json.dumps({'ok': True, 'status': 'expired'}) + '\n', '')
+                docker.run_handler = blocking_bind_flow
+
+                s_slow, _ = pstore.create_wechat_bind_session(
+                    auth_mode='tenant', tenant_id='carol', tenant_token=carol_tok, client_ip='198.51.100.17',
+                )
+                # Queue a paid order AND a manual-QR review alert simultaneously!
+                paid_o, _ = pstore.create_order(order_type='new_tenant', plan_id='starter-30d', client_ip='198.51.100.18')
+                pstore.approve_manual_order(paid_o['order_id'], receipt_ref='REF-NONSTARVE-1', amount_cents=1990)
+                rev_o, rev_sec = pstore.create_order(order_type='new_tenant', plan_id='starter-30d', client_ip='198.51.100.19')
+                pstore.request_manual_review(rev_o['order_id'], order_secret=rev_sec)
+
+                sent_reviews = []
+                loop_stop = threading.Event()
+                t0 = time.monotonic()
+                loop_res = tenants.provision_loop(
+                    root, interval_seconds=1.0, max_iterations=2, stop_event=loop_stop,
+                    https_env_file=env, owner_state_dir=owner, skip_admission_check=True, skip_firewall_check=True,
+                    offline=True, verify_mcp_fn=lambda *a: None,
+                    offline_sender=lambda *, order_id, text: (sent_reviews.append(order_id), {'ok': True, 'notification_id': 'sn-' + '1' * 32, 'status': 'queued'})[1],
+                )
+                elapsed = time.monotonic() - t0
+                self.assertTrue(long_poll_started.wait(timeout=3.0))
+                self.assertEqual(loop_res['dispatched_wechat_binds'], 1)
+                self.assertEqual(loop_res['provisioned_count'], 1)
+                self.assertEqual(loop_res['dispatched_reviews'], 1)
+                self.assertIn(rev_o['order_id'], sent_reviews)
+                self.assertLess(elapsed, 4.0)
+                long_poll_release.set()
+                loop_stop.set()
+                for worker in threading.enumerate():
+                    if worker.name == 'pa-wx-bind-' + s_slow['session_id'][:10]:
+                        worker.join(timeout=5.0)
+                        self.assertFalse(worker.is_alive())
 
 
 if __name__ == '__main__':

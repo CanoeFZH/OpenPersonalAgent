@@ -1413,6 +1413,46 @@ class TestPaymentLifecycle(unittest.TestCase):
         return tenants.apply_tenants(self.root, https_env_file=self.env, owner_state_dir=self.owner,
                                     skip_admission_check=True, skip_firewall_check=True)
 
+    def test_rotated_bind_token_requires_live_verification_before_republication(self):
+        docker = _BillingApplyDocker(self, self.root, self.owner)
+        billing_cli = tenants._run_billing_cli
+
+        def offline_cli(*args, **kwargs):
+            return billing_cli(*args, **{**kwargs, 'offline': True})
+
+        def bind(token):
+            return self.store.create_wechat_bind_session(
+                auth_mode='tenant', tenant_id=tid, tenant_token=token, client_ip='192.0.2.12',
+            )
+
+        with mock.patch.object(tenants, '_run_cmd', side_effect=docker), \
+             mock.patch.object(tenants, '_run_billing_cli', side_effect=offline_cli), \
+             mock.patch.object(tenants, '_available_host_ram_mib', return_value=2048):
+            oid, secret = self.order()
+            tid = self.provision(wechat_worker_enabled=True)['tenant_id']
+            old_token = self.store.claim_activation(oid, order_secret=secret)['mcp_token']
+            token_path = tenants.tenant_runtime_dir(self.root, tid) / 'mcp.token'
+            session, bind_secret = bind(old_token)
+            tenants.rotate_tenant_mcp_token(self.root, tid, owner_state_dir=self.owner, restart_if_running=False)
+            new_token = tenants.read_strict_token_file(token_path, 'synthetic mcp.token')
+            self.assertEqual(self.store.get_wechat_bind_session(session['session_id'], bind_secret=bind_secret)['status'], 'cancelled')
+            self.assertFalse(self.store.get_order_for_client(oid, order_secret=secret)['wechat_bind_eligible'])
+            with mock.patch.object(tenants, '_verify_live_mcp_rotation', side_effect=tenants.TenantError('probe failed')):
+                self.assertTrue(tenants.sync_tenant_auth_to_billing(self.root)['read_errors'])
+                for token in (old_token, new_token):
+                    with self.assertRaises(pstore_mod.PaymentError):
+                        bind(token)
+            with mock.patch.object(tenants, '_verify_live_mcp_rotation') as verify:
+                self.assertFalse(tenants.sync_tenant_auth_to_billing(self.root)['read_errors'])
+                self.assertEqual(verify.call_args.kwargs['new_token'], new_token)
+                bound, bsec = bind(new_token)
+                self.store.cancel_wechat_bind_session(bound['session_id'], bind_secret=bsec)
+                # Restoring a stale token file cannot republish that revoked credential.
+                tenants.atomic_write_private(token_path, old_token + '\n', mode=0o600)
+                self.assertTrue(tenants.sync_tenant_auth_to_billing(self.root)['read_errors'])
+                with self.assertRaises(pstore_mod.PaymentError):
+                    bind(old_token)
+
     def test_unclaimed_activation_revoked_by_each_lifecycle_action(self):
         docker = _BillingApplyDocker(self, self.root, self.owner)
         billing_cli = tenants._run_billing_cli
@@ -2668,6 +2708,815 @@ new Function(page.script)();
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+
+class TestSelfServeWeChatQrBinding(unittest.TestCase):
+    """PA-128: Self-serve web WeChat QR binding store, migration, quotas, PIN AEAD, HTTP 8790/8791 & headless JS."""
+
+    def _setup_store(self, td: Path, *, clock: _MutableClock | None = None, max_slots: int = 4, ram_mib: int | None = 1200, disk_mib: int = 8192):
+        bdir = td / 'billing'
+        bdir.mkdir(parents=True, exist_ok=True)
+        clk = clock or _MutableClock()
+        bg.save_upstream_config(
+            bdir,
+            base_url='https://api.deepseek.com',
+            model='deepseek-chat',
+            api_key='sk-wxbind-test',
+            currency='CNY',
+            default_input_price_micro=2_000_000,
+            default_output_price_micro=3_000_000,
+        )
+        alipay.save_alipay_config(
+            bdir,
+            mode='manual_qr',
+            public_domain='paytest.example.org',
+            manual_qr_payload='https://qr.alipay.com/fkx1234567890abcdef',
+            manual_payee_name='测试收款方',
+            manual_notice='付款后请点击通知核款',
+        )
+        pstore_mod.ensure_claim_seal_key(bdir, clock=clk)
+        pstore_mod.ensure_default_plans(bdir, clock=clk)
+        now_s = bg.utc_now_iso(clk())
+        pstore_mod.save_capacity_snapshot(
+            bdir,
+            max_active_tenants=max_slots,
+            current_tenant_ids=[],
+            headroom_ok=True,
+            ram_available_mib=ram_mib,
+            disk_free_mib=disk_mib,
+            provisioner_enabled=True,
+            provisioner_heartbeat_at=now_s,
+            wechat_worker_heartbeat_at=now_s,
+            clock=clk,
+        )
+        bstore = bg.BillingStore(bdir, clock=clk)
+        pstore = pstore_mod.PaymentStore(bstore)
+        return bdir, bstore, pstore, clk
+
+    def _seed_managed_tenant(self, bstore, pstore, tid: str, *, iid: str, mcp_token: str, host_sync_seq: int = 1, sidecar_running: bool = False):
+        bstore.upsert_account(
+            tid,
+            virtual_key=f'pa_vk_{tid}_' + 'k' * 32,
+            instance_id=iid,
+            initial_microcredits=5_000_000,
+            note='seed',
+        )
+        pstore.sync_tenant_auth_hashes(
+            host_sync_seq=host_sync_seq,
+            tenants=[{
+                'tenant_id': tid,
+                'instance_id': iid,
+                'mcp_token_hash': bg.sha256_text(mcp_token),
+                'applied': True,
+                'managed_billing': True,
+                'wechat_enabled': sidecar_running,
+                'wechat_sidecar_running': sidecar_running,
+                'wechat_disabled_by_admin': False,
+            }],
+        )
+
+    def test_v0_v1_v2_idempotent_migrations_and_both_entrypoints_for_all_plans(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # 1) Existing live v2 DB without WeChat bind tables -> initializes twice idempotently, preserving user_version=2 & accounts!
+            legacy_v2 = base / 'legacy-v2'
+            legacy_v2.mkdir()
+            seed_v2 = bg.BillingStore(legacy_v2)
+            seed_v2.upsert_account('friend', virtual_key='vk-friend-legacy-' + 'f' * 32, instance_id='1111222233334444', initial_microcredits=9_000_000)
+            with closing(seed_v2._connect()) as conn, conn:
+                for tname in ('wechat_bind_sessions', 'order_wechat_bind_grants', 'tenant_auth_hashes'):
+                    conn.execute(f'DROP TABLE IF EXISTS {tname}')
+                conn.execute('PRAGMA user_version=2')
+            s_v2 = bg.BillingStore(legacy_v2)
+            bg.BillingStore(legacy_v2)  # second init idempotent
+            with closing(s_v2._connect()) as conn:
+                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+                tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                self.assertTrue({'tenant_auth_hashes', 'order_wechat_bind_grants', 'wechat_bind_sessions'}.issubset(tbls))
+                self.assertEqual(conn.execute("SELECT balance_microcredits FROM billing_accounts WHERE tenant_id='friend'").fetchone()[0], 9000000)
+
+            # 2) Existing v1 DB upgrades cleanly to v2 with WeChat bind tables
+            legacy_v1 = base / 'legacy-v1'
+            legacy_v1.mkdir()
+            seed_v1 = bg.BillingStore(legacy_v1)
+            with closing(seed_v1._connect()) as conn, conn:
+                for tname in ('wechat_bind_sessions', 'order_wechat_bind_grants', 'tenant_auth_hashes', 'payment_review_requests'):
+                    conn.execute(f'DROP TABLE IF EXISTS {tname}')
+                conn.execute('PRAGMA user_version=1')
+            s_v1 = bg.BillingStore(legacy_v1)
+            with closing(s_v1._connect()) as conn:
+                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+                tbls1 = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                self.assertIn('wechat_bind_sessions', tbls1)
+
+            # 3) Both starter-30d & pro-30d new_tenant orders can bind BEFORE AND AFTER claiming mcp.token; topup rejected!
+            bdir, bstore, pstore, clk = self._setup_store(base / 'main')
+            for idx, plan_id in enumerate(('starter-30d', 'pro-30d'), start=1):
+                price = 1990 if plan_id == 'starter-30d' else 4990
+                tid = f'u-plan{idx}'
+                iid = f'{idx:032x}'
+                mcp_tok = f'mcp-token-plan-{idx}-' + 't' * 32
+                ord_d, ord_sec = pstore.create_order(order_type='new_tenant', plan_id=plan_id, client_ip=f'203.0.113.{idx}')
+                oid = ord_d['order_id']
+                pstore.approve_manual_order(oid, receipt_ref='REF-' + oid, amount_cents=price)
+                claimed = pstore.claim_provision_lease(f'w-{idx}')
+                self.assertTrue(claimed['claimed'])
+                pstore.save_provision_progress(
+                    oid, worker_id=f'w-{idx}', lease_gen=claimed['lease_gen'],
+                    stage='verified', target_tenant_id=tid, target_instance_id=iid,
+                )
+                bstore.upsert_account(
+                    tid, virtual_key=f'vk-{idx}-' + 'v' * 32, instance_id=iid,
+                    grant_order_id=oid, initial_microcredits=5_000_000,
+                )
+                pstore.complete_provision(
+                    oid, worker_id=f'w-{idx}', lease_gen=claimed['lease_gen'],
+                    tenant_id=tid, instance_id=iid, mcp_url=f'https://paytest.example.org/t/{tid}/api/v1/mcp',
+                    mcp_token=mcp_tok,
+                )
+                # Before claiming mcp.token: order reports BOTH claimable & wechat_bind_eligible!
+                view_pre = pstore.get_order_for_client(oid, order_secret=ord_sec)
+                self.assertTrue(view_pre['claimable'])
+                self.assertTrue(view_pre['wechat_bind_eligible'])
+
+                # Bind BEFORE claim (does NOT consume claim or change balance!)
+                sess1, bsec1 = pstore.create_wechat_bind_session(
+                    auth_mode='order', order_id=oid, order_secret=ord_sec, client_ip=f'203.0.113.{idx}',
+                )
+                self.assertEqual(sess1['tenant_id'], tid)
+                pstore.cancel_wechat_bind_session(sess1['session_id'], bind_secret=bsec1)
+                self.assertEqual(bstore.usage_report(tid)['accounts'][0]['balance_microcredits'], 5_000_000)
+
+                # Claim mcp.token -> STILL eligible to bind via order_secret until immutable grant deadline!
+                clk.advance(60)
+                act = pstore.claim_activation(oid, order_secret=ord_sec)
+                self.assertEqual(act['mcp_token'], mcp_tok)
+                view_post = pstore.get_order_for_client(oid, order_secret=ord_sec)
+                self.assertFalse(view_post['claimable'])
+                self.assertTrue(view_post['wechat_bind_eligible'])
+
+                # Claiming MUST NOT extend grant deadline!
+                with closing(bstore._connect()) as conn:
+                    grant_exp = conn.execute('SELECT expires_at FROM order_wechat_bind_grants WHERE order_id=?', (oid,)).fetchone()[0]
+                self.assertEqual(grant_exp, view_post['activation_expires_at'])
+
+                sess2, bsec2 = pstore.create_wechat_bind_session(
+                    auth_mode='order', order_id=oid, order_secret=ord_sec, client_ip=f'203.0.113.{idx}',
+                )
+                pstore.cancel_wechat_bind_session(sess2['session_id'], bind_secret=bsec2)
+
+            # Topup order secret CANNOT bind WeChat!
+            top_ord, top_sec = pstore.create_order(
+                order_type='topup', plan_id='topup-20', target_tenant_id='u-plan1', client_ip='203.0.113.50',
+            )
+            pstore.approve_manual_order(top_ord['order_id'], receipt_ref='REF-TOP-1', amount_cents=2000)
+            self.assertFalse(pstore.get_order_for_client(top_ord['order_id'], order_secret=top_sec)['wechat_bind_eligible'])
+            with self.assertRaises(pstore_mod.PaymentConflictError) as e_top:
+                pstore.create_wechat_bind_session(
+                    auth_mode='order', order_id=top_ord['order_id'], order_secret=top_sec, client_ip='203.0.113.50',
+                )
+            self.assertEqual(e_top.exception.code, 'not_new_tenant_order')
+
+            # 4) Existing managed tenant with NO historical order authenticates via tenant tab EVEN WHEN new-tenant slots == 0!
+            friend_tok = 'mcp-friend-existing-' + 'f' * 32
+            self._seed_managed_tenant(bstore, pstore, 'friend', iid='a' * 32, mcp_token=friend_tok, host_sync_seq=5)
+            now_s = bg.utc_now_iso(clk())
+            pstore_mod.save_capacity_snapshot(
+                bdir, max_active_tenants=1, current_tenant_ids=['friend'], headroom_ok=True,
+                ram_available_mib=1100, disk_free_mib=8192,
+                provisioner_enabled=True, provisioner_heartbeat_at=now_s, wechat_worker_heartbeat_at=now_s, clock=clk,
+            )
+            cat = pstore.get_public_catalog()
+            self.assertEqual(cat['available_slots'], 0)
+            self.assertFalse(cat['new_tenant_available'])
+            self.assertTrue(cat['wechat_bind_available'])
+            fsess, fsec = pstore.create_wechat_bind_session(
+                auth_mode='tenant', tenant_id='friend', tenant_token=friend_tok, client_ip='203.0.113.60',
+            )
+            self.assertEqual(fsess['tenant_id'], 'friend')
+            pstore.cancel_wechat_bind_session(fsess['session_id'], bind_secret=fsec)
+
+            # Wrong role token (e.g. admin.token) fails auth!
+            with self.assertRaises(pstore_mod.PaymentError) as e_role:
+                pstore.create_wechat_bind_session(
+                    auth_mode='tenant', tenant_id='friend', tenant_token='wrong-admin-token-' + 'x' * 32, client_ip='203.0.113.60',
+                )
+            self.assertEqual(e_role.exception.status, 403)
+
+    def test_revocations_stale_sync_seq_concurrency_quotas_ram_headroom_and_pin_aead(self):
+        with tempfile.TemporaryDirectory() as td:
+            bdir, bstore, pstore, clk = self._setup_store(Path(td), max_slots=10, ram_mib=1400, disk_mib=8192)
+
+            # Seed 4 tenants (t1..t4)
+            toks = {}
+            for i in range(1, 5):
+                tid = f'ten-{i}'
+                tok = f'mcp-ten-{i}-' + str(i) * 32
+                toks[tid] = tok
+                self._seed_managed_tenant(bstore, pstore, tid, iid=f'{i:032x}', mcp_token=tok, host_sync_seq=10)
+
+            # Stale host_sync_seq (< 10) MUST be ignored (cannot resurrect old hash!)
+            stale = pstore.sync_tenant_auth_hashes(
+                host_sync_seq=9,
+                tenants=[{
+                    'tenant_id': 'ten-1', 'instance_id': f'{1:032x}',
+                    'mcp_token_hash': bg.sha256_text('stale-old-token-' + '0' * 32),
+                    'applied': True, 'managed_billing': True,
+                }],
+            )
+            self.assertEqual(stale['skipped_stale'], 1)
+            with self.assertRaises(pstore_mod.PaymentError):
+                pstore.create_wechat_bind_session(
+                    auth_mode='tenant', tenant_id='ten-1', tenant_token='stale-old-token-' + '0' * 32, client_ip='203.0.113.1',
+                )
+
+            # Frozen / expired billing accounts cannot bind WeChat (even with valid token!)
+            bstore.set_status('ten-1', 'frozen')
+            with self.assertRaises(pstore_mod.PaymentError) as e_frz:
+                pstore.create_wechat_bind_session(auth_mode='tenant', tenant_id='ten-1', tenant_token=toks['ten-1'], client_ip='203.0.113.1')
+            self.assertEqual(e_frz.exception.code, 'account_ineligible')
+            bstore.set_status('ten-1', 'active')
+            bstore.set_plan('ten-1', expires_at=bg.utc_now_iso(clk() - timedelta(seconds=10)))
+            with self.assertRaises(pstore_mod.PaymentError) as e_exp:
+                pstore.create_wechat_bind_session(auth_mode='tenant', tenant_id='ten-1', tenant_token=toks['ten-1'], client_ip='203.0.113.1')
+            self.assertEqual(e_exp.exception.code, 'account_ineligible')
+            bstore.set_plan('ten-1', clear_expires=True)
+
+            # Admin disable blocks self-serve bind
+            pstore.revoke_tenant_wechat_bind('ten-1', disable_by_admin=True, reason='wechat_disabled')
+            with self.assertRaises(pstore_mod.PaymentError) as e_adm:
+                pstore.create_wechat_bind_session(auth_mode='tenant', tenant_id='ten-1', tenant_token=toks['ten-1'], client_ip='203.0.113.1')
+            self.assertEqual(e_adm.exception.code, 'wechat_disabled_by_admin')
+            # Re-enable via newer host_sync_seq
+            self._seed_managed_tenant(bstore, pstore, 'ten-1', iid=f'{1:032x}', mcp_token=toks['ten-1'], host_sync_seq=20)
+
+            # Two independent PaymentStore instances racing for same tenant -> exactly 1 succeeds, 2nd gets 409!
+            s_a = pstore_mod.PaymentStore(bg.BillingStore(bdir, clock=clk))
+            s_b = pstore_mod.PaymentStore(bg.BillingStore(bdir, clock=clk))
+            barrier = threading.Barrier(2)
+            def _race(inst):
+                barrier.wait(timeout=5)
+                try:
+                    return ('ok', inst.create_wechat_bind_session(
+                        auth_mode='tenant', tenant_id='ten-1', tenant_token=toks['ten-1'], client_ip='203.0.113.11',
+                    ))
+                except pstore_mod.PaymentConflictError as exc:
+                    return ('conflict', exc.code, str(exc))
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                r1, r2 = [f.result() for f in (pool.submit(_race, s_a), pool.submit(_race, s_b))]
+            outcomes = sorted([r1[0], r2[0]])
+            self.assertEqual(outcomes, ['conflict', 'ok'])
+            winner = r1[1] if r1[0] == 'ok' else r2[1]
+            loser = r2 if r1[0] == 'ok' else r1
+            self.assertEqual(loser[1], 'bind_already_active')
+            self.assertIn('秒', loser[2])
+
+            # Global active session cap = 3 -> 4th distinct tenant rejected!
+            s2, sec2 = pstore.create_wechat_bind_session(auth_mode='tenant', tenant_id='ten-2', tenant_token=toks['ten-2'], client_ip='203.0.113.12')
+            s3, sec3 = pstore.create_wechat_bind_session(auth_mode='tenant', tenant_id='ten-3', tenant_token=toks['ten-3'], client_ip='203.0.113.13')
+            with self.assertRaises(pstore_mod.CapacityFullError):
+                pstore.create_wechat_bind_session(auth_mode='tenant', tenant_id='ten-4', tenant_token=toks['ten-4'], client_ip='203.0.113.14')
+            pstore.cancel_wechat_bind_session(winner[0]['session_id'], bind_secret=winner[1])
+            pstore.cancel_wechat_bind_session(s2['session_id'], bind_secret=sec2)
+            pstore.cancel_wechat_bind_session(s3['session_id'], bind_secret=sec3)
+
+            # RAM headroom checks: exact 512 + 192 = 704 MiB fits; 703 MiB rejects; None rejects; missing worker heartbeat rejects; inflight new order adds 384 MiB!
+            now_s = bg.utc_now_iso(clk())
+            inflight_oid = ''
+            for ram_val, whb, inflight_new, expect_ok in (
+                (704, now_s, False, True),
+                (703, now_s, False, False),
+                (None, now_s, False, False),
+                (1400, '', False, False),
+                (1087, now_s, True, False),   # 512 + 384 + 192 = 1088 MiB!
+                (1088, now_s, True, True),
+            ):
+                with self.subTest(ram_val=ram_val, whb=bool(whb), inflight_new=inflight_new):
+                    if inflight_new and not inflight_oid:
+                        pstore_mod.save_capacity_snapshot(
+                            bdir, max_active_tenants=10, current_tenant_ids=[], headroom_ok=True,
+                            ram_available_mib=2000, disk_free_mib=4096,
+                            provisioner_enabled=True, provisioner_heartbeat_at=now_s, wechat_worker_heartbeat_at=now_s, clock=clk,
+                        )
+                        inf_ord, _ = pstore.create_order(order_type='new_tenant', plan_id='starter-30d', client_ip='203.0.113.71')
+                        inflight_oid = inf_ord['order_id']
+                        pstore.approve_manual_order(inflight_oid, receipt_ref='REF-INF-1', amount_cents=1990)
+                    pstore_mod.save_capacity_snapshot(
+                        bdir, max_active_tenants=10, current_tenant_ids=[], headroom_ok=True,
+                        ram_available_mib=ram_val, disk_free_mib=4096,
+                        provisioner_enabled=True, provisioner_heartbeat_at=now_s, wechat_worker_heartbeat_at=whb, clock=clk,
+                    )
+                    if expect_ok:
+                        ts, tsec = pstore.create_wechat_bind_session(
+                            auth_mode='tenant', tenant_id='ten-4', tenant_token=toks['ten-4'], client_ip=f'203.0.113.{72 + int(inflight_new)}',
+                        )
+                        pstore.cancel_wechat_bind_session(ts['session_id'], bind_secret=tsec)
+                    else:
+                        with self.assertRaises(pstore_mod.CapacityFullError):
+                            pstore.create_wechat_bind_session(
+                                auth_mode='tenant', tenant_id='ten-4', tenant_token=toks['ten-4'], client_ip='203.0.113.79',
+                            )
+            if inflight_oid:
+                with closing(bstore._connect()) as conn, conn:
+                    conn.execute("UPDATE payment_orders SET status='cancelled' WHERE order_id=?", (inflight_oid,))
+                    conn.execute("UPDATE capacity_reservations SET status='released' WHERE slot_key=?", (inflight_oid,))
+            pstore_mod.save_capacity_snapshot(
+                bdir, max_active_tenants=10, current_tenant_ids=[], headroom_ok=True,
+                ram_available_mib=1400, disk_free_mib=4096,
+                provisioner_enabled=True, provisioner_heartbeat_at=now_s, wechat_worker_heartbeat_at=now_s, clock=clk,
+            )
+
+            # Persistent SQLite 6/10m per-IP limit survives process restart (fresh PaymentStore instance)!
+            burst_ip = '198.51.100.88'
+            for i in range(6):
+                fresh_store = pstore_mod.PaymentStore(bg.BillingStore(bdir, clock=clk))
+                bs, bsec = fresh_store.create_wechat_bind_session(
+                    auth_mode='tenant', tenant_id='ten-2', tenant_token=toks['ten-2'], client_ip=burst_ip,
+                )
+                fresh_store.cancel_wechat_bind_session(bs['session_id'], bind_secret=bsec)
+            restarted_store = pstore_mod.PaymentStore(bg.BillingStore(bdir, clock=clk))
+            with self.assertRaises(pstore_mod.RateLimitError):
+                restarted_store.create_wechat_bind_session(
+                    auth_mode='tenant', tenant_id='ten-2', tenant_token=toks['ten-2'], client_ip=burst_ip,
+                )
+
+            # Sealed PIN AEAD domain separation, single delivery, max 3 attempts, missing key guard, QR lifecycle & committing non-cancellable!
+            ps, psec = pstore.create_wechat_bind_session(auth_mode='tenant', tenant_id='ten-3', tenant_token=toks['ten-3'], client_ip='203.0.113.90')
+            sid = ps['session_id']
+            claim = pstore.claim_wechat_bind_session_lease('w-pin', lease_seconds=90)
+            self.assertTrue(claim['claimed'])
+            lgen = claim['session']['lease_gen']
+            # Reject invalid non-PNG base64
+            with self.assertRaises(pstore_mod.PaymentError):
+                pstore.update_wechat_bind_session(
+                    sid, worker_id='w-pin', lease_gen=lgen, status='qr_ready', challenge_id='ch1',
+                    qr_png_b64=base64.b64encode(b'not-a-png').decode('ascii'),
+                )
+            valid_png_b64 = base64.b64encode(b'\x89PNG\r\n\x1a\n' + b'\x00' * 32).decode('ascii')
+            pstore.update_wechat_bind_session(
+                sid, worker_id='w-pin', lease_gen=lgen, status='qr_ready', challenge_id='ch1', qr_png_b64=valid_png_b64,
+            )
+            self.assertEqual(pstore.get_wechat_bind_session(sid, bind_secret=psec)['qr_png_base64'], valid_png_b64)
+            # Transition to need_pin clears QR immediately
+            pstore.update_wechat_bind_session(sid, worker_id='w-pin', lease_gen=lgen, status='need_pin')
+            self.assertEqual(pstore.get_wechat_bind_session(sid, bind_secret=psec)['qr_png_base64'], '')
+
+            # Submit PIN 1 -> verify AAD tamper fails decrypt & missing claim_seal.key is guarded!
+            pstore.submit_wechat_bind_pin(sid, bind_secret=psec, pin='112233')
+            key_path = bdir / 'claim_seal.key'
+            saved_key = key_path.read_bytes()
+            key_path.unlink()
+            with self.assertRaises(pstore_mod.PaymentError) as e_key:
+                pstore_mod.ensure_claim_seal_key(bdir, clock=clk)
+            self.assertIn('密封密钥缺失', str(e_key.exception))
+            key_path.write_bytes(saved_key)
+            os.chmod(key_path, 0o600)
+
+            with closing(bstore._connect()) as conn, conn:
+                conn.execute("UPDATE wechat_bind_sessions SET challenge_id='tampered' WHERE session_id=?", (sid,))
+            with self.assertRaises(pstore_mod.PaymentError) as e_aad:
+                pstore.take_wechat_bind_pin(sid, worker_id='w-pin', lease_gen=lgen)
+            self.assertEqual(e_aad.exception.code, 'pin_decrypt_failed')
+            with closing(bstore._connect()) as conn, conn:
+                conn.execute("UPDATE wechat_bind_sessions SET challenge_id='ch1' WHERE session_id=?", (sid,))
+
+            taken = pstore.take_wechat_bind_pin(sid, worker_id='w-pin', lease_gen=lgen)
+            self.assertTrue(taken['has_pin'])
+            self.assertEqual(taken['pin'], '112233')
+            # Second take sees wiped ciphertext!
+            self.assertFalse(pstore.take_wechat_bind_pin(sid, worker_id='w-pin', lease_gen=lgen)['has_pin'])
+
+            # Attempts 2 & 3 succeed; 4th attempt rejected!
+            for attempt_pin in ('223344', '334455'):
+                pstore.update_wechat_bind_session(sid, worker_id='w-pin', lease_gen=lgen, status='need_pin')
+                pstore.submit_wechat_bind_pin(sid, bind_secret=psec, pin=attempt_pin)
+                self.assertEqual(pstore.take_wechat_bind_pin(sid, worker_id='w-pin', lease_gen=lgen)['pin'], attempt_pin)
+            pstore.update_wechat_bind_session(sid, worker_id='w-pin', lease_gen=lgen, status='need_pin')
+            with self.assertRaises(pstore_mod.PaymentConflictError) as e_lim:
+                pstore.submit_wechat_bind_pin(sid, bind_secret=psec, pin='445566')
+            self.assertEqual(e_lim.exception.code, 'pin_attempts_exceeded')
+
+            # Entering committing blocks /cancel with 409!
+            pstore.begin_wechat_bind_commit(sid, worker_id='w-pin', lease_gen=lgen)
+            with self.assertRaises(pstore_mod.PaymentConflictError) as e_com:
+                pstore.cancel_wechat_bind_session(sid, bind_secret=psec)
+            self.assertEqual(e_com.exception.code, 'bind_committing')
+            pstore.finish_wechat_bind_session(sid, worker_id='w-pin', lease_gen=lgen, outcome='completed')
+            final_view = pstore.get_wechat_bind_session(sid, bind_secret=psec)
+            self.assertEqual(final_view['status'], 'completed')
+            self.assertEqual(final_view['qr_png_base64'], '')
+
+    def test_http_8790_vs_8791_boundaries_and_headless_js_both_entrypoints(self):
+        with tempfile.TemporaryDirectory() as td:
+            bdir, bstore, pstore, clk = self._setup_store(Path(td), max_slots=4, ram_mib=1400, disk_mib=8192)
+            mcp_tok = 'mcp-http-boundary-' + 'h' * 32
+            self._seed_managed_tenant(bstore, pstore, 'friend', iid='b' * 32, mcp_token=mcp_tok, host_sync_seq=1)
+
+            # 1) Port 8790 billing gateway rejects ALL new /pay/api/wechat-bind/* routes!
+            b_app = bg.BillingGatewayApp(bdir)
+            b_srv = bg.BillingGatewayServer(('127.0.0.1', 0), b_app)
+            b_port = b_srv.server_address[1]
+            threading.Thread(target=b_srv.serve_forever, daemon=True).start()
+            # 2) Port 8791 pay portal serves ONLY exact allowed routes/headers/methods!
+            p_app = pay_http.PayPortalApp(pstore, trusted_proxy_cidrs=('127.0.0.0/8',))
+            p_srv = pay_http.PayPortalServer(('127.0.0.1', 0), p_app)
+            p_port = p_srv.server_address[1]
+            threading.Thread(target=p_srv.serve_forever, daemon=True).start()
+            try:
+                for method, path in (
+                    ('POST', '/pay/api/wechat-bind/sessions'),
+                    ('GET', '/pay/api/wechat-bind/sessions/wb' + 'a' * 24),
+                    ('POST', '/pay/api/wechat-bind/sessions/wb' + 'a' * 24 + '/pin'),
+                    ('POST', '/pay/api/wechat-bind/sessions/wb' + 'a' * 24 + '/cancel'),
+                ):
+                    st8790, _, _ = _http_raw('127.0.0.1', b_port, method, path, body=b'{}', headers={'Content-Type': 'application/json'})
+                    self.assertEqual(st8790, 404, f'8790 must reject {method} {path}')
+
+                # Reject query string credentials on 8791
+                st_q, _, _ = _http_raw(
+                    '127.0.0.1', p_port, 'POST', '/pay/api/wechat-bind/sessions?token=secret',
+                    body=json.dumps({'auth_mode': 'tenant', 'tenant_id': 'friend'}).encode(),
+                    headers={'Content-Type': 'application/json', 'X-Tenant-Token': mcp_tok, 'X-PA-Client-IP': '198.51.100.1'},
+                )
+                self.assertEqual(st_q, 400)
+
+                # Reject mixed X-Order-Secret + X-Tenant-Token
+                st_mix, _, _ = _http_raw(
+                    '127.0.0.1', p_port, 'POST', '/pay/api/wechat-bind/sessions',
+                    body=json.dumps({'auth_mode': 'tenant', 'tenant_id': 'friend'}).encode(),
+                    headers={
+                        'Content-Type': 'application/json',
+                        'X-Tenant-Token': mcp_tok,
+                        'X-Order-Secret': 'sec-' + 's' * 24,
+                        'X-PA-Client-IP': '198.51.100.2',
+                    },
+                )
+                self.assertEqual(st_mix, 400)
+
+                # Valid create -> 201 + X-Robots-Tag: noindex, nofollow + no-store
+                st_ok, hdr_ok, raw_ok = _http_raw(
+                    '127.0.0.1', p_port, 'POST', '/pay/api/wechat-bind/sessions',
+                    body=json.dumps({'auth_mode': 'tenant', 'tenant_id': 'friend'}).encode(),
+                    headers={'Content-Type': 'application/json', 'X-Tenant-Token': mcp_tok, 'X-PA-Client-IP': '198.51.100.3'},
+                )
+                self.assertEqual(st_ok, 201, raw_ok)
+                self.assertEqual(hdr_ok.get('x-robots-tag'), 'noindex, nofollow')
+                self.assertEqual(hdr_ok.get('cache-control'), 'no-store')
+                created = json.loads(raw_ok)
+                sid = created['session']['session_id']
+                bsec = created['session_secret']
+
+                # Cross-session wrong X-Bind-Secret -> 403
+                st_bad, _, _ = _http_raw(
+                    '127.0.0.1', p_port, 'GET', f'/pay/api/wechat-bind/sessions/{sid}',
+                    headers={'X-Bind-Secret': 'wrong-secret-' + 'x' * 24, 'X-PA-Client-IP': '198.51.100.3'},
+                )
+                self.assertEqual(st_bad, 403)
+
+                # Invalid PIN NEVER echoed in 400 error body
+                secret_bad_pin = '9988abc77'
+                st_pin, _, raw_pin = _http_raw(
+                    '127.0.0.1', p_port, 'POST', f'/pay/api/wechat-bind/sessions/{sid}/pin',
+                    body=json.dumps({'pin': secret_bad_pin}).encode(),
+                    headers={'Content-Type': 'application/json', 'X-Bind-Secret': bsec, 'X-PA-Client-IP': '198.51.100.3'},
+                )
+                self.assertEqual(st_pin, 400)
+                self.assertNotIn(secret_bad_pin.encode(), raw_pin)
+
+                # Cancel via HTTP -> 200 cancelled
+                st_can, _, raw_can = _http_raw(
+                    '127.0.0.1', p_port, 'POST', f'/pay/api/wechat-bind/sessions/{sid}/cancel',
+                    body=b'{}',
+                    headers={'Content-Type': 'application/json', 'X-Bind-Secret': bsec, 'X-PA-Client-IP': '198.51.100.3'},
+                )
+                self.assertEqual(st_can, 200, raw_can)
+                self.assertEqual(json.loads(raw_can)['session']['status'], 'cancelled')
+
+                st_html, hdr_html, _ = _http_raw('127.0.0.1', p_port, 'GET', '/pay')
+                self.assertEqual(st_html, 200)
+                self.assertIn("img-src data:", hdr_html['content-security-policy'])
+            finally:
+                b_srv.shutdown()
+                b_srv.server_close()
+                p_srv.shutdown()
+                p_srv.server_close()
+
+    def test_mixed_and_duplicate_bind_headers_are_rejected_before_dispatch(self):
+        app = mock.Mock(enforce_trusted_peer=False)
+        app.resolve_client_ip.return_value = '127.0.0.1'
+        for extra in ('X-Order-Secret: \r\n', 'X-Tenant-Token: repeated\r\n', 'X-Review-Token: \r\n'):
+            with self.subTest(extra=extra):
+                response = _raw_pay_request(
+                    app, 'POST /pay/api/wechat-bind/sessions HTTP/1.1',
+                    'X-Tenant-Token: synthetic-token\r\n' + extra,
+                    b'{"auth_mode":"tenant","tenant_id":"friend"}',
+                )
+                self.assertIn(b' 400 ', response.partition(b'\r\n')[0])
+                self.assertIn(b'invalid_header', response)
+        app.handle_wechat_bind_create.assert_not_called()
+        session = '/pay/api/wechat-bind/sessions/wb' + 'a' * 24
+        for method, suffix in (('GET', ''), ('POST', '/pin'), ('POST', '/cancel')):
+            wire = _raw_pay_request(app, f'{method} {session}{suffix} HTTP/1.1',
+                                    'X-Bind-Secret: synthetic-secret\r\nX-Review-Token: synthetic-review\r\n')
+            self.assertIn(b' 400 ', wire.partition(b'\r\n')[0])
+            self.assertIn(b'invalid_header', wire)
+
+    def test_bind_sessions_are_isolated_across_raw_http_requests(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, billing, store, _ = self._setup_store(Path(td), ram_mib=1600)
+            app = pay_http.PayPortalApp(store)
+
+            def request(method, path, header, value, payload=None):
+                body = json.dumps(payload).encode() if payload is not None else b''
+                wire = _raw_pay_request(app, f'{method} {path} HTTP/1.1', f'{header}: {value}\r\n', body)
+                head, _, raw = wire.partition(b'\r\n\r\n')
+                self.assertIn(b'X-Robots-Tag: noindex, nofollow', head)
+                self.assertIn(b'Cache-Control: no-store', head)
+                return int(head.split()[1]), json.loads(raw)
+
+            base = '/pay/api/wechat-bind/sessions'
+            sessions = []
+            for tid, digit in (('alice', '1'), ('bob', '2')):
+                token = 'fixture-mcp-' + digit * 32
+                self._seed_managed_tenant(billing, store, tid, iid=digit * 32, mcp_token=token)
+                status, result = request('POST', base, 'X-Tenant-Token', token, {'auth_mode': 'tenant', 'tenant_id': tid})
+                self.assertEqual(status, 201)
+                sessions.append((f"{base}/{result['session']['session_id']}", result['session_secret']))
+            path, secret = sessions[0]
+            other_secret = sessions[1][1]
+            for method, suffix, payload in (('GET', '', None), ('POST', '/pin', {'pin': '9876'}), ('POST', '/cancel', {})):
+                status, result = request(method, path + suffix, 'X-Bind-Secret', other_secret, payload)
+                self.assertEqual(status, 403)
+                self.assertEqual(result['error']['code'], 'forbidden')
+            status, result = request('GET', path, 'X-Bind-Secret', secret)
+            self.assertEqual((status, result['session']['status']), (200, 'requested'))
+            self.assertNotIn('session_secret', result)
+            status, result = request('POST', path + '/cancel', 'X-Bind-Secret', secret, {})
+            self.assertEqual((status, result['session']['status']), (200, 'cancelled'))
+
+    def test_bind_browser_both_entrypoints_and_out_of_order_responses(self):
+        html_text = pay_http._render_pay_html('synthetic-nonce').decode('utf-8')
+        parser = _StrictCspParser()
+        parser.feed(html_text)
+        parser.close()
+        script_no_comments = re.sub(r'//.*', '', parser.blocks['script'])
+        self.assertNotIn('localStorage', script_no_comments)
+        self.assertNotIn('sessionStorage', script_no_comments)
+        self.assertIn('id="tabWechat"', html_text)
+        self.assertIn('id="orderWechatCard"', html_text)
+        self.assertIn('id="wxSessionView"', html_text)
+        script_src = parser.blocks['script']
+        node_bin = _node_runtime()
+        self.assertTrue(Path(node_bin).is_file(), f'node runtime missing: {node_bin}')
+        real_ids = re.findall(r'\bid="([^"]+)"', html_text)
+        hidden_ids = re.findall(r'\bid="([^"]+)"[^>]*\bclass="[^"]*\bhidden\b', html_text)
+        harness = r'''
+const assert = require('assert');
+const vm = require('vm');
+const scriptText = process.env.PA_SCRIPT;
+const realIds = JSON.parse(process.env.PA_IDS);
+const hiddenIds = new Set(JSON.parse(process.env.PA_HIDDEN_IDS));
+let focusedId = '';
+
+class El {
+  constructor(tag, id = '') {
+    this.tag = tag; this.id = id; this.className = ''; this.textContent = ''; this.value = '';
+    this.disabled = false; this.type = ''; this.alt = ''; this.src = ''; this.children = [];
+    this.attrs = {}; this.listeners = {};
+    this._cls = new Set();
+    const self = this;
+    this.classList = {
+      add(c) { self._cls.add(c); self.className = [...self._cls].join(' '); },
+      remove(c) { self._cls.delete(c); self.className = [...self._cls].join(' '); },
+      toggle(c, f) { if (f === undefined ? !self._cls.has(c) : f) self._cls.add(c); else self._cls.delete(c); self.className = [...self._cls].join(' '); },
+      contains(c) { return self._cls.has(c); },
+    };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] || null; }
+  focus() { focusedId = this.id; }
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  async click() { for (const fn of (this.listeners.click || [])) await fn({ currentTarget: this, target: this }); }
+  appendChild(c) { this.children.push(c); return c; }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = [...nodes]; }
+  prepend(c) { this.children.unshift(c); return c; }
+  insertBefore(c, ref) { c.parent = this; const i = this.children.indexOf(ref); if (i >= 0) this.children.splice(i, 0, c); else this.children.push(c); return c; }
+  remove() { if (this.parent) this.parent.children = this.parent.children.filter(el => el !== this); }
+  querySelector(sel) { return this.children.find(c => c.tag === sel) || null; }
+}
+
+const els = {};
+for (const id of realIds) {
+  els[id] = new El('div', id);
+  if (hiddenIds.has(id)) els[id].classList.add('hidden');
+}
+
+let bindPollFn = null;
+let bindStatusSeq = [];
+let bindCreateCalls = [];
+let bindPinCalls = [];
+let bindCancelCalls = [];
+let catalogSlots = 0;
+let slowPollResolve = null;
+let slowCreateResolve = null;
+let releaseOrder;
+let claimCalls = 0;
+let failCreate = false;
+let pollCalls = 0;
+let pollError = 0;
+
+function mkRes(ok, status, data) { return { ok, status, json: async () => data }; }
+const fetchMock = async (url, opts = {}) => {
+  if (url === '/pay/api/catalog') {
+    return mkRes(true, 200, {
+      ok: true, mode: 'manual_qr',
+      plans: [{ id: 'starter-30d', name: '入门版', description: 'desc', order_types: ['new_tenant'], price_cny: '19.90', extend_days: 30, rpm_limit: 20, grants_preset: 'assistant' }],
+      new_tenant_available: catalogSlots > 0, available_slots: catalogSlots, capacity_reason: catalogSlots > 0 ? '' : '名额已满',
+      wechat_bind_available: true, wechat_bind_reason: '',
+    });
+  }
+  if (url === '/pay/api/orders' && opts.method === 'POST') {
+    await new Promise(resolve => { releaseOrder = resolve; });
+    return mkRes(true, 201, {
+      ok: true, order_secret: 'ord-sec-1234567890123456', qr_png_base64: '',
+      order: { order_id: 'PA20261201000000AABBCCDD11', order_type: 'new_tenant', plan_name: '入门版', price_cny: '19.90', status: 'completed', claimable: true, wechat_bind_eligible: true, expires_at: '2026-12-01T01:00:00+00:00', target_tenant_id: 'u-abc12345' },
+    });
+  }
+  if (url === '/pay/api/wechat-bind/sessions' && opts.method === 'POST') {
+    bindCreateCalls.push({ headers: opts.headers, body: JSON.parse(opts.body) });
+    if (slowCreateResolve === 'ARMED') {
+      return new Promise(resolve => { slowCreateResolve = resolve; });
+    }
+    if (failCreate) {
+      return mkRes(false, 409, { error: { code: 'bind_already_active', message: '请等待约 120 秒原会话超时后再重新生成二维码' } });
+    }
+    return mkRes(true, 201, {
+      ok: true, session_secret: 'bind-sec-1234567890123456',
+      session: { session_id: 'wb' + '1'.repeat(24), tenant_id: 'friend', status: 'requested', expires_at: '2026-12-01T01:04:00+00:00', qr_png_base64: '' },
+    });
+  }
+  if (url.endsWith('/claim') && opts.method === 'POST') {
+    claimCalls += 1;
+    return mkRes(true, 200, { ok: true, tenant_id: 'u-abc12345', mcp_url: '/mcp', mcp_token: 'synthetic-claim' });
+  }
+  if (url.endsWith('/pin') && opts.method === 'POST') {
+    bindPinCalls.push(JSON.parse(opts.body));
+    return mkRes(true, 200, { ok: true, session: { session_id: 'wb' + '1'.repeat(24), tenant_id: 'friend', status: 'pin_submitted', expires_at: '2026-12-01T01:04:00+00:00', qr_png_base64: '' } });
+  }
+  if (url.endsWith('/cancel') && opts.method === 'POST') {
+    bindCancelCalls.push(1);
+    return mkRes(true, 200, { ok: true, session: { session_id: 'wb' + '1'.repeat(24), tenant_id: 'friend', status: 'cancelled', expires_at: '2026-12-01T01:04:00+00:00', qr_png_base64: '' } });
+  }
+  if (url.startsWith('/pay/api/wechat-bind/sessions/')) {
+    pollCalls += 1;
+    if (pollError) return mkRes(false, pollError, {error: {code: 'unavailable'}});
+    if (slowPollResolve === 'ARMED') {
+      return new Promise(resolve => { slowPollResolve = resolve; });
+    }
+    const next = bindStatusSeq.shift() || { status: 'completed', qr_png_base64: '' };
+    return mkRes(true, 200, { ok: true, session: { session_id: 'wb' + '1'.repeat(24), tenant_id: 'friend', expires_at: '2026-12-01T01:04:00+00:00', ...next } });
+  }
+  throw new Error('Unexpected fetch ' + url);
+};
+
+const ctx = {
+  document: { getElementById: (id) => els[id], createElement: (tag) => new El(tag) },
+  fetch: fetchMock,
+  navigator: { clipboard: { writeText: async () => {} } },
+  setInterval: (fn) => { bindPollFn = fn; return 1; },
+  clearInterval: () => { bindPollFn = null; },
+  setTimeout: (fn) => 1,
+  clearTimeout: () => {},
+  encodeURIComponent,
+};
+vm.runInNewContext(scriptText, ctx);
+
+(async () => {
+  await new Promise(r => setImmediate(r));
+  // 1) Even with available_slots == 0, 3rd tab #tabWechat works independently of sold-out plans!
+  await els.tabWechat.click();
+  assert.ok(!els.wechatTabPanel.classList.contains('hidden'));
+  assert.ok(els.orderSelectPanel.classList.contains('hidden'));
+  assert.equal(els.wxStartBtn.disabled, false);
+
+  els.wxTenantInput.value = 'friend';
+  els.wxTokenInput.value = 'Bearer mcp-secret-token-value';
+  await els.wxStartBtn.click();
+  assert.equal(bindCreateCalls[0].headers['X-Tenant-Token'], 'mcp-secret-token-value');
+  assert.equal(els.wxTokenInput.value, '', 'token input must clear on submit');
+  assert.ok(!els.wxSessionView.classList.contains('hidden'));
+  assert.equal(focusedId, 'wxSessionTitle');
+
+  // Poll progression: qr_ready -> need_pin -> pin_submitted -> committing (Cancel hidden!) -> completed
+  bindStatusSeq = [
+    { status: 'qr_ready', qr_png_base64: 'iVBORw0KGgo=' },
+    { status: 'need_pin', qr_png_base64: '' },
+    { status: 'committing', qr_png_base64: '' },
+    { status: 'completed', qr_png_base64: '' },
+  ];
+  await bindPollFn();
+  assert.ok(!els.wxQrWrap.classList.contains('hidden'));
+  assert.ok(els.wxQrWrap.querySelector('img').src.startsWith('data:image/png;base64,'));
+  await bindPollFn();
+  assert.ok(els.wxQrWrap.classList.contains('hidden'), 'QR must hide on need_pin');
+  assert.equal(els.wxQrWrap.querySelector('img'), null, 'discard QR bytes when leaving the display state');
+  assert.ok(!els.wxPinBox.classList.contains('hidden'));
+  assert.equal(focusedId, 'wxPinInput');
+  els.wxPinInput.value = '654321';
+  await els.wxPinSubmitBtn.click();
+  assert.deepEqual(bindPinCalls, [{ pin: '654321' }]);
+  assert.equal(els.wxPinInput.value, '', 'PIN input must clear on submit');
+  await bindPollFn();
+  assert.ok(els.wxCancelBtn.classList.contains('hidden'), 'Cancel must hide once committing');
+  await bindPollFn();
+  assert.ok(!els.wxBackBtn.classList.contains('hidden'));
+  assert.match(els.wxSessionMsg.textContent, /微信边车已就绪/);
+
+  // 2) Return to order screen and test new-order entry point BEFORE claiming MCP token!
+  await els.wxBackBtn.click();
+  assert.equal(focusedId, 'wxStartBtn');
+  // Abandoning create by switching tabs must release the newly allocated session when its reply arrives.
+  slowCreateResolve = 'ARMED';
+  els.wxTenantInput.value = 'friend';
+  els.wxTokenInput.value = 'synthetic-token';
+  const pendingCreate = els.wxStartBtn.click();
+  await els.tabTopup.click();
+  slowCreateResolve(mkRes(true, 201, {ok: true, session: {session_id: 'wb' + '2'.repeat(24)}, session_secret: 'synthetic-abandoned'}));
+  await pendingCreate;
+  assert.ok(els.wxSessionView.classList.contains('hidden'));
+  assert.equal(els.tabTopup.getAttribute('aria-pressed'), 'true');
+  assert.equal(bindCancelCalls.length, 1);
+  catalogSlots = 2;
+  await els.tabNew.click();
+  await new Promise(r => setImmediate(r));
+  const pendingOrder = els.submitBtn.click();
+  assert.ok(els.tabWechat.disabled);
+  await els.tabWechat.click();
+  assert.equal(els.tabNew.getAttribute('aria-pressed'), 'true');
+  releaseOrder();
+  await pendingOrder;
+  assert.ok(!els.tabWechat.disabled);
+  assert.ok(!els.orderWechatCard.classList.contains('hidden'), 'new completed order must show WeChat bind card BEFORE claim');
+  await els.orderWechatStartBtn.click();
+  assert.equal(bindCreateCalls[2].body.auth_mode, 'order');
+  assert.equal(bindCreateCalls[2].headers['X-Order-Secret'], 'ord-sec-1234567890123456');
+
+  // Cancellation is immediately final even when the user stays on the result screen.
+  slowPollResolve = 'ARMED';
+  const inflightPoll = bindPollFn();
+  const issuedPolls = pollCalls;
+  await bindPollFn();
+  assert.equal(pollCalls, issuedPolls, 'a slow poll must not overlap another poll');
+  await els.wxCancelBtn.click();
+  assert.equal(bindCancelCalls.length, 2);
+  slowPollResolve(mkRes(true, 200, { ok: true, session: { session_id: 'wb' + '1'.repeat(24), tenant_id: 'friend', status: 'qr_ready', qr_png_base64: 'iVBORw0KGgo=', expires_at: '2026-12-01T01:04:00+00:00' } }));
+  await inflightPoll;
+  assert.match(els.wxSessionPill.textContent, /已取消/);
+  assert.equal(els.wxQrWrap.querySelector('img'), null, 'stale poll must not redisplay a cancelled QR');
+  assert.ok(!els.wxBackBtn.classList.contains('hidden'));
+  await els.wxBackBtn.click();
+  assert.equal(focusedId, 'orderWechatStartBtn');
+  assert.ok(els.wxSessionView.classList.contains('hidden'));
+
+  // The same completed order can bind after claiming, without consuming another claim.
+  await els.claimBtn.click();
+  assert.ok(!els.claimedBox.classList.contains('hidden'));
+  await els.orderWechatStartBtn.click();
+  assert.equal(bindCreateCalls[3].body.auth_mode, 'order');
+  assert.equal(claimCalls, 1);
+  bindStatusSeq = [{ status: 'qr_ready', qr_png_base64: 'iVBORw0KGgo=' }];
+  await bindPollFn();
+  pollError = 503;
+  await bindPollFn();
+  assert.equal(els.wxQrWrap.querySelector('img'), null);
+  assert.match(els.wxSessionMsg.textContent, /重试/);
+  pollError = 403;
+  await bindPollFn();
+  assert.equal(els.wxSessionPill.textContent, '无法查询会话');
+  assert.ok(!els.wxBackBtn.classList.contains('hidden'));
+  await els.wxBackBtn.click();
+
+  // 3) Reload/409 retry guidance displays finite wait hint
+  failCreate = true;
+  await els.orderWechatStartBtn.click();
+  assert.match(els.orderWechatErr.textContent, /120 秒/);
+  console.log('HEADLESS_WECHAT_BIND_JS_OK');
+})().catch(e => { console.error(e); process.exit(1); });
+'''
+        proc = subprocess.run(
+            [node_bin, '-e', harness],
+            env={
+                **os.environ,
+                'PA_SCRIPT': script_src,
+                'PA_IDS': json.dumps(real_ids),
+                'PA_HIDDEN_IDS': json.dumps(hidden_ids),
+            },
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn('HEADLESS_WECHAT_BIND_JS_OK', proc.stdout)
+
 
 
 if __name__ == '__main__':

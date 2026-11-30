@@ -372,11 +372,21 @@ class WeixinAPI:
 
     def qr_status(self, login, pin=None):
         query = {"qrcode": login["qrcode"]}
-        if pin:
+        if pin is not None:
+            if not isinstance(pin, str) or not (1 <= len(pin) <= 16 and pin.isascii() and pin.isdigit()):
+                raise BridgeError("配对码必须为 1 到 16 位 ASCII 数字")
             query["verify_code"] = pin
-        return self.http.request("GET", official_origin(login["baseurl"]) +
-                                 "/ilink/bot/get_qrcode_status?" + urllib.parse.urlencode(query),
-                                 self.headers(), timeout=35)
+        response = self.http.request(
+            "GET",
+            official_origin(login["baseurl"]) + "/ilink/bot/get_qrcode_status?" + urllib.parse.urlencode(query),
+            self.headers(),
+            timeout=35,
+        )
+        if not isinstance(response, dict) or any(
+            type(response[key]) is not int for key in ("ret", "errcode") if key in response
+        ):
+            raise BridgeError("配对状态回执格式无效")
+        return self.check(response)
 
     def post(self, account, endpoint, payload, timeout=15):
         data = dict(payload)
@@ -737,16 +747,34 @@ class Bridge:
         self.save()
         return qr["qrcode_img_content"]
 
-    def poll_login(self, pin=None):
+    VALID_LOGIN_STATUSES = frozenset({
+        "wait",
+        "scaned",
+        "scaned_but_redirect",
+        "need_verifycode",
+        "confirmed",
+        "binded_redirect",
+        "expired",
+        "verify_code_blocked",
+    })
+
+    def poll_login(self, pin=None, *, allow_unseeded_binded_redirect=False):
         login = self.state.get("login")
         if not login:
             raise BridgeError("没有进行中的配对，请先执行 login")
         if self.clock() - login["started_at"] > 480:
             raise BridgeError("配对已超时，请重新执行 login")
+        if pin is not None:
+            if not isinstance(pin, str) or not (1 <= len(pin) <= 16 and pin.isascii() and pin.isdigit()):
+                raise BridgeError("配对码必须为 1 到 16 位 ASCII 数字")
         response = self.api.qr_status(login, pin)
-        status = response.get("status", "wait")
-        if not isinstance(status, str):
+        if not isinstance(response, dict):
             raise BridgeError("配对状态格式无效")
+        if "status" not in response:
+            raise BridgeError("配对状态响应缺少 status 字段")
+        status = response["status"]
+        if not isinstance(status, str) or status not in self.VALID_LOGIN_STATUSES:
+            raise BridgeError("配对状态未知或格式无效")
         login["status"] = status
         if status == "confirmed":
             fields = ("bot_token", "ilink_bot_id", "baseurl", "ilink_user_id")
@@ -760,10 +788,13 @@ class Bridge:
             self.state.update(account=account, login=None, pause_until=0)
         elif status == "scaned_but_redirect":
             host = response.get("redirect_host", "")
+            if not isinstance(host, str) or not re.fullmatch(r"[a-zA-Z0-9.-]+", host):
+                raise BridgeError("微信返回的跳转主机格式无效")
             login["baseurl"] = official_origin("https://" + host)
         elif status == "binded_redirect":
-            # Unlike upstream, do not treat already-bound as usable without local owner credentials.
-            self.account()
+            if not allow_unseeded_binded_redirect:
+                # Unlike upstream, do not treat already-bound as usable without local owner credentials.
+                self.account()
             self.state["login"] = None
         elif status in ("expired", "verify_code_blocked"):
             self.state["login"] = None
@@ -2240,6 +2271,8 @@ def main(argv=None):
     poll = subs.add_parser("poll", help="轮询一次配对状态，或一次入站消息")
     poll.add_argument("--login", action="store_true")
     poll.add_argument("--pin", action="store_true", help="在本地隐藏输入微信要求的配对码")
+    poll.add_argument("--pin-stdin", action="store_true", help="从私有标准输入读取微信配对数字码（1-16 位 ASCII 数字）")
+    poll.add_argument("--allow-unseeded-binded-redirect", action="store_true", help=argparse.SUPPRESS)
     poll.add_argument("--json-output", action="store_true", help="仅输出机器可读 JSON（不含凭据）")
     subs.add_parser("drain", help="处理持久化入站队列及已授权跟进队列")
     subs.add_parser("tick", help="单次拉取消息并处理队列；会真实发送已授权的消息")
@@ -2290,14 +2323,16 @@ def main(argv=None):
                     deadline = time.time() + 480
                     pin = None
                     while time.time() < deadline:
+                        pending_pin, pin = pin, None
                         try:
-                            status = bridge.poll_login(pin)
-                        except RequestError:
+                            status = bridge.poll_login(pending_pin)
+                        except RequestError as exc:
+                            if not exc.uncertain:
+                                raise
                             if not args.json_output:
                                 print("配对请求暂时失败，等待后重试", flush=True)
                             time.sleep(2)
                             continue
-                        pin = None
                         if args.json_output:
                             print(json.dumps({"status": status}, ensure_ascii=False), flush=True)
                         else:
@@ -2315,13 +2350,30 @@ def main(argv=None):
                         raise BridgeError("等待扫码超时；未宣称连接成功")
             elif args.command == "poll":
                 if args.login:
-                    pin = getpass.getpass("请输入手机显示的配对码：").strip() if args.pin else None
-                    st = bridge.poll_login(pin)
+                    if args.pin and args.pin_stdin:
+                        raise BridgeError("--pin 与 --pin-stdin 不能同时使用")
+                    if args.pin_stdin:
+                        raw_pin = sys.stdin.read(65)
+                        if len(raw_pin) > 64:
+                            raise BridgeError("配对码输入超长")
+                        pin = raw_pin.strip()
+                        if not (1 <= len(pin) <= 16 and pin.isascii() and pin.isdigit()):
+                            raise BridgeError("配对码必须为 1 到 16 位 ASCII 数字")
+                    elif args.pin:
+                        pin = getpass.getpass("请输入手机显示的配对码：").strip()
+                    else:
+                        pin = None
+                    st = bridge.poll_login(
+                        pin,
+                        allow_unseeded_binded_redirect=bool(args.allow_unseeded_binded_redirect),
+                    )
                     if args.json_output:
                         print(json.dumps({"status": st}, ensure_ascii=False), flush=True)
                     else:
                         print("配对状态：" + st)
                 else:
+                    if args.pin or args.pin_stdin:
+                        raise BridgeError("--pin 与 --pin-stdin 仅支持配合 poll --login 使用")
                     print(json.dumps({"new_messages": bridge.poll_messages()}, ensure_ascii=False))
             elif args.command in ("drain", "tick"):
                 errors = []
@@ -2360,6 +2412,10 @@ def main(argv=None):
         return 130
     except (BridgeError, OSError) as exc:
         message = str(exc) if isinstance(exc, BridgeError) else "本地状态读写失败，已停止"
+        if (args.command == "poll" and args.login and args.json_output
+                and isinstance(exc, BridgeError)
+                and not (isinstance(exc, RequestError) and exc.uncertain)):
+            print('{"error_code":"login_rejected"}', flush=True)
         print("错误：" + message, file=sys.stderr)
         return 1
     return 0

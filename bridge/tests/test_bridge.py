@@ -307,4 +307,171 @@ class HTTPTests(unittest.TestCase):
         backend.result('id/unsafe','uncertain','timeout','cid');args=fake.calls[-1][0]
         self.assertTrue(args[1].endswith('/api/outbox/id%2Funsafe/result'))
         self.assertEqual(args[3],{'state':'uncertain','error':'timeout'})
+
+
+class LoginProtocolAndPinStdinTests(unittest.TestCase):
+    """PA-128: Real CLI parser --pin-stdin contract, upstream error rejection & full login state machine."""
+
+    def test_qr_status_checks_upstream_business_errors_and_rejects_bad_pin(self):
+        for bad_resp in ({'ret': -14, 'errmsg': 'expired'}, {'errcode': 50001}, {'ret': 1, 'status': 'wait'}):
+            with self.subTest(bad_resp=bad_resp):
+                fake = HTTPTests.FakeHTTP(bad_resp)
+                with self.assertRaises(RequestError):
+                    WeixinAPI(fake).qr_status({'baseurl': API_ORIGIN, 'qrcode': 'q1'})
+        for bad_pin in ('', 'abc123', '12345678901234567', '12 34', '１２３４'):
+            with self.subTest(bad_pin=bad_pin):
+                fake = HTTPTests.FakeHTTP({'status': 'wait'})
+                with self.assertRaises(BridgeError) as caught:
+                    WeixinAPI(fake).qr_status({'baseurl': API_ORIGIN, 'qrcode': 'q1'}, bad_pin)
+                if bad_pin.strip():
+                    self.assertNotIn(bad_pin, str(caught.exception))
+                self.assertEqual(fake.calls, [])
+
+    def test_real_cli_parser_pin_stdin_and_full_login_state_machine(self):
+        import io
+        import json
+        import tempfile
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+        from bridge import wechat_bridge as wb
+
+        responses = [
+            {'qrcode': 'qr-tok-1', 'qrcode_img_content': 'https://weixin.qq.com/qr/test-1'},
+            {'status': 'wait'},
+            {'status': 'scaned'},
+            {'status': 'scaned_but_redirect', 'redirect_host': 'ilinkai.weixin.qq.com'},
+            {'status': 'need_verifycode'},
+            {
+                'status': 'confirmed',
+                'bot_token': 'btok-real-parser-1',
+                'ilink_bot_id': 'bot-real-parser-1',
+                'baseurl': API_ORIGIN,
+                'ilink_user_id': 'owner-real-parser-1',
+            },
+        ]
+        seen_urls = []
+
+        class MockClient:
+            def __init__(self, *args, **kwargs):
+                pass
+            def request(self, method, url, headers=None, payload=None, timeout=15):
+                seen_urls.append(url)
+                return responses.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = tmp + '/wx'
+
+            def run_cli(argv, stdin_text=''):
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(wb, 'JsonHTTP', MockClient), \
+                     mock.patch.object(wb.sys, 'stdin', io.StringIO(stdin_text)), \
+                     redirect_stdout(out), redirect_stderr(err):
+                    rc = wb.main(['--tenant-mode', '--state-dir', sdir, *argv])
+                return rc, out.getvalue(), err.getvalue()
+
+            rc, out, _ = run_cli(['login', '--json-output'])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)['qr_url'], 'https://weixin.qq.com/qr/test-1')
+
+            for expected in ('wait', 'scaned', 'scaned_but_redirect', 'need_verifycode'):
+                rc, out, _ = run_cli(['poll', '--login', '--json-output'])
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(out)['status'], expected)
+
+            # Mutual exclusion & validation on real parser
+            secret_bad_pin = '9988abc'
+            rc, out, err = run_cli(['poll', '--login', '--pin', '--pin-stdin', '--json-output'], '123456\n')
+            self.assertEqual(rc, 1)
+            self.assertNotIn('123456', out + err)
+
+            rc, out, err = run_cli(['poll', '--pin-stdin', '--json-output'], '123456\n')
+            self.assertEqual(rc, 1)
+
+            rc, out, err = run_cli(['poll', '--login', '--pin-stdin', '--json-output'], secret_bad_pin + '\n')
+            self.assertEqual(rc, 1)
+            self.assertNotIn(secret_bad_pin, out + err)
+
+            # Valid --pin-stdin delivers PIN via stdin and never echoes it
+            secret_pin = '654321'
+            rc, out, err = run_cli(['poll', '--login', '--pin-stdin', '--json-output'], secret_pin + '\n')
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)['status'], 'confirmed')
+            self.assertNotIn(secret_pin, out + err)
+            self.assertIn('verify_code=' + secret_pin, seen_urls[-1])
+
+    def test_unknown_status_unseeded_binded_redirect_and_terminal_statuses(self):
+        import io
+        import json
+        import tempfile
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+        from bridge import wechat_bridge as wb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = tmp + '/wx2'
+            seq = [
+                {'qrcode': 'q2', 'qrcode_img_content': 'https://weixin.qq.com/qr/test-2'},
+                {'status': 'unexpected_new_state'},
+                {},
+                {'status': 'scaned_but_redirect', 'redirect_host': None},
+                {'status': 'wait', 'ret': False},
+                {'ret': -99, 'errmsg': 'upstream_err'},
+                {'status': 'binded_redirect'},
+                {'status': 'binded_redirect'},
+                {'qrcode': 'q3', 'qrcode_img_content': 'https://weixin.qq.com/qr/test-3'},
+                {'status': 'expired'},
+                {'qrcode': 'q4', 'qrcode_img_content': 'https://weixin.qq.com/qr/test-4'},
+                {'status': 'verify_code_blocked'},
+            ]
+
+            class SeqClient:
+                def __init__(self, *args, **kwargs):
+                    pass
+                def request(self, *args, **kwargs):
+                    return seq.pop(0)
+
+            def run_cli(argv):
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(wb, 'JsonHTTP', SeqClient), redirect_stdout(out), redirect_stderr(err):
+                    rc = wb.main(['--tenant-mode', '--state-dir', sdir, *argv])
+                return rc, out.getvalue(), err.getvalue()
+
+            self.assertEqual(run_cli(['login', '--json-output'])[0], 0)
+            for _ in range(5):
+                rc, out, _ = run_cli(['poll', '--login', '--json-output'])
+                self.assertEqual(rc, 1)
+                self.assertEqual(json.loads(out), {'error_code': 'login_rejected'})
+            # binded_redirect on unseeded dir rejected by default
+            self.assertEqual(run_cli(['poll', '--login', '--json-output'])[0], 1)
+            # binded_redirect allowed ONLY with --allow-unseeded-binded-redirect (and clears login state)
+            rc, out, _ = run_cli(['poll', '--login', '--allow-unseeded-binded-redirect', '--json-output'])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)['status'], 'binded_redirect')
+            # expired & verify_code_blocked returned explicitly on active login challenges
+            self.assertEqual(run_cli(['login', '--json-output'])[0], 0)
+            rc, out, _ = run_cli(['poll', '--login', '--json-output'])
+            self.assertEqual((rc, json.loads(out)['status']), (0, 'expired'))
+            self.assertEqual(run_cli(['login', '--json-output'])[0], 0)
+            rc, out, _ = run_cli(['poll', '--login', '--json-output'])
+            self.assertEqual((rc, json.loads(out)['status']), (0, 'verify_code_blocked'))
+
+    def test_wait_rechecks_challenge_without_replaying_uncertain_pin(self):
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+        from unittest import mock
+        from bridge import wechat_bridge as wb
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(wb.Bridge, 'start_login', return_value='https://weixin.qq.com/qr/test'), \
+             mock.patch.object(wb.Bridge, 'poll_login', side_effect=[
+                 'need_verifycode', RequestError('timeout'), 'confirmed'
+             ]) as poll, \
+             mock.patch.object(wb.getpass, 'getpass', return_value='012345'), \
+             mock.patch.object(wb.time, 'sleep'), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(wb.main(['--state-dir', tmp, 'login', '--wait', '--json-output']), 0)
+            self.assertEqual(poll.call_args_list, [mock.call(None), mock.call('012345'), mock.call(None)])
+            self.assertNotIn('012345', output.getvalue())
+
+
 if __name__=='__main__':unittest.main()

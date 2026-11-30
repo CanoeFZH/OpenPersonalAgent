@@ -46,6 +46,7 @@ FORBIDDEN_EXACT_FILES = frozenset({
     'tests/test_qr_render.py',
     'tests/test_billing_gateway.py',
     'tests/test_alipay_payment.py',
+    'tests/test_wechat_bind_store.py',
 })
 
 FORBIDDEN_PREFIXES = (

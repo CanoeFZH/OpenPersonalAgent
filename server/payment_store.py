@@ -67,8 +67,12 @@ from server.billing_gateway import (
 PLAN_ID_RE = re.compile(r'^[a-z0-9][a-z0-9-]{1,31}$')
 WORKER_ID_RE = re.compile(r'^[A-Za-z0-9._:-]{3,64}$')
 REVIEW_TOKEN_RE = re.compile(r'^rv[0-9a-f]{48}$')
+WECHAT_BIND_SESSION_ID_RE = re.compile(r'^wb[0-9a-f]{24}$')
+WECHAT_BIND_PIN_RE = re.compile(r'^[0-9]{1,16}$')
 VALID_ORDER_TYPES = frozenset({'new_tenant', 'topup'})
 SALEABLE_GRANT_PRESETS = frozenset({'chat', 'assistant', 'full'})
+WECHAT_BIND_ACTIVE_STATUSES = ('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted', 'committing')
+WECHAT_BIND_PRECOMMIT_STATUSES = ('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted')
 
 DEFAULT_ORDER_TTL_SECONDS = 900         # 15 minutes local payment reservation
 DEFAULT_CLAIM_TTL_SECONDS = 1800        # 30 minutes one-time activation claim TTL
@@ -79,6 +83,15 @@ DEFAULT_MAX_ORDERS_PER_IP_10M = 6
 DEFAULT_MAX_GLOBAL_PENDING = 30
 MAX_BUYER_NOTE_CHARS = 80
 MAX_REVIEW_NOTIFY_ATTEMPTS = 5
+DEFAULT_WECHAT_BIND_TTL_SECONDS = 240
+DEFAULT_WECHAT_BIND_MAX_GLOBAL = 3
+DEFAULT_WECHAT_BIND_MAX_PER_IP_10M = 6
+DEFAULT_WECHAT_BIND_MAX_PIN_ATTEMPTS = 3
+WECHAT_SIDECAR_RAM_MIB = 192
+NEW_TENANT_BACKEND_RAM_MIB = 384
+OWNER_RESERVE_RAM_MIB = 512
+MIN_DISK_FREE_MIB = 2048
+MAX_QR_PNG_B64_CHARS = 96 * 1024
 
 
 def _derive_review_token(seal_key: bytes, *, order_id: str, salt: str) -> str:
@@ -371,6 +384,10 @@ def _ensure_claim_seal_key_conn(conn: sqlite3.Connection, bdir: Path, *, clock) 
         "SELECT 1 FROM payment_review_requests WHERE review_token_hash != '' AND review_token_consumed_at = '' LIMIT 1"
     ).fetchone():
         raise PaymentError('待审核订单的密封密钥缺失，请恢复原密钥后再操作')
+    if conn.execute(
+        "SELECT 1 FROM wechat_bind_sessions WHERE pin_ciphertext_b64 != '' LIMIT 1"
+    ).fetchone():
+        raise PaymentError('待处理微信验证码的密封密钥缺失，请恢复原密钥后再操作')
     raw_key = secrets.token_bytes(32)
     doc = {
         'version': 1,
@@ -411,6 +428,30 @@ def _activation_aad(*, order_id: str, tenant_id: str, instance_id: str, expires_
     ).encode('utf-8')
 
 
+def _wechat_pin_aad(
+    *,
+    session_id: str,
+    tenant_id: str,
+    instance_id: str,
+    challenge_id: str,
+    expires_at: str,
+    key_version: int,
+) -> bytes:
+    return json.dumps(
+        {
+            'purpose': 'wechat_bind_pin',
+            'session_id': session_id,
+            'tenant_id': tenant_id,
+            'instance_id': instance_id,
+            'challenge_id': challenge_id,
+            'expires_at': expires_at,
+            'key_version': int(key_version),
+        },
+        sort_keys=True,
+        separators=(',', ':'),
+    ).encode('utf-8')
+
+
 def save_capacity_snapshot(
     billing_dir: Path,
     *,
@@ -421,6 +462,7 @@ def save_capacity_snapshot(
     disk_free_mib: int | None = None,
     provisioner_enabled: bool = True,
     provisioner_heartbeat_at: str | None = None,
+    wechat_worker_heartbeat_at: str | None = None,
     clock=utc_now,
 ) -> dict[str, Any]:
     bdir = Path(billing_dir).expanduser().resolve()
@@ -431,6 +473,7 @@ def save_capacity_snapshot(
     tids = sorted({validate_tenant_id(t) for t in current_tenant_ids})
     now_s = utc_now_iso(clock())
     hb = utc_now_iso(parse_utc_iso(provisioner_heartbeat_at)) if provisioner_heartbeat_at else (now_s if provisioner_enabled else '')
+    whb = utc_now_iso(parse_utc_iso(wechat_worker_heartbeat_at)) if wechat_worker_heartbeat_at else ''
     doc = {
         'version': 1,
         'max_active_tenants': max_active_tenants,
@@ -441,6 +484,7 @@ def save_capacity_snapshot(
         'disk_free_mib': int(disk_free_mib) if isinstance(disk_free_mib, int) else None,
         'provisioner_enabled': bool(provisioner_enabled),
         'provisioner_heartbeat_at': hb,
+        'wechat_worker_heartbeat_at': whb,
         'updated_at': now_s,
     }
     _atomic_write_private(bdir / 'capacity.json', json.dumps(doc, ensure_ascii=False, indent=2) + '\n', mode=0o600)
@@ -460,6 +504,7 @@ def load_capacity_snapshot(billing_dir: Path) -> dict[str, Any] | None:
     if type(max_t) is not int or not 1 <= max_t <= 200 or not isinstance(tids, list):
         raise PaymentError('capacity.json 字段无效')
     cleaned_tids = sorted({validate_tenant_id(t) for t in tids})
+    hb = str(doc.get('provisioner_heartbeat_at') or '')
     return {
         'version': 1,
         'max_active_tenants': max_t,
@@ -469,7 +514,8 @@ def load_capacity_snapshot(billing_dir: Path) -> dict[str, Any] | None:
         'ram_available_mib': doc.get('ram_available_mib'),
         'disk_free_mib': doc.get('disk_free_mib'),
         'provisioner_enabled': bool(doc.get('provisioner_enabled', True)),
-        'provisioner_heartbeat_at': str(doc.get('provisioner_heartbeat_at') or ''),
+        'provisioner_heartbeat_at': hb,
+        'wechat_worker_heartbeat_at': str(doc.get('wechat_worker_heartbeat_at') or ''),
         'updated_at': str(doc.get('updated_at') or ''),
     }
 
@@ -580,11 +626,81 @@ class PaymentStore:
             "WHERE activation_ciphertext_b64 != '' AND activation_expires_at != '' AND activation_expires_at <= ?",
             (now_s, now_s),
         )
+        # Expire non-committing WeChat bind sessions; NEVER clear an active `committing` session prematurely.
+        cur_wx = conn.execute(
+            "UPDATE wechat_bind_sessions "
+            "SET status='expired', qr_png_b64='', pin_ciphertext_b64='', pin_nonce_b64='', "
+            "    worker_id='', lease_until='', error_code='bind_expired', error_message='扫码超时已过期，请重新生成二维码', updated_at=? "
+            "WHERE status IN ('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted') AND expires_at <= ?",
+            (now_s, now_s),
+        )
         return {
             'expired_orders': len(expired_orders),
             'expired_reservations': int(cur_manual.rowcount or 0),
             'purged_activations': int(cur_act.rowcount or 0),
+            'expired_wechat_binds': int(cur_wx.rowcount or 0),
         }
+
+    def _evaluate_wechat_bind_headroom_conn(
+        self,
+        conn: sqlite3.Connection,
+        now_dt: datetime,
+        *,
+        need_new_sidecar: bool = True,
+    ) -> dict[str, Any]:
+        """Evaluate host RAM, disk, and bind-worker heartbeat for WeChat QR binding (independent of new-tenant slot cap)."""
+        try:
+            snap = load_capacity_snapshot(self.dir)
+        except PaymentError as exc:
+            return {'available': False, 'reason': str(exc)}
+        if snap is None:
+            return {'available': False, 'reason': '宿主机容量状态尚未同步，暂无法发起微信扫码绑定'}
+        try:
+            upd_dt = parse_utc_iso(snap['updated_at'])
+        except BillingError:
+            upd_dt = None
+        if upd_dt is None or not 0 <= (now_dt - upd_dt).total_seconds() <= self.max_capacity_age_seconds:
+            return {'available': False, 'reason': '宿主机状态已过期，请稍后重试微信扫码绑定'}
+        if not snap['provisioner_enabled']:
+            return {'available': False, 'reason': '宿主机自动编排服务未启用，暂不支持网页扫码绑定微信'}
+        try:
+            whb_dt = parse_utc_iso(snap.get('wechat_worker_heartbeat_at') or '')
+        except BillingError:
+            whb_dt = None
+        if whb_dt is None or not 0 <= (now_dt - whb_dt).total_seconds() <= self.max_heartbeat_age_seconds:
+            return {'available': False, 'reason': '宿主机微信扫码工作线程心跳超时，请稍后重试'}
+        disk_free = snap.get('disk_free_mib')
+        if not snap['headroom_ok']:
+            return {'available': False, 'reason': '宿主机可用资源不足，暂无法发起微信扫码绑定'}
+        if type(disk_free) is not int or disk_free < MIN_DISK_FREE_MIB:
+            return {'available': False, 'reason': '无法确认宿主机有足够的磁盘空间，暂无法发起微信扫码绑定'}
+        ram_avail = snap.get('ram_available_mib')
+        if type(ram_avail) is not int:
+            return {'available': False, 'reason': '宿主机内存读数未知，已安全拒绝发起微信扫码绑定'}
+
+        active_binds, reserved_backends = self._host_reservations_conn(conn)
+        if active_binds >= DEFAULT_WECHAT_BIND_MAX_GLOBAL:
+            return {'available': False, 'reason': '当前同时扫码绑定人数较多，请稍候片刻再试'}
+        # Ephemeral login helper exits before persistent sidecar starts, so one WECHAT_SIDECAR_RAM_MIB slot covers both.
+        needed_mib = (
+            OWNER_RESERVE_RAM_MIB
+            + reserved_backends * NEW_TENANT_BACKEND_RAM_MIB
+            + (active_binds + 1) * WECHAT_SIDECAR_RAM_MIB
+        )
+        if ram_avail < needed_mib:
+            return {'available': False, 'reason': '宿主机可用内存暂时紧张，请稍后重试微信扫码绑定'}
+        return {'available': True, 'reason': '', 'active_binds': active_binds, 'need_new_sidecar': bool(need_new_sidecar)}
+
+    @staticmethod
+    def _host_reservations_conn(conn: sqlite3.Connection) -> tuple[int, int]:
+        binds = conn.execute(
+            "SELECT COUNT(*) FROM wechat_bind_sessions WHERE status IN "
+            "('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted', 'committing')"
+        ).fetchone()[0]
+        backends = conn.execute(
+            "SELECT COUNT(*) FROM capacity_reservations WHERE status='reserved'"
+        ).fetchone()[0]
+        return binds, backends
 
     def _evaluate_capacity_conn(self, conn: sqlite3.Connection, now_dt: datetime, *, admitting_tid: str = '') -> dict[str, Any]:
         """Compute authoritative remaining new-tenant slots combining host capacity snapshot & active reservations."""
@@ -621,6 +737,16 @@ class PaymentStore:
         if admitting_tid in known_tids or any(r['status'] == 'committed' and r['tenant_id'] == admitting_tid for r in rows):
             used -= 1
         avail = max(0, snap['max_active_tenants'] - used)
+        active_binds, reserved_backends = self._host_reservations_conn(conn)
+        if avail and active_binds:
+            # An admitted binder already owns helper RAM. Reserve the next backend
+            # when taking an order, since settling a paid order must honor its slot.
+            ram = snap.get('ram_available_mib')
+            spare = ram - OWNER_RESERVE_RAM_MIB - active_binds * WECHAT_SIDECAR_RAM_MIB if type(ram) is int else 0
+            backend_slots = spare // NEW_TENANT_BACKEND_RAM_MIB - reserved_backends
+            if backend_slots < 1:
+                return {'available': False, 'available_slots': 0, 'reason': '微信绑定与在途开通已预留内存，请稍后再试'}
+            avail = min(avail, backend_slots)
         if avail <= 0:
             return {
                 'available': False,
@@ -645,8 +771,11 @@ class PaymentStore:
         with self.billing._lock, closing(self.billing._connect()) as conn:
             conn.execute('BEGIN IMMEDIATE')
             try:
+                now_dt = self.clock()
+                now_s = utc_now_iso(now_dt)
                 self._reap_expired_conn(conn, now_s)
                 cap = self._evaluate_capacity_conn(conn, now_dt)
+                wx_cap = self._evaluate_wechat_bind_headroom_conn(conn, now_dt)
                 conn.execute('COMMIT')
             except BaseException:
                 conn.execute('ROLLBACK')
@@ -662,6 +791,8 @@ class PaymentStore:
             'available_slots': int(cap['available_slots']),
             'capacity_reason': cap.get('reason', ''),
             'topup_available': True,
+            'wechat_bind_available': bool(wx_cap['available']),
+            'wechat_bind_reason': wx_cap.get('reason', ''),
             'plans': [_public_plan_view(p) for p in plans],
             'order_ttl_seconds': self.order_ttl_seconds,
             'claim_ttl_seconds': self.claim_ttl_seconds,
@@ -711,6 +842,7 @@ class PaymentStore:
         now_s: str,
         *,
         review_row: sqlite3.Row | None = None,
+        wechat_bind_eligible: bool = False,
     ) -> dict[str, Any]:
         snap = json.loads(row['plan_snapshot_json'])
         claimable = bool(
@@ -737,6 +869,7 @@ class PaymentStore:
             'claimable': claimable,
             'activation_claimed': bool(row['activation_claimed_at']),
             'activation_expires_at': row['activation_expires_at'] if row['order_type'] == 'new_tenant' else '',
+            'wechat_bind_eligible': bool(wechat_bind_eligible),
             'created_at': row['created_at'],
             'expires_at': row['expires_at'],
             'paid_at': row['paid_at'],
@@ -1734,11 +1867,12 @@ class PaymentStore:
                 self._reap_expired_conn(conn, now_s)
                 row = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
                 rev_row = conn.execute('SELECT * FROM payment_review_requests WHERE order_id=?', (oid,)).fetchone()
+                wx_eligible = self._is_order_wechat_bind_eligible_conn(conn, row, now_s)
                 conn.execute('COMMIT')
             except BaseException:
                 conn.execute('ROLLBACK')
                 raise
-        return self._format_order_client(row, now_s, review_row=rev_row)
+        return self._format_order_client(row, now_s, review_row=rev_row, wechat_bind_eligible=wx_eligible)
 
     def mark_order_queried(self, order_id: str) -> None:
         now_s = utc_now_iso(self.clock())
@@ -1966,6 +2100,45 @@ class PaymentStore:
                     "UPDATE capacity_reservations SET status='committed', tenant_id=?, instance_id=?, expires_at='', updated_at=? WHERE slot_key=?",
                     (tid, iid, now_s, oid),
                 )
+                # Publish initial MCP token hash & fixed-deadline order WeChat bind grant atomically.
+                tok_hash = sha256_text(tok_clean)
+                if self._mcp_hash_revoked_conn(conn, tid, iid, tok_hash):
+                    raise PaymentConflictError('该实例的 MCP 令牌已轮换，拒绝发布旧授权', code='bind_auth_revoked')
+                existing_auth = conn.execute(
+                    'SELECT bind_auth_gen, host_sync_seq, wechat_enabled, wechat_sidecar_running, wechat_disabled_by_admin '
+                    'FROM tenant_auth_hashes WHERE tenant_id=?',
+                    (tid,),
+                ).fetchone()
+                bind_gen = int(existing_auth['bind_auth_gen']) + 1 if existing_auth is not None else 1
+                sync_seq = int(existing_auth['host_sync_seq']) if existing_auth is not None else 0
+                conn.execute(
+                    '''INSERT INTO tenant_auth_hashes(
+                           tenant_id, instance_id, mcp_token_hash, bind_auth_gen, host_sync_seq,
+                           applied, managed_billing, wechat_enabled, wechat_sidecar_running,
+                           wechat_disabled_by_admin, updated_at, verified_at
+                       ) VALUES (?, ?, ?, ?, ?, 1, 1, 0, 0, 0, ?, ?)
+                       ON CONFLICT(tenant_id) DO UPDATE SET
+                           instance_id=excluded.instance_id,
+                           mcp_token_hash=excluded.mcp_token_hash,
+                           bind_auth_gen=excluded.bind_auth_gen,
+                           applied=1,
+                           managed_billing=1,
+                           wechat_enabled=CASE WHEN tenant_auth_hashes.instance_id=excluded.instance_id
+                                               THEN tenant_auth_hashes.wechat_enabled ELSE 0 END,
+                           wechat_sidecar_running=CASE WHEN tenant_auth_hashes.instance_id=excluded.instance_id
+                                                       THEN tenant_auth_hashes.wechat_sidecar_running ELSE 0 END,
+                           wechat_disabled_by_admin=CASE WHEN tenant_auth_hashes.instance_id=excluded.instance_id
+                                                         THEN tenant_auth_hashes.wechat_disabled_by_admin ELSE 0 END,
+                           verified_at=excluded.verified_at,
+                           updated_at=excluded.updated_at''',
+                    (tid, iid, tok_hash, bind_gen, sync_seq, now_s, now_s),
+                )
+                conn.execute(
+                    '''INSERT OR REPLACE INTO order_wechat_bind_grants(
+                           order_id, tenant_id, instance_id, bind_auth_gen, expires_at, revoked_at, created_at, updated_at
+                       ) VALUES (?, ?, ?, ?, ?, '', ?, ?)''',
+                    (oid, tid, iid, bind_gen, claim_exp_s, now_s, now_s),
+                )
                 updated = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
                 conn.execute('COMMIT')
                 return {'ok': True, 'order': self._format_order_operator(updated)}
@@ -2184,6 +2357,7 @@ class PaymentStore:
         disk_free_mib: int | None = None,
         provisioner_enabled: bool = True,
         provisioner_heartbeat_at: str | None = None,
+        wechat_worker_heartbeat_at: str | None = None,
         instance_map: dict[str, str] | None = None,
         from_locked_registry: bool = False,
     ) -> dict[str, Any]:
@@ -2202,6 +2376,7 @@ class PaymentStore:
                     disk_free_mib=disk_free_mib,
                     provisioner_enabled=provisioner_enabled,
                     provisioner_heartbeat_at=provisioner_heartbeat_at,
+                    wechat_worker_heartbeat_at=wechat_worker_heartbeat_at,
                     clock=self.clock,
                 )
                 reaped = self._reap_expired_conn(conn, now_s)
@@ -2304,3 +2479,887 @@ class PaymentStore:
             'errors': errors,
             'status_counts': counts,
         }
+
+    # -----------------------------------------------------------------------
+    # Self-Service Tenant WeChat QR Binding Sessions & Auth Hash Sync
+    # -----------------------------------------------------------------------
+    @staticmethod
+    def _is_account_bind_eligible_conn(conn: sqlite3.Connection, tid: str, expected_iid: str, now_s: str) -> bool:
+        """Check active non-expired managed billing account with exact non-empty instance_id (ignores balance/RPM)."""
+        if not expected_iid:
+            return False
+        acct = conn.execute(
+            'SELECT status, instance_id, expires_at FROM billing_accounts WHERE tenant_id=?',
+            (tid,),
+        ).fetchone()
+        if acct is None or acct['status'] != 'active':
+            return False
+        acct_iid = str(acct['instance_id'] or '')
+        if not acct_iid or not hmac.compare_digest(acct_iid, expected_iid):
+            return False
+        exp = acct['expires_at']
+        if exp and str(exp) <= now_s:
+            return False
+        return True
+
+    def _fresh_bind_auth(self, auth: sqlite3.Row, now_s: str) -> bool:
+        verified = parse_utc_iso(auth['verified_at'])
+        if verified is None:
+            return False
+        age = (parse_utc_iso(now_s) - verified).total_seconds()
+        return 0 <= age <= self.max_capacity_age_seconds
+
+    @staticmethod
+    def _mcp_hash_revoked_conn(conn: sqlite3.Connection, tid: str, iid: str, digest: str) -> bool:
+        return conn.execute(
+            'SELECT 1 FROM wechat_revoked_mcp_hashes WHERE tenant_id=? AND instance_id=? AND token_hash=?',
+            (tid, iid, digest),
+        ).fetchone() is not None
+
+    def _is_order_wechat_bind_eligible_conn(self, conn: sqlite3.Connection, order_row: sqlite3.Row | None, now_s: str) -> bool:
+        if order_row is None or order_row['order_type'] != 'new_tenant' or order_row['status'] != 'completed':
+            return False
+        grant = conn.execute(
+            'SELECT * FROM order_wechat_bind_grants WHERE order_id=?',
+            (order_row['order_id'],),
+        ).fetchone()
+        if grant is None or grant['revoked_at'] != '' or grant['expires_at'] <= now_s:
+            return False
+        tid = str(grant['tenant_id'] or '')
+        iid = str(grant['instance_id'] or '')
+        if not tid or not iid:
+            return False
+        if not self._is_account_bind_eligible_conn(conn, tid, iid, now_s):
+            return False
+        auth = conn.execute('SELECT * FROM tenant_auth_hashes WHERE tenant_id=?', (tid,)).fetchone()
+        if auth is None:
+            return False
+        if (
+            not int(auth['applied'])
+            or not self._fresh_bind_auth(auth, now_s)
+            or not int(auth['managed_billing'])
+            or int(auth['wechat_disabled_by_admin'])
+            or not hmac.compare_digest(str(auth['instance_id'] or ''), iid)
+            or int(auth['bind_auth_gen']) != int(grant['bind_auth_gen'])
+        ):
+            return False
+        return True
+
+    @staticmethod
+    def _format_wechat_bind_session(row: sqlite3.Row, *, include_qr: bool = True) -> dict[str, Any]:
+        status = str(row['status'])
+        out: dict[str, Any] = {
+            'session_id': row['session_id'],
+            'tenant_id': row['tenant_id'],
+            'status': status,
+            'need_pin': status == 'need_pin',
+            'pin_attempts_remaining': max(0, DEFAULT_WECHAT_BIND_MAX_PIN_ATTEMPTS - int(row['pin_attempts'] or 0)),
+            'cancellable': status in WECHAT_BIND_PRECOMMIT_STATUSES,
+            'error_code': str(row['error_code'] or ''),
+            'error_message': str(row['error_message'] or ''),
+            'created_at': row['created_at'],
+            'expires_at': row['expires_at'],
+            'updated_at': row['updated_at'],
+        }
+        if include_qr and status in ('qr_ready', 'scanned') and row['qr_png_b64']:
+            out['qr_png_base64'] = row['qr_png_b64']
+        else:
+            out['qr_png_base64'] = ''
+        return out
+
+    def sync_tenant_auth_hashes(
+        self,
+        *,
+        host_sync_seq: int,
+        tenants: list[dict[str, Any]],
+        full_snapshot: bool = False,
+    ) -> dict[str, Any]:
+        """Host-authoritative sync of tenant MCP token SHA-256 hashes & WeChat sidecar state with monotonic sequence guard."""
+        if type(host_sync_seq) is not int or host_sync_seq < 0:
+            raise PaymentError('host_sync_seq 必须为非负整数')
+        if not isinstance(tenants, list):
+            raise PaymentError('tenants 必须为列表')
+        validated: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for raw in tenants:
+            if not isinstance(raw, dict):
+                raise PaymentError('tenant 项必须为对象')
+            tid = validate_tenant_id(raw.get('tenant_id'))
+            if tid in seen:
+                raise PaymentError(f'重复的租户 ID：{tid}')
+            seen.add(tid)
+            iid = validate_instance_id(raw.get('instance_id'))
+            if not iid:
+                raise PaymentError(f'租户 {tid} 缺少非空 instance_id')
+            thash = str(raw.get('mcp_token_hash') or '').strip().lower()
+            if not re.fullmatch(r'[0-9a-f]{64}', thash):
+                raise PaymentError(f'租户 {tid} 的 mcp_token_hash 格式无效')
+            validated.append({
+                'tenant_id': tid,
+                'instance_id': iid,
+                'mcp_token_hash': thash,
+                'applied': 1 if raw.get('applied') else 0,
+                'managed_billing': 1 if raw.get('managed_billing', True) else 0,
+                'wechat_enabled': 1 if raw.get('wechat_enabled') else 0,
+                'wechat_sidecar_running': 1 if raw.get('wechat_sidecar_running') else 0,
+                'wechat_disabled_by_admin': 1 if raw.get('wechat_disabled_by_admin') else 0,
+                'revoke_auth': bool(raw.get('revoke_auth', False)),
+            })
+
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                now_s = utc_now_iso(self.clock())
+                synced = 0
+                skipped_stale = 0
+                revoked = 0
+                last_full = conn.execute('SELECT host_sync_seq FROM wechat_auth_full_snapshot WHERE singleton=1').fetchone()
+                if last_full is not None and host_sync_seq <= last_full[0]:
+                    conn.execute('COMMIT')
+                    return {'ok': True, 'synced': 0, 'skipped_stale': len(validated), 'revoked': 0}
+                for item in validated:
+                    tid = item['tenant_id']
+                    existing = conn.execute(
+                        'SELECT * FROM tenant_auth_hashes WHERE tenant_id=?',
+                        (tid,),
+                    ).fetchone()
+                    if existing is not None and host_sync_seq <= int(existing['host_sync_seq']):
+                        skipped_stale += 1
+                        continue
+                    changed_secret_or_inst = existing is not None and (
+                        not hmac.compare_digest(str(existing['mcp_token_hash']), item['mcp_token_hash'])
+                        or not hmac.compare_digest(str(existing['instance_id']), item['instance_id'])
+                    )
+                    if self._mcp_hash_revoked_conn(conn, tid, item['instance_id'], item['mcp_token_hash']):
+                        item['applied'] = 0
+                    elif (changed_secret_or_inst and existing['instance_id'] == item['instance_id']
+                          and item['applied'] and item['managed_billing']):
+                        conn.execute(
+                            'INSERT OR IGNORE INTO wechat_revoked_mcp_hashes(tenant_id, instance_id, token_hash) '
+                            'VALUES (?, ?, ?)', (tid, item['instance_id'], existing['mcp_token_hash']),
+                        )
+                    need_revoke = bool(
+                        item['revoke_auth']
+                        or changed_secret_or_inst
+                        or item['wechat_disabled_by_admin']
+                        or not item['applied']
+                        or not item['managed_billing']
+                    )
+                    if existing is None:
+                        bind_gen = 1
+                    else:
+                        bind_gen = int(existing['bind_auth_gen']) + (1 if need_revoke else 0)
+                    conn.execute(
+                        '''INSERT INTO tenant_auth_hashes(
+                               tenant_id, instance_id, mcp_token_hash, bind_auth_gen, host_sync_seq,
+                               applied, managed_billing, wechat_enabled, wechat_sidecar_running,
+                               wechat_disabled_by_admin, updated_at, verified_at
+                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(tenant_id) DO UPDATE SET
+                               instance_id=excluded.instance_id,
+                               mcp_token_hash=excluded.mcp_token_hash,
+                               bind_auth_gen=excluded.bind_auth_gen,
+                               host_sync_seq=excluded.host_sync_seq,
+                               applied=excluded.applied,
+                               managed_billing=excluded.managed_billing,
+                               wechat_enabled=excluded.wechat_enabled,
+                               wechat_sidecar_running=excluded.wechat_sidecar_running,
+                               wechat_disabled_by_admin=excluded.wechat_disabled_by_admin,
+                               verified_at=excluded.verified_at,
+                               updated_at=excluded.updated_at''',
+                        (
+                            tid, item['instance_id'], item['mcp_token_hash'], bind_gen, host_sync_seq,
+                            item['applied'], item['managed_billing'], item['wechat_enabled'],
+                            item['wechat_sidecar_running'], item['wechat_disabled_by_admin'], now_s, now_s,
+                        ),
+                    )
+                    synced += 1
+                    if need_revoke:
+                        revoked += 1
+                        conn.execute(
+                            "UPDATE order_wechat_bind_grants SET revoked_at=?, updated_at=? WHERE tenant_id=? AND revoked_at=''",
+                            (now_s, now_s, tid),
+                        )
+                        conn.execute(
+                            "UPDATE wechat_bind_sessions "
+                            "SET status='cancelled', qr_png_b64='', pin_ciphertext_b64='', pin_nonce_b64='', "
+                            "    worker_id='', lease_until='', error_code='auth_revoked', error_message='租户授权已变更，请重新验证后绑定', updated_at=? "
+                            "WHERE tenant_id=? AND status IN ('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted')",
+                            (now_s, tid),
+                        )
+                if full_snapshot:
+                    # Preserve the watermark for omitted tenants, including those
+                    # absent from the ledger at the time of this full snapshot.
+                    conn.execute(
+                        'INSERT OR REPLACE INTO wechat_auth_full_snapshot(singleton, host_sync_seq) VALUES (1, ?)',
+                        (host_sync_seq,),
+                    )
+                    rows = conn.execute(
+                        "SELECT tenant_id, host_sync_seq FROM tenant_auth_hashes WHERE verified_at!='' OR applied!=0"
+                    ).fetchall()
+                    for row in rows:
+                        rtid = row['tenant_id']
+                        if rtid not in seen and host_sync_seq >= int(row['host_sync_seq']):
+                            conn.execute(
+                                "UPDATE tenant_auth_hashes SET host_sync_seq=?, bind_auth_gen=bind_auth_gen+1, "
+                                "applied=0, verified_at='', updated_at=? WHERE tenant_id=?", (host_sync_seq, now_s, rtid),
+                            )
+                            conn.execute(
+                                "UPDATE order_wechat_bind_grants SET revoked_at=?, updated_at=? WHERE tenant_id=? AND revoked_at=''",
+                                (now_s, now_s, rtid),
+                            )
+                            conn.execute(
+                                "UPDATE wechat_bind_sessions "
+                                "SET status='cancelled', qr_png_b64='', pin_ciphertext_b64='', pin_nonce_b64='', "
+                                "    worker_id='', lease_until='', error_code='auth_revoked', error_message='租户已停用或删除', updated_at=? "
+                                "WHERE tenant_id=? AND status IN ('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted')",
+                                (now_s, rtid),
+                            )
+                conn.execute('COMMIT')
+                return {'ok': True, 'synced': synced, 'skipped_stale': skipped_stale, 'revoked': revoked}
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+
+    def revoke_tenant_wechat_bind(
+        self,
+        tenant_id: str,
+        *,
+        clear_auth: bool = False,
+        disable_by_admin: bool = False,
+        reason: str = 'auth_revoked',
+    ) -> dict[str, Any]:
+        """Immediately revoke order bind grants, bump bind_auth_gen, and cancel pre-commit WeChat bind sessions."""
+        tid = validate_tenant_id(tenant_id)
+        safe_reason = _sanitize_single_line_text(reason, field_name='reason', max_chars=80) or 'auth_revoked'
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                now_s = utc_now_iso(self.clock())
+                cur_g = conn.execute(
+                    "UPDATE order_wechat_bind_grants SET revoked_at=?, updated_at=? WHERE tenant_id=? AND revoked_at=''",
+                    (now_s, now_s, tid),
+                )
+                cur_s = conn.execute(
+                    "UPDATE wechat_bind_sessions "
+                    "SET status='cancelled', qr_png_b64='', pin_ciphertext_b64='', pin_nonce_b64='', "
+                    "    worker_id='', lease_until='', error_code=?, error_message='绑定授权已撤销', updated_at=? "
+                    "WHERE tenant_id=? AND status IN ('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted')",
+                    (safe_reason, now_s, tid),
+                )
+                if reason == 'mcp_token_rotated':
+                    conn.execute(
+                        "INSERT OR IGNORE INTO wechat_revoked_mcp_hashes(tenant_id, instance_id, token_hash) "
+                        "SELECT tenant_id, instance_id, mcp_token_hash FROM tenant_auth_hashes WHERE tenant_id=?",
+                        (tid,),
+                    )
+                conn.execute(
+                    "UPDATE tenant_auth_hashes "
+                    "SET bind_auth_gen=bind_auth_gen+1, applied=CASE WHEN ? THEN 0 ELSE applied END, "
+                    "    wechat_disabled_by_admin=CASE WHEN ? THEN 1 ELSE wechat_disabled_by_admin END, "
+                    "    wechat_enabled=CASE WHEN ? THEN 0 ELSE wechat_enabled END, "
+                    "    wechat_sidecar_running=CASE WHEN ? THEN 0 ELSE wechat_sidecar_running END, "
+                    "    updated_at=? WHERE tenant_id=?",
+                    (clear_auth or reason == 'mcp_token_rotated', disable_by_admin, disable_by_admin, disable_by_admin, now_s, tid),
+                )
+                conn.execute('COMMIT')
+                return {
+                    'ok': True,
+                    'tenant_id': tid,
+                    'revoked_grants': int(cur_g.rowcount or 0),
+                    'cancelled_sessions': int(cur_s.rowcount or 0),
+                }
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+
+    def create_wechat_bind_session(
+        self,
+        *,
+        auth_mode: str,
+        order_id: str = '',
+        order_secret: str = '',
+        tenant_id: str = '',
+        tenant_token: str = '',
+        client_ip: str = '',
+        ttl_seconds: int = DEFAULT_WECHAT_BIND_TTL_SECONDS,
+    ) -> tuple[dict[str, Any], str]:
+        """Atomically authenticate caller, enforce quotas & RAM headroom, and create a self-serve WeChat QR bind session."""
+        mode = str(auth_mode or '').strip()
+        if mode not in ('order', 'tenant'):
+            raise PaymentError('无效的认证方式（仅支持 order / tenant）', status=400, code='invalid_auth_mode')
+        ttl = max(30, min(300, int(ttl_seconds)))
+        ip_hash = sha256_text(str(client_ip or 'unknown'))
+
+        if mode == 'order':
+            oid = str(order_id or '').strip()
+            if not ORDER_ID_RE.fullmatch(oid):
+                raise PaymentError('订单号格式无效', status=400, code='invalid_order_id')
+            if not isinstance(order_secret, str) or len(order_secret) < 16 or not order_secret.isascii():
+                raise PaymentError('缺少有效的订单密钥', status=403, code='forbidden')
+            supplied_secret_hash = sha256_text(order_secret)
+            supplied_tid = ''
+        else:
+            oid = ''
+            try:
+                supplied_tid = validate_tenant_id(tenant_id)
+            except BillingError as exc:
+                raise PaymentError('租户 ID 格式无效', status=400, code='invalid_tenant_id') from exc
+            if (
+                not isinstance(tenant_token, str)
+                or len(tenant_token) < 32
+                or len(tenant_token) > 512
+                or not tenant_token.isascii()
+                or any(ch.isspace() for ch in tenant_token)
+            ):
+                raise PaymentError('租户 MCP 令牌无效', status=403, code='forbidden')
+            supplied_secret_hash = sha256_text(tenant_token)
+
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                now_dt = self.clock()
+                now_s = utc_now_iso(now_dt)
+
+                # 1. Authenticate caller STRICTLY BEFORE reaping or mutating unrelated rows.
+                if mode == 'order':
+                    ord_row = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+                    if ord_row is None or not hmac.compare_digest(ord_row['order_secret_hash'], supplied_secret_hash):
+                        raise PaymentError('订单不存在或访问密钥无效', status=403, code='forbidden')
+                    if ord_row['order_type'] != 'new_tenant':
+                        raise PaymentConflictError('仅新购独立助手订单支持通过订单密钥绑定微信，已有租户请使用租户令牌入口', code='not_new_tenant_order')
+                    if ord_row['status'] != 'completed':
+                        raise PaymentConflictError('订单尚未开通完成，请等待独立实例就绪后再绑定微信', code='order_not_completed')
+                    grant = conn.execute('SELECT * FROM order_wechat_bind_grants WHERE order_id=?', (oid,)).fetchone()
+                    if grant is None or grant['revoked_at'] != '' or grant['expires_at'] <= now_s:
+                        raise PaymentError('该订单的微信快捷绑定窗口已过期或已撤销，请切换至「微信绑定 / 重连」使用租户 ID 与 MCP 令牌绑定', status=403, code='order_bind_expired')
+                    target_tid = str(grant['tenant_id'])
+                    target_iid = str(grant['instance_id'])
+                    auth_row = conn.execute('SELECT * FROM tenant_auth_hashes WHERE tenant_id=?', (target_tid,)).fetchone()
+                    if (
+                        auth_row is None
+                        or not int(auth_row['applied'])
+                        or not self._fresh_bind_auth(auth_row, now_s)
+                        or not int(auth_row['managed_billing'])
+                        or int(auth_row['wechat_disabled_by_admin'])
+                        or not hmac.compare_digest(str(auth_row['instance_id']), target_iid)
+                        or int(auth_row['bind_auth_gen']) != int(grant['bind_auth_gen'])
+                    ):
+                        raise PaymentError('租户微信绑定授权已失效，请使用最新 MCP 令牌重试', status=403, code='bind_auth_revoked')
+                    if not self._is_account_bind_eligible_conn(conn, target_tid, target_iid, now_s):
+                        raise PaymentError('租户计费账户不可用或已到期，无法绑定微信', status=403, code='account_ineligible')
+                    auth_source = 'order_secret'
+                    bind_auth_gen = int(auth_row['bind_auth_gen'])
+                    need_new_sidecar = not bool(int(auth_row['wechat_sidecar_running']))
+                else:
+                    auth_row = conn.execute('SELECT * FROM tenant_auth_hashes WHERE tenant_id=?', (supplied_tid,)).fetchone()
+                    if (
+                        auth_row is None
+                        or not hmac.compare_digest(str(auth_row['mcp_token_hash']), supplied_secret_hash)
+                    ):
+                        raise PaymentError('租户 ID 或 MCP 令牌无效', status=403, code='forbidden')
+                    if int(auth_row['wechat_disabled_by_admin']):
+                        raise PaymentError('管理员已暂停该租户的微信通道绑定，请联系管理员恢复', status=403, code='wechat_disabled_by_admin')
+                    if not int(auth_row['applied']) or not int(auth_row['managed_billing']) or not self._fresh_bind_auth(auth_row, now_s):
+                        raise PaymentError('租户尚未就绪或未启用托管计费，暂不支持网页绑定微信', status=403, code='tenant_not_ready')
+                    target_tid = supplied_tid
+                    target_iid = str(auth_row['instance_id'] or '')
+                    if not self._is_account_bind_eligible_conn(conn, target_tid, target_iid, now_s):
+                        raise PaymentError('租户计费账户已被冻结或已过期，请续费或联系管理员后再绑定微信', status=403, code='account_ineligible')
+                    auth_source = 'mcp_token'
+                    bind_auth_gen = int(auth_row['bind_auth_gen'])
+                    need_new_sidecar = not bool(int(auth_row['wechat_sidecar_running']))
+
+                # 2. Reap expired non-committing sessions inside the same transaction.
+                self._reap_expired_conn(conn, now_s)
+
+                # 3. Persistent SQLite 10-minute per-IP quota (survives process restarts!).
+                cutoff_10m = utc_now_iso(now_dt - timedelta(seconds=600))
+                recent_ip = int(conn.execute(
+                    'SELECT COUNT(*) FROM wechat_bind_sessions WHERE client_ip_hash=? AND created_at >= ?',
+                    (ip_hash, cutoff_10m),
+                ).fetchone()[0])
+                if recent_ip >= DEFAULT_WECHAT_BIND_MAX_PER_IP_10M:
+                    raise RateLimitError('同一来源生成微信二维码过于频繁，请 10 分钟后再试')
+
+                # 4. Enforce single active session per tenant (prevents parallel conflicting login challenges).
+                active_same = conn.execute(
+                    "SELECT session_id, status, expires_at FROM wechat_bind_sessions "
+                    "WHERE tenant_id=? AND status IN ('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted', 'committing')",
+                    (target_tid,),
+                ).fetchone()
+                if active_same is not None:
+                    if active_same['status'] == 'committing':
+                        raise PaymentConflictError('该租户的微信绑定正在最后生效中，请稍候片刻', code='bind_committing')
+                    exp_dt = parse_utc_iso(str(active_same['expires_at'] or ''))
+                    wait_s = max(1, int((exp_dt - now_dt).total_seconds())) if exp_dt is not None else ttl
+                    raise PaymentConflictError(
+                        f'该租户已有进行中的微信扫码会话（若已刷新页面，请等待约 {wait_s} 秒原会话超时后再重新生成二维码）',
+                        code='bind_already_active',
+                    )
+
+                # 5. Enforce global active limit & host RAM/disk/heartbeat headroom (independent of new-tenant slot cap!).
+                headroom = self._evaluate_wechat_bind_headroom_conn(conn, now_dt, need_new_sidecar=need_new_sidecar)
+                if not headroom['available']:
+                    raise CapacityFullError(headroom.get('reason') or '当前暂无法发起微信扫码绑定')
+
+                # 6. Insert new session with 256-bit random session_secret (only SHA-256 hash stored).
+                sid = f'wb{secrets.token_hex(12)}'
+                sec = secrets.token_urlsafe(32)
+                sec_hash = sha256_text(sec)
+                exp_s = utc_now_iso(now_dt + timedelta(seconds=ttl))
+                if mode == 'order':
+                    exp_s = min(exp_s, grant['expires_at'])
+                conn.execute(
+                    '''INSERT INTO wechat_bind_sessions(
+                           session_id, tenant_id, instance_id, order_id, auth_source, bind_auth_gen,
+                           session_secret_hash, status, challenge_id, qr_png_b64,
+                           pin_ciphertext_b64, pin_nonce_b64, pin_key_version, pin_attempts,
+                           worker_id, lease_gen, lease_until, error_code, error_message,
+                           client_ip_hash, created_at, expires_at, updated_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'requested', '', '', '', '', 0, 0, '', 0, '', '', '', ?, ?, ?, ?)''',
+                    (sid, target_tid, target_iid, oid, auth_source, bind_auth_gen, sec_hash, ip_hash, now_s, exp_s, now_s),
+                )
+                row = conn.execute('SELECT * FROM wechat_bind_sessions WHERE session_id=?', (sid,)).fetchone()
+                conn.execute('COMMIT')
+                return self._format_wechat_bind_session(row, include_qr=True), sec
+            except sqlite3.IntegrityError as exc:
+                conn.execute('ROLLBACK')
+                raise PaymentConflictError('该租户已有进行中的微信扫码会话，请稍后再试', code='bind_already_active') from exc
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+
+    def get_wechat_bind_session(self, session_id: str, *, bind_secret: str) -> dict[str, Any]:
+        """Authenticated status poll for a WeChat bind session (verifies secret BEFORE reaping/mutating)."""
+        sid = str(session_id or '').strip()
+        if not WECHAT_BIND_SESSION_ID_RE.fullmatch(sid):
+            raise PaymentError('会话编号格式无效', status=400, code='invalid_session_id')
+        if not isinstance(bind_secret, str) or len(bind_secret) < 16 or not bind_secret.isascii():
+            raise PaymentError('缺少有效的会话访问密钥', status=403, code='forbidden')
+        supplied_hash = sha256_text(bind_secret)
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                auth = conn.execute(
+                    'SELECT session_secret_hash FROM wechat_bind_sessions WHERE session_id=?',
+                    (sid,),
+                ).fetchone()
+                if auth is None or not hmac.compare_digest(auth['session_secret_hash'], supplied_hash):
+                    raise PaymentError('扫码会话不存在或访问密钥无效', status=403, code='forbidden')
+                now_s = utc_now_iso(self.clock())
+                self._reap_expired_conn(conn, now_s)
+                row = conn.execute('SELECT * FROM wechat_bind_sessions WHERE session_id=?', (sid,)).fetchone()
+                conn.execute('COMMIT')
+                return self._format_wechat_bind_session(row, include_qr=True)
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+
+    def submit_wechat_bind_pin(self, session_id: str, *, bind_secret: str, pin: str) -> dict[str, Any]:
+        """Seal user-supplied WeChat verification PIN with AES-256-GCM + domain-separated AAD (never echoes PIN)."""
+        sid = str(session_id or '').strip()
+        if not WECHAT_BIND_SESSION_ID_RE.fullmatch(sid):
+            raise PaymentError('会话编号格式无效', status=400, code='invalid_session_id')
+        if not isinstance(bind_secret, str) or len(bind_secret) < 16 or not bind_secret.isascii():
+            raise PaymentError('缺少有效的会话访问密钥', status=403, code='forbidden')
+        if not isinstance(pin, str):
+            raise PaymentError('验证码必须为 1 到 16 位数字', status=400, code='invalid_pin')
+        clean_pin = pin.strip()
+        if not WECHAT_BIND_PIN_RE.fullmatch(clean_pin):
+            raise PaymentError('验证码必须为 1 到 16 位 ASCII 数字', status=400, code='invalid_pin')
+        supplied_hash = sha256_text(bind_secret)
+
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                row = conn.execute('SELECT * FROM wechat_bind_sessions WHERE session_id=?', (sid,)).fetchone()
+                if row is None or not hmac.compare_digest(row['session_secret_hash'], supplied_hash):
+                    raise PaymentError('扫码会话不存在或访问密钥无效', status=403, code='forbidden')
+                now_s = utc_now_iso(self.clock())
+                self._reap_expired_conn(conn, now_s)
+                row = conn.execute('SELECT * FROM wechat_bind_sessions WHERE session_id=?', (sid,)).fetchone()
+                if row['status'] != 'need_pin':
+                    raise PaymentConflictError('当前状态不需要输入安全验证码', code='pin_not_expected')
+                if row['expires_at'] <= now_s:
+                    raise PaymentError('扫码会话已过期，请重新生成二维码', status=410, code='bind_expired')
+                attempts = int(row['pin_attempts'] or 0)
+                if attempts >= DEFAULT_WECHAT_BIND_MAX_PIN_ATTEMPTS:
+                    raise PaymentConflictError('验证码尝试次数已达上限，请重新生成二维码', code='pin_attempts_exceeded')
+                key_ver, key_bytes = _ensure_claim_seal_key_conn(conn, self.dir, clock=self.clock)
+                nonce = secrets.token_bytes(12)
+                aad = _wechat_pin_aad(
+                    session_id=sid,
+                    tenant_id=str(row['tenant_id']),
+                    instance_id=str(row['instance_id']),
+                    challenge_id=str(row['challenge_id']),
+                    expires_at=str(row['expires_at']),
+                    key_version=key_ver,
+                )
+                ct = AESGCM(key_bytes).encrypt(nonce, clean_pin.encode('ascii'), aad)
+                conn.execute(
+                    '''UPDATE wechat_bind_sessions
+                       SET status='pin_submitted', qr_png_b64='',
+                           pin_ciphertext_b64=?, pin_nonce_b64=?, pin_key_version=?,
+                           pin_attempts=?, updated_at=?
+                       WHERE session_id=? AND status='need_pin' ''',
+                    (
+                        base64.b64encode(ct).decode('ascii'),
+                        base64.b64encode(nonce).decode('ascii'),
+                        key_ver,
+                        attempts + 1,
+                        now_s,
+                        sid,
+                    ),
+                )
+                updated = conn.execute('SELECT * FROM wechat_bind_sessions WHERE session_id=?', (sid,)).fetchone()
+                conn.execute('COMMIT')
+                return self._format_wechat_bind_session(updated, include_qr=False)
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+
+    def cancel_wechat_bind_session(self, session_id: str, *, bind_secret: str) -> dict[str, Any]:
+        """Cancel a pre-commit WeChat bind session atomically (refuses cancellation once committing)."""
+        sid = str(session_id or '').strip()
+        if not WECHAT_BIND_SESSION_ID_RE.fullmatch(sid):
+            raise PaymentError('会话编号格式无效', status=400, code='invalid_session_id')
+        if not isinstance(bind_secret, str) or len(bind_secret) < 16 or not bind_secret.isascii():
+            raise PaymentError('缺少有效的会话访问密钥', status=403, code='forbidden')
+        supplied_hash = sha256_text(bind_secret)
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                row = conn.execute('SELECT * FROM wechat_bind_sessions WHERE session_id=?', (sid,)).fetchone()
+                if row is None or not hmac.compare_digest(row['session_secret_hash'], supplied_hash):
+                    raise PaymentError('扫码会话不存在或访问密钥无效', status=403, code='forbidden')
+                now_s = utc_now_iso(self.clock())
+                self._reap_expired_conn(conn, now_s)
+                row = conn.execute('SELECT * FROM wechat_bind_sessions WHERE session_id=?', (sid,)).fetchone()
+                if row['status'] == 'committing':
+                    raise PaymentConflictError('微信绑定正在最后生效中，暂不可取消', code='bind_committing')
+                if row['status'] in WECHAT_BIND_PRECOMMIT_STATUSES:
+                    conn.execute(
+                        "UPDATE wechat_bind_sessions "
+                        "SET status='cancelled', qr_png_b64='', pin_ciphertext_b64='', pin_nonce_b64='', "
+                        "    worker_id='', lease_until='', error_code='user_cancelled', error_message='已取消本次扫码绑定', updated_at=? "
+                        "WHERE session_id=?",
+                        (now_s, sid),
+                    )
+                    row = conn.execute('SELECT * FROM wechat_bind_sessions WHERE session_id=?', (sid,)).fetchone()
+                conn.execute('COMMIT')
+                return self._format_wechat_bind_session(row, include_qr=False)
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+
+    def claim_wechat_bind_session_lease(self, worker_id: str, *, lease_seconds: int = 90) -> dict[str, Any]:
+        """Atomically claim one unleased or lease-expired WeChat bind session for host background execution."""
+        wid = str(worker_id or '').strip()
+        if not WORKER_ID_RE.fullmatch(wid):
+            raise PaymentError('无效 worker_id')
+        lease_s = max(20, min(300, int(lease_seconds)))
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                now_dt = self.clock()
+                now_s = utc_now_iso(now_dt)
+                until_s = utc_now_iso(now_dt + timedelta(seconds=lease_s))
+                self._reap_expired_conn(conn, now_s)
+                row = conn.execute(
+                    '''SELECT * FROM wechat_bind_sessions
+                       WHERE status IN ('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted')
+                         AND expires_at > ?
+                         AND (lease_until = '' OR lease_until <= ?)
+                       ORDER BY created_at ASC, session_id ASC
+                       LIMIT 1''',
+                    (now_s, now_s),
+                ).fetchone()
+                if row is None:
+                    conn.execute('COMMIT')
+                    return {'ok': True, 'claimed': False}
+                sid = row['session_id']
+                new_gen = int(row['lease_gen']) + 1
+                conn.execute(
+                    '''UPDATE wechat_bind_sessions
+                       SET worker_id=?, lease_gen=?, lease_until=?, updated_at=?,
+                           status='requested', challenge_id='', qr_png_b64='',
+                           pin_ciphertext_b64='', pin_nonce_b64='', pin_key_version=0
+                       WHERE session_id=?''',
+                    (wid, new_gen, until_s, now_s, sid),
+                )
+                updated = conn.execute('SELECT * FROM wechat_bind_sessions WHERE session_id=?', (sid,)).fetchone()
+                conn.execute('COMMIT')
+                return {
+                    'ok': True,
+                    'claimed': True,
+                    'session': {
+                        'session_id': updated['session_id'],
+                        'tenant_id': updated['tenant_id'],
+                        'instance_id': updated['instance_id'],
+                        'order_id': updated['order_id'],
+                        'auth_source': updated['auth_source'],
+                        'bind_auth_gen': int(updated['bind_auth_gen']),
+                        'status': updated['status'],
+                        'challenge_id': updated['challenge_id'],
+                        'lease_gen': int(updated['lease_gen']),
+                        'created_at': updated['created_at'],
+                        'expires_at': updated['expires_at'],
+                    },
+                }
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+
+    def update_wechat_bind_session(
+        self,
+        session_id: str,
+        *,
+        worker_id: str,
+        lease_gen: int,
+        status: str,
+        challenge_id: str | None = None,
+        qr_png_b64: str | None = None,
+        lease_seconds: int = 90,
+    ) -> dict[str, Any]:
+        """Lease-checked state update and optional bounded PNG QR publication for an active WeChat bind session."""
+        sid = str(session_id or '').strip()
+        if not WECHAT_BIND_SESSION_ID_RE.fullmatch(sid):
+            raise PaymentError('无效会话 ID')
+        wid = str(worker_id or '').strip()
+        if not WORKER_ID_RE.fullmatch(wid):
+            raise PaymentError('无效 worker_id')
+        if status not in WECHAT_BIND_PRECOMMIT_STATUSES:
+            raise PaymentError('无效中间状态')
+        if qr_png_b64 is not None and qr_png_b64 != '':
+            if not isinstance(qr_png_b64, str) or len(qr_png_b64) > MAX_QR_PNG_B64_CHARS or not qr_png_b64.isascii():
+                raise PaymentError('二维码 PNG 编码无效或超长')
+            try:
+                raw_png = base64.b64decode(qr_png_b64.encode('ascii'), validate=True)
+            except Exception as exc:
+                raise PaymentError('二维码 PNG Base64 解码失败') from exc
+            if not raw_png.startswith(b'\x89PNG\r\n\x1a\n'):
+                raise PaymentError('二维码数据不是合法 PNG')
+        lease_s = max(20, min(300, int(lease_seconds)))
+
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                now_dt = self.clock()
+                now_s = utc_now_iso(now_dt)
+                until_s = utc_now_iso(now_dt + timedelta(seconds=lease_s))
+                self._reap_expired_conn(conn, now_s)
+                row = conn.execute('SELECT * FROM wechat_bind_sessions WHERE session_id=?', (sid,)).fetchone()
+                if row is None:
+                    raise PaymentError('扫码会话不存在', status=404, code='session_not_found')
+                if row['status'] not in WECHAT_BIND_PRECOMMIT_STATUSES:
+                    raise PaymentConflictError(f'会话已离开可更新状态（当前：{row["status"]}）', code='session_closed')
+                if row['worker_id'] != wid or int(row['lease_gen']) != int(lease_gen) or (row['lease_until'] and row['lease_until'] <= now_s):
+                    raise PaymentConflictError('扫码会话租约已失效', code='lease_lost')
+                eff_status = status
+                if status == 'need_pin' and row['status'] == 'pin_submitted' and row['pin_ciphertext_b64']:
+                    # Preserve a concurrently submitted PIN while the worker refreshes its lease.
+                    eff_status = 'pin_submitted'
+                eff_challenge = str(challenge_id if challenge_id is not None else row['challenge_id'])[:64]
+                if eff_status in ('need_pin', 'pin_submitted'):
+                    eff_qr = ''
+                elif qr_png_b64 is not None:
+                    eff_qr = qr_png_b64
+                else:
+                    eff_qr = str(row['qr_png_b64'] or '')
+                conn.execute(
+                    '''UPDATE wechat_bind_sessions
+                       SET status=?, challenge_id=?, qr_png_b64=?, lease_until=?, updated_at=?
+                       WHERE session_id=? AND worker_id=? AND lease_gen=?''',
+                    (eff_status, eff_challenge, eff_qr, until_s, now_s, sid, wid, int(lease_gen)),
+                )
+                updated = conn.execute('SELECT * FROM wechat_bind_sessions WHERE session_id=?', (sid,)).fetchone()
+                conn.execute('COMMIT')
+                return {
+                    'ok': True,
+                    'status': updated['status'],
+                    'has_pin': bool(updated['pin_ciphertext_b64']),
+                    'expires_at': updated['expires_at'],
+                }
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+
+    def take_wechat_bind_pin(self, session_id: str, *, worker_id: str, lease_gen: int) -> dict[str, Any]:
+        """Atomically unseal and wipe the submitted PIN for a leased WeChat bind session (single delivery)."""
+        sid = str(session_id or '').strip()
+        if not WECHAT_BIND_SESSION_ID_RE.fullmatch(sid):
+            raise PaymentError('无效会话 ID')
+        wid = str(worker_id or '').strip()
+        if not WORKER_ID_RE.fullmatch(wid):
+            raise PaymentError('无效 worker_id')
+
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                now_s = utc_now_iso(self.clock())
+                self._reap_expired_conn(conn, now_s)
+                row = conn.execute('SELECT * FROM wechat_bind_sessions WHERE session_id=?', (sid,)).fetchone()
+                if row is None:
+                    raise PaymentError('扫码会话不存在', status=404, code='session_not_found')
+                if row['status'] not in WECHAT_BIND_PRECOMMIT_STATUSES:
+                    raise PaymentConflictError(f'会话已关闭（当前：{row["status"]}）', code='session_closed')
+                if row['worker_id'] != wid or int(row['lease_gen']) != int(lease_gen) or (row['lease_until'] and row['lease_until'] <= now_s):
+                    raise PaymentConflictError('扫码会话租约已失效', code='lease_lost')
+                if not row['pin_ciphertext_b64']:
+                    conn.execute('COMMIT')
+                    return {'ok': True, 'has_pin': False, 'status': row['status']}
+                key_ver, key_bytes = load_claim_seal_key(self.dir)
+                if key_ver != int(row['pin_key_version']):
+                    raise PaymentError('密封密钥版本不匹配', status=500, code='seal_key_mismatch')
+                aad = _wechat_pin_aad(
+                    session_id=sid,
+                    tenant_id=str(row['tenant_id']),
+                    instance_id=str(row['instance_id']),
+                    challenge_id=str(row['challenge_id']),
+                    expires_at=str(row['expires_at']),
+                    key_version=key_ver,
+                )
+                try:
+                    nonce = base64.b64decode(row['pin_nonce_b64'].encode('ascii'), validate=True)
+                    ct = base64.b64decode(row['pin_ciphertext_b64'].encode('ascii'), validate=True)
+                    pin_plain = AESGCM(key_bytes).decrypt(nonce, ct, aad).decode('ascii')
+                except (InvalidTag, ValueError) as exc:
+                    raise PaymentError('安全验证码解密校验失败', status=500, code='pin_decrypt_failed') from exc
+                # Wipe ciphertext atomically BEFORE returning plaintext so the same PIN can never be auto-replayed!
+                conn.execute(
+                    "UPDATE wechat_bind_sessions SET pin_ciphertext_b64='', pin_nonce_b64='', updated_at=? WHERE session_id=?",
+                    (now_s, sid),
+                )
+                conn.execute('COMMIT')
+                return {'ok': True, 'has_pin': True, 'pin': pin_plain, 'status': row['status']}
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+
+    def begin_wechat_bind_commit(
+        self,
+        session_id: str,
+        *,
+        worker_id: str,
+        lease_gen: int,
+        lease_seconds: int = 120,
+    ) -> dict[str, Any]:
+        """Atomically race against user cancel/auth revocation to enter uncancellable `committing` state."""
+        sid = str(session_id or '').strip()
+        if not WECHAT_BIND_SESSION_ID_RE.fullmatch(sid):
+            raise PaymentError('无效会话 ID')
+        wid = str(worker_id or '').strip()
+        if not WORKER_ID_RE.fullmatch(wid):
+            raise PaymentError('无效 worker_id')
+        lease_s = max(30, min(300, int(lease_seconds)))
+
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                now_dt = self.clock()
+                now_s = utc_now_iso(now_dt)
+                until_s = utc_now_iso(now_dt + timedelta(seconds=lease_s))
+                self._reap_expired_conn(conn, now_s)
+                row = conn.execute('SELECT * FROM wechat_bind_sessions WHERE session_id=?', (sid,)).fetchone()
+                if row is None:
+                    raise PaymentError('扫码会话不存在', status=404, code='session_not_found')
+                if row['status'] not in WECHAT_BIND_PRECOMMIT_STATUSES:
+                    raise PaymentConflictError(f'会话已不可提交（当前：{row["status"]}）', code='session_closed')
+                if row['worker_id'] != wid or int(row['lease_gen']) != int(lease_gen) or (row['lease_until'] and row['lease_until'] <= now_s):
+                    raise PaymentConflictError('扫码会话租约已失效', code='lease_lost')
+                if row['expires_at'] <= now_s:
+                    raise PaymentConflictError('扫码会话已超时，拒绝提交', code='bind_expired')
+
+                tid = str(row['tenant_id'])
+                iid = str(row['instance_id'])
+                auth = conn.execute('SELECT * FROM tenant_auth_hashes WHERE tenant_id=?', (tid,)).fetchone()
+                if (
+                    auth is None
+                    or not int(auth['applied'])
+                    or not self._fresh_bind_auth(auth, now_s)
+                    or not int(auth['managed_billing'])
+                    or int(auth['wechat_disabled_by_admin'])
+                    or not hmac.compare_digest(str(auth['instance_id']), iid)
+                    or int(auth['bind_auth_gen']) != int(row['bind_auth_gen'])
+                    or not self._is_account_bind_eligible_conn(conn, tid, iid, now_s)
+                ):
+                    raise PaymentConflictError('租户微信绑定授权在扫码期间已变更或撤销，拒绝提交', code='bind_auth_revoked')
+                if row['auth_source'] == 'order_secret':
+                    grant = conn.execute(
+                        'SELECT revoked_at, bind_auth_gen, expires_at FROM order_wechat_bind_grants WHERE order_id=?',
+                        (row['order_id'],),
+                    ).fetchone()
+                    if grant is None or grant['revoked_at'] or grant['expires_at'] <= now_s or int(grant['bind_auth_gen']) != int(row['bind_auth_gen']):
+                        raise PaymentConflictError('该订单的微信绑定授权已撤销，拒绝提交', code='bind_auth_revoked')
+
+                conn.execute(
+                    '''UPDATE wechat_bind_sessions
+                       SET status='committing', qr_png_b64='', pin_ciphertext_b64='', pin_nonce_b64='',
+                           lease_until=?, updated_at=?
+                       WHERE session_id=? AND worker_id=? AND lease_gen=?''',
+                    (until_s, now_s, sid, wid, int(lease_gen)),
+                )
+                conn.execute('COMMIT')
+                return {'ok': True, 'session_id': sid, 'status': 'committing', 'lease_until': until_s}
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+
+    def finish_wechat_bind_session(
+        self,
+        session_id: str,
+        *,
+        worker_id: str,
+        lease_gen: int,
+        outcome: str,
+        error_code: str = '',
+        error_message: str = '',
+        force_recover: bool = False,
+    ) -> dict[str, Any]:
+        """Mark a WeChat bind session terminal, wiping all QR/PIN material."""
+        sid = str(session_id or '').strip()
+        if not WECHAT_BIND_SESSION_ID_RE.fullmatch(sid):
+            raise PaymentError('无效会话 ID')
+        wid = str(worker_id or '').strip()
+        if not WORKER_ID_RE.fullmatch(wid):
+            raise PaymentError('无效 worker_id')
+        if outcome not in ('completed', 'failed', 'expired', 'cancelled'):
+            raise PaymentError('无效会话终态')
+        safe_code = _sanitize_single_line_text(error_code, field_name='error_code', max_chars=64)
+        safe_msg = _sanitize_single_line_text(error_message, field_name='error_message', max_chars=180)
+
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                now_s = utc_now_iso(self.clock())
+                row = conn.execute('SELECT * FROM wechat_bind_sessions WHERE session_id=?', (sid,)).fetchone()
+                if row is None:
+                    raise PaymentError('扫码会话不存在', status=404, code='session_not_found')
+                if row['status'] not in WECHAT_BIND_ACTIVE_STATUSES:
+                    conn.execute('COMMIT')
+                    return {'ok': True, 'already_terminal': True, 'status': row['status']}
+                if row['worker_id'] != wid or int(row['lease_gen']) != int(lease_gen):
+                    raise PaymentConflictError('扫码会话租约已失效', code='lease_lost')
+                if not force_recover and row['lease_until'] <= now_s:
+                    raise PaymentConflictError('扫码会话租约已失效', code='lease_lost')
+                if outcome == 'completed' and row['status'] != 'committing':
+                    raise PaymentConflictError('扫码会话尚未进入提交阶段', code='bind_not_committing')
+                conn.execute(
+                    '''UPDATE wechat_bind_sessions
+                       SET status=?, qr_png_b64='', pin_ciphertext_b64='', pin_nonce_b64='',
+                           worker_id='', lease_until='', error_code=?, error_message=?, updated_at=?
+                       WHERE session_id=?''',
+                    (outcome, safe_code, safe_msg, now_s, sid),
+                )
+                if outcome == 'completed':
+                    conn.execute(
+                        'UPDATE tenant_auth_hashes SET wechat_enabled=1, wechat_sidecar_running=1, updated_at=? '
+                        'WHERE tenant_id=? AND instance_id=? AND bind_auth_gen=?',
+                        (now_s, row['tenant_id'], row['instance_id'], row['bind_auth_gen']),
+                    )
+                conn.execute('COMMIT')
+                return {'ok': True, 'session_id': sid, 'status': outcome}
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise

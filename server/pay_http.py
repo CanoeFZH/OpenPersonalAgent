@@ -3,8 +3,10 @@
 
 Security invariants:
 - Protected by `ops/feature_guard.py` (`FORBIDDEN_EXACT_FILES`).
-- Serves ONLY `/health`, `/pay`, `/pay/api/catalog`, `/pay/api/orders`,
-  `/pay/api/orders/<id>`, `/pay/api/orders/<id>/claim`, and `/pay/alipay/notify`.
+- Serves ONLY `/health`, `/pay`, `/pay/review`, `/pay/api/catalog`, `/pay/api/orders`,
+  `/pay/api/orders/<id>`, `/pay/api/orders/<id>/claim`, `/pay/api/orders/<id>/notify-paid`,
+  `/pay/api/review/{inspect,approve,cancel}`, `/pay/api/wechat-bind/sessions[/*]`,
+  and `/pay/alipay/notify`.
 - Rejects `/v1/*` and all unknown routes/methods BEFORE reading any request body.
 - Rejects `Transfer-Encoding`, duplicate `Content-Length`, oversized bodies, and short reads.
 - Trusts `X-PA-Client-IP` ONLY when the TCP peer is inside configured `trusted_proxy_cidrs`
@@ -59,6 +61,9 @@ ORDER_STATUS_PATH_RE = re.compile(r'^/pay/api/orders/([A-Za-z0-9_-]{8,64})$')
 ORDER_CLAIM_PATH_RE = re.compile(r'^/pay/api/orders/([A-Za-z0-9_-]{8,64})/claim$')
 ORDER_NOTIFY_PAID_PATH_RE = re.compile(r'^/pay/api/orders/([A-Za-z0-9_-]{8,64})/notify-paid$')
 REVIEW_PAGE_PATH_RE = re.compile(r'^/pay/review/(rv[0-9a-f]{48})$')
+WECHAT_BIND_SESSION_PATH_RE = re.compile(r'^/pay/api/wechat-bind/sessions/(wb[0-9a-f]{24})$')
+WECHAT_BIND_PIN_PATH_RE = re.compile(r'^/pay/api/wechat-bind/sessions/(wb[0-9a-f]{24})/pin$')
+WECHAT_BIND_CANCEL_PATH_RE = re.compile(r'^/pay/api/wechat-bind/sessions/(wb[0-9a-f]{24})/cancel$')
 
 
 def _header_values(headers: Any, name: str) -> list[str]:
@@ -212,7 +217,7 @@ body {{
   background:var(--warn-bg); color:var(--warn-text); border-color:var(--warn-border);
 }}
 .tabs {{
-  display:grid; grid-template-columns:1fr 1fr; gap:6px;
+  display:grid; grid-template-columns:repeat(3,1fr); gap:6px;
   padding:5px; margin-bottom:18px;
   background:#e6f1fc; border:1px solid var(--border); border-radius:15px;
 }}
@@ -410,6 +415,7 @@ body {{
   body {{ padding:20px 12px 48px; }}
   .hero {{ margin-bottom:20px; }}
   .hero h1 {{ font-size:22px; }}
+  .tabs {{ grid-template-columns:1fr; }}
   .panel {{ padding:16px; border-radius:16px; }}
   .plans {{ grid-template-columns:minmax(0,1fr); gap:10px; }}
   .plan-price {{ font-size:24px; }}
@@ -431,11 +437,12 @@ body {{
   </div>
 
   <div id="selectView">
-    <div class="tabs" role="group" aria-label="订单类型">
+    <div class="tabs" role="group" aria-label="服务类型">
       <button id="tabNew" class="tab" type="button" aria-pressed="true">新购开通独立助手</button>
       <button id="tabTopup" class="tab" type="button" aria-pressed="false">已有租户充值 / 续费</button>
+      <button id="tabWechat" class="tab" type="button" aria-pressed="false">微信绑定 / 掉线重连</button>
     </div>
-    <div class="panel">
+    <div id="orderSelectPanel" class="panel">
       <div id="capBanner" class="notice hidden"></div>
       <div class="notice info" id="claimNotice">
         安全提示：新购开通凭据（MCP Token）仅在当前下单浏览器中一次性领取并显示，请勿关闭或刷新页面；将付款码转发给他人不会转移领取权。
@@ -447,6 +454,22 @@ body {{
       <div id="plansGrid" class="plans" role="group" aria-label="选择套餐"></div>
       <div id="formErr" class="notice err hidden" role="alert"></div>
       <button id="submitBtn" class="btn" type="button" disabled>生成支付宝付款二维码</button>
+    </div>
+    <div id="wechatTabPanel" class="panel hidden">
+      <div class="notice info">
+        持有租户 ID 与 MCP 令牌的人可以发起首次微信绑定。请只将令牌交给可信客户端。重连时请用原绑定微信扫码。
+      </div>
+      <div id="wxTabNotice" class="notice hidden"></div>
+      <div class="field">
+        <label for="wxTenantInput">您的租户 ID（例如 friend 或 u-xxxxxxxx）</label>
+        <input id="wxTenantInput" type="text" autocomplete="off" spellcheck="false" placeholder="请输入租户 ID">
+      </div>
+      <div class="field">
+        <label for="wxTokenInput">您的 MCP 令牌（粘贴纯令牌或整段 Bearer … 均可）</label>
+        <input id="wxTokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="请输入您的 MCP 令牌">
+      </div>
+      <div id="wxTabErr" class="notice err hidden" role="alert"></div>
+      <button id="wxStartBtn" class="btn success" type="button">生成微信登录二维码</button>
     </div>
   </div>
 
@@ -490,7 +513,33 @@ body {{
         3. HTTP 标头：键填 <code>Authorization</code>，值填上面的 <code>Bearer …</code>
       </div>
     </div>
+    <div id="orderWechatCard" class="manual-paid-card hidden">
+      <div class="notice info">您的独立助手已就绪！领取凭据前后均可直接生成专属微信二维码，手机扫码即可在微信里直接对话。</div>
+      <div id="orderWechatErr" class="notice err hidden" role="alert"></div>
+      <button id="orderWechatStartBtn" class="btn" type="button">生成微信登录二维码（直接连微信）</button>
+    </div>
     <button id="backBtn" class="btn secondary" type="button">返回套餐页</button>
+  </div>
+
+  <div id="wxSessionView" class="panel hidden">
+    <div class="order-heading">
+      <strong id="wxSessionTitle" tabindex="-1">微信扫码直连</strong>
+      <span id="wxSessionPill" class="status-pill" role="status">正在准备…</span>
+    </div>
+    <div id="wxSessionMeta" class="kv"></div>
+    <div id="wxQrWrap" class="qr-box hidden">
+      <div id="wxQrHint">请使用您本人的手机微信扫一扫并点击确认登录</div>
+    </div>
+    <div id="wxPinBox" class="manual-paid-card hidden">
+      <div class="field">
+        <label for="wxPinInput">微信安全验证码（等待提交给微信期间加密暂存）</label>
+        <input id="wxPinInput" type="password" inputmode="numeric" maxlength="16" autocomplete="off" spellcheck="false" placeholder="请输入手机上显示的数字验证码">
+      </div>
+      <button id="wxPinSubmitBtn" class="btn success" type="button">提交安全验证码</button>
+    </div>
+    <div id="wxSessionMsg" class="notice info" role="status">正在申请微信登录二维码（约 3–6 秒）…</div>
+    <button id="wxCancelBtn" class="btn secondary" type="button">取消本次扫码</button>
+    <button id="wxBackBtn" class="btn secondary hidden" type="button">返回上一页</button>
   </div>
 </div>
 
@@ -503,8 +552,16 @@ body {{
   // Kept STRICTLY in JS memory — NEVER persisted to URL, localStorage, or sessionStorage.
   let activeOrder = null;
   let activeSecret = '';
+  let creatingOrder = false;
   let pollTimer = null;
   let notifySubmitting = false;
+  let activeBindSession = null;
+  let activeBindSecret = '';
+  let bindPollTimer = null;
+  let bindReturnView = 'select';
+  let bindReqGen = 0;
+  let bindPollPendingGen = -1;
+  let bindMutating = false;
 
   const $ = (id) => document.getElementById(id);
   const statusLabels = {{
@@ -621,7 +678,8 @@ body {{
       }} else {{
         badge.textContent = '支付宝个人收款码 · 管理员核实后自动开通';
       }}
-      renderPlans();
+      if (orderType === 'wechat') renderWechatAvailability();
+      else renderPlans();
     }} catch (e) {{
       setErr(e.message || '无法加载支付配置');
     }}
@@ -741,6 +799,11 @@ body {{
     }} else {{
       $('claimBtn').classList.add('hidden');
     }}
+    if (order.wechat_bind_eligible) {{
+      $('orderWechatCard').classList.remove('hidden');
+    }} else {{
+      $('orderWechatCard').classList.add('hidden');
+    }}
   }}
 
   async function pollOnce() {{
@@ -762,23 +825,52 @@ body {{
     }} catch (_e) {{}}
   }}
 
+  function renderWechatAvailability() {{
+    const notice = $('wxTabNotice');
+    const reason = catalog && catalog.wechat_bind_available === false && catalog.wechat_bind_reason;
+    notice.textContent = reason || '';
+    notice.classList.toggle('hidden', !reason);
+  }}
+
   function setOrderType(type) {{
+    if (creatingOrder) return;
+    if (orderType === 'wechat' && type !== orderType) {{
+      clearBindSessionUi();
+      $('wxTenantInput').value = '';
+    }}
     orderType = type;
     $('tabNew').setAttribute('aria-pressed', String(type === 'new_tenant'));
     $('tabTopup').setAttribute('aria-pressed', String(type === 'topup'));
+    $('tabWechat').setAttribute('aria-pressed', String(type === 'wechat'));
     setErr('');
-    renderPlans();
+    $('wxTabErr').classList.add('hidden');
+    $('wxTabErr').textContent = '';
+    if (type === 'wechat') {{
+      $('orderSelectPanel').classList.add('hidden');
+      $('wechatTabPanel').classList.remove('hidden');
+      renderWechatAvailability();
+    }} else {{
+      $('wechatTabPanel').classList.add('hidden');
+      $('wxTokenInput').value = '';
+      $('orderSelectPanel').classList.remove('hidden');
+      renderPlans();
+    }}
   }}
   $('tabNew').addEventListener('click', () => setOrderType('new_tenant'));
   $('tabTopup').addEventListener('click', () => setOrderType('topup'));
+  $('tabWechat').addEventListener('click', () => setOrderType('wechat'));
 
   $('submitBtn').addEventListener('click', async () => {{
+    if (creatingOrder || orderType === 'wechat') return;
     setErr('');
     const body = {{ order_type: orderType, plan_id: selectedPlanId }};
     if (orderType === 'topup') {{
       body.target_tenant_id = ($('tenantInput').value || '').trim();
       if (!body.target_tenant_id) {{ setErr('请先填写需要充值的租户 ID'); return; }}
     }}
+    creatingOrder = true;
+    const tabs = [$('tabNew'), $('tabTopup'), $('tabWechat')];
+    for (const tab of tabs) tab.disabled = true;
     $('submitBtn').disabled = true;
     try {{
       const res = await fetch('/pay/api/orders', {{
@@ -801,6 +893,8 @@ body {{
     }} catch (e) {{
       setErr(e.message || '下单失败');
     }} finally {{
+      creatingOrder = false;
+      for (const tab of tabs) tab.disabled = false;
       $('submitBtn').disabled = false;
     }}
   }});
@@ -847,6 +941,7 @@ body {{
 
   $('claimBtn').addEventListener('click', async () => {{
     if (!activeOrder || !activeSecret) return;
+    $('backBtn').disabled = true;
     $('claimBtn').disabled = true;
     try {{
       const res = await fetch('/pay/api/orders/' + encodeURIComponent(activeOrder.order_id) + '/claim', {{
@@ -869,6 +964,7 @@ body {{
       msg.className = 'notice err';
       msg.textContent = e.message || '领取失败';
     }} finally {{
+      $('backBtn').disabled = false;
       $('claimBtn').disabled = false;
     }}
   }});
@@ -895,7 +991,318 @@ body {{
   wireCopy('copyUrlBtn', 'resUrl');
   wireCopy('copyAuthBtn', 'resAuth');
 
+  const wxStatusLabels = {{
+    requested: '正在申请二维码…',
+    qr_ready: '等待微信扫码',
+    scanned: '已扫码 · 待手机确认',
+    need_pin: '需输入安全验证码',
+    pin_submitted: '已提交验证码 · 校验中…',
+    committing: '已确认 · 正在启动微信边车…',
+    completed: '微信边车已就绪',
+    expired: '二维码已过期',
+    failed: '绑定未完成',
+    cancelled: '已取消',
+    unavailable: '无法查询会话',
+  }};
+
+  function showWxQr(b64) {{
+    const wrap = $('wxQrWrap');
+    const existing = wrap.querySelector('img');
+    if (b64) {{
+      const img = existing || document.createElement('img');
+      img.alt = '租户微信登录二维码';
+      img.className = 'generated-qr';
+      const src = 'data:image/png;base64,' + b64;
+      if (img.src !== src) img.src = src;
+      if (!existing) wrap.insertBefore(img, $('wxQrHint'));
+      wrap.classList.remove('hidden');
+    }} else {{
+      if (existing) existing.remove();
+      wrap.classList.add('hidden');
+    }}
+  }}
+
+  function clearBindSessionUi() {{
+    bindReqGen += 1;
+    bindMutating = false;
+    if (bindPollTimer) {{ clearInterval(bindPollTimer); bindPollTimer = null; }}
+    activeBindSession = null;
+    activeBindSecret = '';
+    $('wxStartBtn').disabled = false;
+    $('orderWechatStartBtn').disabled = false;
+    showWxQr('');
+    $('wxPinInput').value = '';
+    $('wxPinBox').classList.add('hidden');
+  }}
+
+  function renderBindSession(sess) {{
+    const previousStatus = activeBindSession && activeBindSession.status;
+    activeBindSession = sess;
+    $('selectView').classList.add('hidden');
+    $('orderView').classList.add('hidden');
+    $('wxSessionView').classList.remove('hidden');
+    if (!previousStatus) $('wxSessionTitle').focus();
+
+    const pill = $('wxSessionPill');
+    pill.textContent = wxStatusLabels[sess.status] || sess.status;
+    pill.className = 'status-pill';
+    if (sess.status === 'completed') pill.classList.add('ok');
+    else if (['expired', 'failed', 'cancelled', 'unavailable'].includes(sess.status)) pill.classList.add('err');
+    else if (sess.status === 'need_pin') pill.classList.add('warn');
+
+    const meta = $('wxSessionMeta');
+    meta.textContent = '';
+    const addM = (k, v) => {{
+      const d = document.createElement('div');
+      d.textContent = k + '：';
+      const c = document.createElement('code');
+      c.textContent = v;
+      d.appendChild(c);
+      meta.appendChild(d);
+    }};
+    addM('租户 ID', sess.tenant_id);
+    addM('会话有效至', sess.expires_at);
+
+    showWxQr((sess.status === 'qr_ready' || sess.status === 'scanned') ? (sess.qr_png_base64 || '') : '');
+
+    if (sess.status === 'need_pin') {{
+      $('wxPinBox').classList.remove('hidden');
+      $('wxPinSubmitBtn').disabled = false;
+      if (previousStatus !== 'need_pin') $('wxPinInput').focus();
+    }} else {{
+      $('wxPinInput').value = '';
+      $('wxPinBox').classList.add('hidden');
+    }}
+
+    const msg = $('wxSessionMsg');
+    if (sess.status === 'requested') {{
+      msg.className = 'notice info';
+      msg.textContent = '正在为您的独立实例申请官方微信登录二维码（通常需 3–6 秒）…';
+    }} else if (sess.status === 'qr_ready') {{
+      msg.className = 'notice info';
+      msg.textContent = '请使用您本人的手机微信扫一扫上方二维码并点击确认登录（切勿扫描管理员或他人微信号）。';
+    }} else if (sess.status === 'scanned') {{
+      msg.className = 'notice info';
+      msg.textContent = '已识别扫码，请在手机微信上点击「确认登录」…';
+    }} else if (sess.status === 'need_pin') {{
+      msg.className = 'notice';
+      msg.textContent = '微信要求输入手机上显示的安全验证码，请填写后点击提交。';
+    }} else if (sess.status === 'pin_submitted') {{
+      msg.className = 'notice info';
+      msg.textContent = '已提交安全验证码，正在向微信官方确认登录…';
+    }} else if (sess.status === 'committing') {{
+      msg.className = 'notice info';
+      msg.textContent = '扫码已确认！正在校验账号隔离并启动您的专属微信边车容器，请稍候…';
+    }} else if (sess.status === 'completed') {{
+      msg.className = 'notice ok';
+      msg.textContent = '微信边车已就绪！现在请打开微信给您的个人助手发送第一条消息验证收发。';
+    }} else if (sess.status === 'cancelled') {{
+      msg.className = 'notice';
+      msg.textContent = sess.error_message || '已取消本次扫码绑定。';
+    }} else {{
+      msg.className = 'notice err';
+      msg.textContent = sess.error_message || '扫码绑定未完成，请返回后重新生成二维码。';
+    }}
+
+    const isTerminal = ['completed', 'expired', 'failed', 'cancelled', 'unavailable'].includes(sess.status);
+    if (isTerminal) {{
+      clearBindSessionUi();
+      $('wxCancelBtn').classList.add('hidden');
+      $('wxBackBtn').classList.remove('hidden');
+      $('wxBackBtn').focus();
+    }} else if (sess.status === 'committing') {{
+      $('wxCancelBtn').classList.add('hidden');
+      $('wxBackBtn').classList.add('hidden');
+    }} else {{
+      $('wxCancelBtn').disabled = false;
+      $('wxCancelBtn').classList.remove('hidden');
+      $('wxBackBtn').classList.add('hidden');
+    }}
+  }}
+
+  async function pollBindOnce() {{
+    if (!activeBindSession || !activeBindSecret || bindMutating || bindPollPendingGen === bindReqGen) return;
+    const reqGen = bindReqGen;
+    bindPollPendingGen = reqGen;
+    const sid = activeBindSession.session_id;
+    const sec = activeBindSecret;
+    try {{
+      const res = await fetch('/pay/api/wechat-bind/sessions/' + encodeURIComponent(sid), {{
+        headers: {{ 'X-Bind-Secret': sec }},
+        cache: 'no-store',
+      }});
+      const data = await res.json();
+      if (reqGen !== bindReqGen) return;
+      if (res.ok && data.ok && data.session) {{
+        renderBindSession(data.session);
+      }} else if ([403, 404, 410].includes(res.status)) {{
+        renderBindSession({{ ...activeBindSession, status: 'unavailable', error_message: '无法查询此会话，请返回后重新验证。' }});
+      }} else {{
+        throw new Error('status unavailable');
+      }}
+    }} catch (_e) {{
+      if (reqGen !== bindReqGen) return;
+      showWxQr('');
+      $('wxPinInput').value = '';
+      $('wxPinBox').classList.add('hidden');
+      $('wxSessionMsg').className = 'notice err';
+      $('wxSessionMsg').textContent = '暂时无法查询扫码进度，正在重试…';
+    }} finally {{
+      if (bindPollPendingGen === reqGen) bindPollPendingGen = -1;
+    }}
+  }}
+
+  function cancelBind(sessionId, secret) {{
+    return fetch('/pay/api/wechat-bind/sessions/' + encodeURIComponent(sessionId) + '/cancel', {{
+      method: 'POST',
+      headers: {{ 'X-Bind-Secret': secret, 'Content-Type': 'application/json' }},
+      body: '{{}}',
+      cache: 'no-store',
+    }});
+  }}
+
+  async function startWechatBind(mode) {{
+    const errEl = mode === 'order' ? $('orderWechatErr') : $('wxTabErr');
+    const btnEl = mode === 'order' ? $('orderWechatStartBtn') : $('wxStartBtn');
+    errEl.classList.add('hidden');
+    errEl.textContent = '';
+
+    const headers = {{ 'Content-Type': 'application/json' }};
+    let body;
+    if (mode === 'order') {{
+      if (!activeOrder || !activeSecret) return;
+      headers['X-Order-Secret'] = activeSecret;
+      body = {{ auth_mode: 'order', order_id: activeOrder.order_id }};
+    }} else {{
+      const tid = ($('wxTenantInput').value || '').trim();
+      let tok = ($('wxTokenInput').value || '').trim();
+      if (/^Bearer\\s+/i.test(tok)) tok = tok.replace(/^Bearer\\s+/i, '').trim();
+      if (!tid || !tok) {{
+        errEl.textContent = '请填写您的租户 ID 和 MCP 令牌';
+        errEl.classList.remove('hidden');
+        return;
+      }}
+      headers['X-Tenant-Token'] = tok;
+      $('wxTokenInput').value = '';
+      body = {{ auth_mode: 'tenant', tenant_id: tid }};
+    }}
+    btnEl.disabled = true;
+    const reqGen = ++bindReqGen;
+    try {{
+      const res = await fetch('/pay/api/wechat-bind/sessions', {{
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        cache: 'no-store',
+      }});
+      const data = await res.json();
+      if (reqGen !== bindReqGen) {{
+        if (res.ok && data.ok && data.session && data.session_secret) {{
+          await cancelBind(data.session.session_id, data.session_secret);
+        }}
+        return;
+      }}
+      if (!res.ok || !data.ok || !data.session) {{
+        throw new Error((data.error && data.error.message) || '生成微信登录二维码失败');
+      }}
+      bindReturnView = mode === 'order' ? 'order' : 'select';
+      activeBindSecret = data.session_secret;
+      renderBindSession(data.session);
+      if (bindPollTimer) clearInterval(bindPollTimer);
+      bindPollTimer = setInterval(pollBindOnce, 2000);
+    }} catch (e) {{
+      if (reqGen !== bindReqGen) return;
+      errEl.textContent = e.message || '发起微信扫码绑定失败';
+      errEl.classList.remove('hidden');
+    }} finally {{
+      if (reqGen === bindReqGen) btnEl.disabled = false;
+    }}
+  }}
+
+  $('orderWechatStartBtn').addEventListener('click', () => startWechatBind('order'));
+  $('wxStartBtn').addEventListener('click', () => startWechatBind('tenant'));
+
+  $('wxPinSubmitBtn').addEventListener('click', async () => {{
+    if (!activeBindSession || !activeBindSecret || bindMutating) return;
+    const pin = ($('wxPinInput').value || '').trim();
+    if (!/^[0-9]{{1,16}}$/.test(pin)) {{
+      $('wxSessionMsg').className = 'notice err';
+      $('wxSessionMsg').textContent = '请输入 1 到 16 位纯数字安全验证码';
+      return;
+    }}
+    const reqGen = ++bindReqGen;
+    bindMutating = true;
+    $('wxPinInput').value = '';
+    $('wxCancelBtn').disabled = true;
+    $('wxPinSubmitBtn').disabled = true;
+    try {{
+      const res = await fetch('/pay/api/wechat-bind/sessions/' + encodeURIComponent(activeBindSession.session_id) + '/pin', {{
+        method: 'POST',
+        headers: {{ 'X-Bind-Secret': activeBindSecret, 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ pin }}),
+        cache: 'no-store',
+      }});
+      const data = await res.json();
+      if (reqGen !== bindReqGen) return;
+      if (!res.ok || !data.ok || !data.session) {{
+        throw new Error((data.error && data.error.message) || '提交验证码失败');
+      }}
+      renderBindSession(data.session);
+    }} catch (e) {{
+      if (reqGen !== bindReqGen) return;
+      $('wxSessionMsg').className = 'notice err';
+      $('wxSessionMsg').textContent = e.message || '提交验证码失败';
+    }} finally {{
+      if (reqGen === bindReqGen) {{
+        bindMutating = false;
+        $('wxCancelBtn').disabled = false;
+        $('wxPinSubmitBtn').disabled = false;
+      }}
+    }}
+  }});
+
+  $('wxCancelBtn').addEventListener('click', async () => {{
+    if (!activeBindSession || !activeBindSecret || bindMutating) return;
+    const reqGen = ++bindReqGen;
+    bindMutating = true;
+    $('wxPinSubmitBtn').disabled = true;
+    $('wxCancelBtn').disabled = true;
+    try {{
+      const res = await cancelBind(activeBindSession.session_id, activeBindSecret);
+      const data = await res.json();
+      if (reqGen !== bindReqGen) return;
+      if (!res.ok || !data.ok) {{
+        throw new Error((data.error && data.error.message) || '取消失败');
+      }}
+      renderBindSession(data.session);
+    }} catch (e) {{
+      if (reqGen !== bindReqGen) return;
+      $('wxSessionMsg').className = 'notice err';
+      $('wxSessionMsg').textContent = e.message || '当前暂不可取消';
+    }} finally {{
+      if (reqGen === bindReqGen) {{
+        bindMutating = false;
+        $('wxCancelBtn').disabled = false;
+        $('wxPinSubmitBtn').disabled = false;
+      }}
+    }}
+  }});
+
+  $('wxBackBtn').addEventListener('click', () => {{
+    clearBindSessionUi();
+    $('wxSessionView').classList.add('hidden');
+    if (bindReturnView === 'order' && activeOrder) {{
+      $('orderView').classList.remove('hidden');
+      $('orderWechatStartBtn').focus();
+    }} else {{
+      $('selectView').classList.remove('hidden');
+      $('wxStartBtn').focus();
+      loadCatalog();
+    }}
+  }});
+
   $('backBtn').addEventListener('click', () => {{
+    clearBindSessionUi();
     if (pollTimer) {{ clearInterval(pollTimer); pollTimer = null; }}
     activeOrder = null;
     activeSecret = '';
@@ -903,11 +1310,14 @@ body {{
     $('payerNoteInput').value = '';
     $('payerNoteInput').disabled = false;
     $('manualPaidBox').classList.add('hidden');
+    $('orderWechatCard').classList.add('hidden');
+    $('wxTokenInput').value = '';
     $('resTenant').textContent = '';
     $('resUrl').textContent = '';
     $('resAuth').textContent = '';
     showQr('');
     $('claimedBox').classList.add('hidden');
+    $('wxSessionView').classList.add('hidden');
     $('orderView').classList.add('hidden');
     $('selectView').classList.remove('hidden');
     loadCatalog();
@@ -1531,6 +1941,97 @@ class PayPortalApp:
         )
         return 200, res
 
+    def handle_wechat_bind_create(
+        self,
+        client_ip: str,
+        payload: dict[str, Any],
+        *,
+        order_secret: str = '',
+        tenant_token: str = '',
+    ) -> tuple[int, dict[str, Any]]:
+        if not self._limiter.allow('wechat_bind_create', client_ip, limit=18, window_s=600.0):
+            return 429, {'error': {'code': 'rate_limit_exceeded', 'message': '请求过于频繁，请稍后再试'}}
+        if not isinstance(payload, dict):
+            return 400, {'error': {'code': 'invalid_request', 'message': '请求体必须为 JSON 对象'}}
+        mode = str(payload.get('auth_mode') or '').strip()
+        if mode == 'order':
+            extra = set(payload) - {'auth_mode', 'order_id'}
+            if extra:
+                return 400, {'error': {'code': 'invalid_request', 'message': '请求包含不支持的字段'}}
+            if tenant_token or not order_secret:
+                return 400, {'error': {'code': 'invalid_auth_headers', 'message': '订单认证仅允许携带 X-Order-Secret 请求头'}}
+            session, secret = self.store.create_wechat_bind_session(
+                auth_mode='order',
+                order_id=str(payload.get('order_id') or ''),
+                order_secret=order_secret,
+                client_ip=client_ip,
+            )
+        elif mode == 'tenant':
+            extra = set(payload) - {'auth_mode', 'tenant_id'}
+            if extra:
+                return 400, {'error': {'code': 'invalid_request', 'message': '请求包含不支持的字段'}}
+            if order_secret or not tenant_token:
+                return 400, {'error': {'code': 'invalid_auth_headers', 'message': '租户认证仅允许携带 X-Tenant-Token 请求头'}}
+            session, secret = self.store.create_wechat_bind_session(
+                auth_mode='tenant',
+                tenant_id=str(payload.get('tenant_id') or ''),
+                tenant_token=tenant_token,
+                client_ip=client_ip,
+            )
+        else:
+            return 400, {'error': {'code': 'invalid_auth_mode', 'message': '认证方式无效（仅支持 order / tenant）'}}
+        return 201, {
+            'ok': True,
+            'session': session,
+            'session_secret': secret,
+        }
+
+    def handle_wechat_bind_get(
+        self,
+        client_ip: str,
+        session_id: str,
+        bind_secret: str,
+    ) -> tuple[int, dict[str, Any]]:
+        if not self._limiter.allow('wechat_bind_poll', client_ip, limit=120, window_s=60.0):
+            return 429, {'error': {'code': 'rate_limit_exceeded', 'message': '轮询过于频繁，请稍后再试'}}
+        session = self.store.get_wechat_bind_session(session_id, bind_secret=bind_secret)
+        return 200, {'ok': True, 'session': session}
+
+    def handle_wechat_bind_pin(
+        self,
+        client_ip: str,
+        session_id: str,
+        bind_secret: str,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        if not self._limiter.allow('wechat_bind_pin', client_ip, limit=12, window_s=600.0):
+            return 429, {'error': {'code': 'rate_limit_exceeded', 'message': '提交验证码过于频繁，请稍后再试'}}
+        if not isinstance(payload, dict):
+            return 400, {'error': {'code': 'invalid_request', 'message': '请求体必须为 JSON 对象'}}
+        extra = set(payload) - {'pin'}
+        if extra or 'pin' not in payload:
+            return 400, {'error': {'code': 'invalid_request', 'message': '验证码请求仅支持 pin 字段'}}
+        session = self.store.submit_wechat_bind_pin(
+            session_id,
+            bind_secret=bind_secret,
+            pin=payload.get('pin'),
+        )
+        return 200, {'ok': True, 'session': session}
+
+    def handle_wechat_bind_cancel(
+        self,
+        client_ip: str,
+        session_id: str,
+        bind_secret: str,
+        payload: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        if not self._limiter.allow('wechat_bind_cancel', client_ip, limit=20, window_s=600.0):
+            return 429, {'error': {'code': 'rate_limit_exceeded', 'message': '操作过于频繁，请稍后再试'}}
+        if not isinstance(payload, dict) or payload:
+            return 400, {'error': {'code': 'invalid_request', 'message': '取消请求不需要额外字段'}}
+        session = self.store.cancel_wechat_bind_session(session_id, bind_secret=bind_secret)
+        return 200, {'ok': True, 'session': session}
+
     def handle_alipay_notify(self, client_ip: str, raw_body: bytes) -> tuple[int, bytes]:
         """Verify RSA2 notify, commit confirmation atomically, and return plain-text `success` ONLY after commit."""
         if not self._limiter.allow('notify', client_ip, limit=180, window_s=60.0):
@@ -1584,9 +2085,12 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('X-Frame-Options', 'DENY')
         self.send_header('Content-Security-Policy', csp)
-        # Apply to early HTTP errors as well as successful review responses.
+        # Apply to early HTTP errors as well as successful review and WeChat bind responses.
         path = getattr(self, 'path', '').partition('?')[0]
-        if path in ('/pay/review', '/pay/api/review') or path.startswith(('/pay/review/', '/pay/api/review/')):
+        if (
+            path in ('/pay/review', '/pay/api/review', '/pay/api/wechat-bind')
+            or path.startswith(('/pay/review/', '/pay/api/review/', '/pay/api/wechat-bind/'))
+        ):
             self.send_header('X-Robots-Tag', 'noindex, nofollow')
 
     def _send_json(self, status: int, body: dict[str, Any]) -> None:
@@ -1647,6 +2151,7 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
                 raw_path in ('/health', '/pay', '/pay/', '/pay/api/catalog', '/pay/review', '/pay/review/')
                 or ORDER_STATUS_PATH_RE.fullmatch(raw_path) is not None
                 or REVIEW_PAGE_PATH_RE.fullmatch(raw_path) is not None
+                or WECHAT_BIND_SESSION_PATH_RE.fullmatch(raw_path) is not None
             )
             if not allowed:
                 self._send_json(404, {'error': {'code': 'not_found', 'message': '接口不存在'}})
@@ -1659,9 +2164,12 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
                     '/pay/api/review/inspect',
                     '/pay/api/review/approve',
                     '/pay/api/review/cancel',
+                    '/pay/api/wechat-bind/sessions',
                 )
                 or ORDER_CLAIM_PATH_RE.fullmatch(raw_path) is not None
                 or ORDER_NOTIFY_PAID_PATH_RE.fullmatch(raw_path) is not None
+                or WECHAT_BIND_PIN_PATH_RE.fullmatch(raw_path) is not None
+                or WECHAT_BIND_CANCEL_PATH_RE.fullmatch(raw_path) is not None
             )
             if not allowed:
                 self._send_json(404, {'error': {'code': 'not_found', 'message': '接口不存在'}})
@@ -1669,6 +2177,17 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
         else:
             self._send_json(405, {'error': {'code': 'method_not_allowed', 'message': '不支持的请求方法'}})
             return False
+        if raw_path.startswith('/pay/api/wechat-bind/'):
+            if urlsplit(self.path).query:
+                self._send_json(400, {'error': {'code': 'query_not_allowed', 'message': '微信绑定接口不允许在 URL 查询参数中传递数据'}})
+                return False
+            allowed_auth = (('X-Order-Secret', 'X-Tenant-Token') if raw_path == '/pay/api/wechat-bind/sessions'
+                            else ('X-Bind-Secret',))
+            auth_headers = ('X-Order-Secret', 'X-Tenant-Token', 'X-Bind-Secret', 'X-Review-Token', 'Authorization')
+            supplied = [name for name in auth_headers for _ in _header_values(self.headers, name)]
+            if len(supplied) > 1 or any(name not in allowed_auth for name in supplied):
+                self._send_json(400, {'error': {'code': 'invalid_header', 'message': '微信绑定接口只接受对应的单一认证请求头'}})
+                return False
         return True
 
     def do_GET(self) -> None:
@@ -1732,6 +2251,19 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
                 status, body = app.handle_get_order(client_ip, m.group(1), secret)
             except PaymentError as exc:
                 self._send_json(exc.status, {'error': {'code': exc.code, 'message': str(exc)}})
+                return
+            self._send_json(status, body)
+            return
+
+        m_wx = WECHAT_BIND_SESSION_PATH_RE.fullmatch(path)
+        if m_wx:
+            bind_secret = self.headers.get('X-Bind-Secret', '').strip()
+            try:
+                status, body = app.handle_wechat_bind_get(client_ip, m_wx.group(1), bind_secret)
+            except (PaymentError, BillingError) as exc:
+                st = getattr(exc, 'status', 400)
+                code = getattr(exc, 'code', 'wechat_bind_error')
+                self._send_json(st, {'error': {'code': code, 'message': str(exc)}})
                 return
             self._send_json(status, body)
             return
@@ -1854,6 +2386,52 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
             except (PaymentError, BillingError) as exc:
                 st = getattr(exc, 'status', 400)
                 code = getattr(exc, 'code', 'review_error')
+                self._send_json(st, {'error': {'code': code, 'message': str(exc)}})
+                return
+            self._send_json(status, body)
+            return
+
+        if path == '/pay/api/wechat-bind/sessions':
+            order_secret = self.headers.get('X-Order-Secret', '').strip()
+            tenant_token = self.headers.get('X-Tenant-Token', '').strip()
+            try:
+                payload = json.loads(raw.decode('utf-8')) if raw else {}
+            except (ValueError, RecursionError):
+                self._send_json(400, {'error': {'code': 'invalid_json', 'message': 'JSON 格式无效'}})
+                return
+            try:
+                status, body = app.handle_wechat_bind_create(
+                    client_ip,
+                    payload,
+                    order_secret=order_secret or '',
+                    tenant_token=tenant_token or '',
+                )
+            except (PaymentError, BillingError) as exc:
+                st = getattr(exc, 'status', 400)
+                code = getattr(exc, 'code', 'wechat_bind_error')
+                self._send_json(st, {'error': {'code': code, 'message': str(exc)}})
+                return
+            self._send_json(status, body)
+            return
+
+        m_wx_pin = WECHAT_BIND_PIN_PATH_RE.fullmatch(path)
+        m_wx_cancel = WECHAT_BIND_CANCEL_PATH_RE.fullmatch(path) if m_wx_pin is None else None
+        if m_wx_pin or m_wx_cancel:
+            bind_secret = self.headers.get('X-Bind-Secret', '').strip()
+            try:
+                payload = json.loads(raw.decode('utf-8')) if raw else {}
+            except (ValueError, RecursionError):
+                self._send_json(400, {'error': {'code': 'invalid_json', 'message': 'JSON 格式无效'}})
+                return
+            try:
+                if m_wx_pin is not None:
+                    status, body = app.handle_wechat_bind_pin(client_ip, m_wx_pin.group(1), bind_secret, payload)
+                else:
+                    assert m_wx_cancel is not None
+                    status, body = app.handle_wechat_bind_cancel(client_ip, m_wx_cancel.group(1), bind_secret, payload)
+            except (PaymentError, BillingError) as exc:
+                st = getattr(exc, 'status', 400)
+                code = getattr(exc, 'code', 'wechat_bind_error')
                 self._send_json(st, {'error': {'code': code, 'message': str(exc)}})
                 return
             self._send_json(status, body)

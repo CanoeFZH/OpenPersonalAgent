@@ -36,6 +36,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -69,6 +70,12 @@ WECHAT_SIDECAR_PIDS_LIMIT = 64
 WECHAT_STATE_MAX_BYTES = 32 * 1024 * 1024
 WECHAT_LOGIN_DEFAULT_TIMEOUT_S = 480
 WECHAT_LOGIN_CHALLENGE_ID_RE = re.compile(r'^[0-9a-f]{16,32}$')
+WECHAT_BIND_DEFAULT_TIMEOUT_S = 240
+WECHAT_BIND_MAX_WORKERS = 2
+WECHAT_BIND_SESSION_ID_RE = re.compile(r'^wb[0-9a-f]{24}$')
+WECHAT_BIND_PIN_RE = re.compile(r'^[0-9]{1,16}$')
+WECHAT_BIND_COMMIT_INTENT_NAME = '.wechat-commit-intent.json'
+WECHAT_BIND_HELPER_LABEL_ROLE = 'wechat-bind-helper'
 INSTANCE_ID_RE = re.compile(r'^[0-9a-f]{16,64}$')
 WECHAT_HOST_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$')
 
@@ -755,56 +762,10 @@ def _read_wechat_account(
     expected_uid: int | None = None,
 ) -> dict[str, str] | None:
     """Strictly parse `wechat/state.json` account identity; fail closed on corruption/symlink/bad permissions."""
-    if os.path.lexists(wechat_dir) and wechat_dir.is_symlink():
-        raise TenantError(f'{label} 微信目录不能是符号链接：{wechat_dir}')
-    if not wechat_dir.exists():
-        if required:
-            raise TenantError(f'{label} 缺少微信状态目录：{wechat_dir}')
-        return None
-    if not wechat_dir.is_dir():
-        raise TenantError(f'{label} 微信路径不是普通目录：{wechat_dir}')
-    state_path = wechat_dir / 'state.json'
-    if not os.path.lexists(state_path):
-        if required:
-            raise TenantError(f'{label} 缺少微信状态文件：{state_path}')
-        return None
-    if state_path.is_symlink():
-        raise TenantError(f'{label} 微信状态文件不能是符号链接：{state_path}')
-    if expected_uid is not None:
-        st = os.lstat(state_path)
-        if st.st_uid != expected_uid:
-            raise TenantError(f'{label} 微信状态文件属主异常（期望 UID {expected_uid}，实际 {st.st_uid}）')
-    raw = read_regular_file_bounded(
-        state_path,
-        max_bytes=WECHAT_STATE_MAX_BYTES,
-        label=f'{label} state.json',
-        mode=0o600 if strict_mode else None,
+    snapshot = _read_wechat_state_snapshot(
+        wechat_dir, label=label, required=required, strict_mode=strict_mode, expected_uid=expected_uid,
     )
-    doc = parse_strict_json(raw, f'{label} state.json')
-    if not isinstance(doc, dict) or doc.get('version') != 1:
-        raise TenantError(f'{label} 微信状态文件版本或结构无效')
-    account = doc.get('account')
-    if account is None or account == {}:
-        if required:
-            raise TenantError(f'{label} 尚未完成微信账号绑定')
-        return None
-    if not isinstance(account, dict):
-        raise TenantError(f'{label} 微信 account 字段格式无效')
-    parsed: dict[str, str] = {}
-    for field in ('owner_id', 'bot_id', 'bot_token'):
-        val = account.get(field)
-        if not isinstance(val, str) or not val.strip() or len(val) > 512 or any(ord(c) < 32 or ord(c) == 127 for c in val):
-            raise TenantError(f'{label} 微信账号缺少有效的 {field}')
-        parsed[field] = val.strip()
-    baseurl = account.get('baseurl')
-    if baseurl is None:
-        baseurl = doc.get('baseurl')
-    if baseurl is not None and baseurl != '':
-        parsed['baseurl'] = _validate_wechat_api_origin(baseurl, label)
-    parsed['owner_id_hash'] = sha256_text(parsed['owner_id'])
-    parsed['bot_id_hash'] = sha256_text(parsed['bot_id'])
-    parsed['bot_token_hash'] = sha256_text(parsed['bot_token'])
-    return parsed
+    return snapshot[1] if snapshot is not None else None
 
 
 def _collect_all_wechat_identities(
@@ -867,7 +828,7 @@ def _collect_all_wechat_identities(
             if owner_db_sender:
                 owner_hashes.add(sha256_text(owner_db_sender))
                 owner_checked = True
-            elif owner_rt.is_dir():
+            elif (owner_rt / 'state.sqlite3').is_file() or (owner_rt / 'admin.token').is_file():
                 owner_checked = True
 
     return owner_hashes, bot_hashes, token_hashes, owner_checked
@@ -1000,6 +961,9 @@ def _validate_registry_doc(doc: Any) -> dict[str, Any]:
         wechat_enabled = entry.get('wechat_enabled', False)
         if type(wechat_enabled) is not bool:
             raise TenantError(f'租户 {tid} wechat_enabled 必须为布尔值')
+        wechat_disabled_by_admin = entry.get('wechat_disabled_by_admin', False)
+        if type(wechat_disabled_by_admin) is not bool:
+            raise TenantError(f'租户 {tid} wechat_disabled_by_admin 必须为布尔值')
         wechat_revision = entry.get('wechat_revision', 0)
         if type(wechat_revision) is not int or wechat_revision < 0:
             raise TenantError(f'租户 {tid} wechat_revision 无效')
@@ -1026,6 +990,9 @@ def _validate_registry_doc(doc: Any) -> dict[str, Any]:
         revoked = entry.get('revoked_token_hashes')
         if not isinstance(revoked, list) or any(not isinstance(h, str) or not HEX64_RE.fullmatch(h) for h in revoked):
             raise TenantError(f'租户 {tid} revoked_token_hashes 格式无效')
+        pending_mcp = entry.get('unverified_mcp_hash', '')
+        if not isinstance(pending_mcp, str) or (pending_mcp and not HEX64_RE.fullmatch(pending_mcp)):
+            raise TenantError(f'租户 {tid} unverified_mcp_hash 格式无效')
         billing_mode = entry.get('billing_mode', 'byok')
         if billing_mode not in ('byok', 'managed'):
             raise TenantError(f'租户 {tid} billing_mode 无效：{billing_mode!r}')
@@ -1053,6 +1020,7 @@ def _validate_registry_doc(doc: Any) -> dict[str, Any]:
             'proactive_scheduler': sched,
             'model_revision': model_revision,
             'wechat_enabled': wechat_enabled,
+            'wechat_disabled_by_admin': wechat_disabled_by_admin,
             'wechat_revision': wechat_revision,
             'wechat_owner_id_hash': w_owner,
             'wechat_bot_id_hash': w_bot,
@@ -1064,6 +1032,7 @@ def _validate_registry_doc(doc: Any) -> dict[str, Any]:
             'allow_admin_access': allow_admin,
             'max_concurrency': max_conc,
             'revoked_token_hashes': sorted(set(revoked)),
+            'unverified_mcp_hash': pending_mcp,
         }
     billing_raw = doc.get('billing')
     billing_val: dict[str, Any] = {}
@@ -1109,6 +1078,9 @@ def _validate_registry_doc(doc: Any) -> dict[str, Any]:
             pay_rev = billing_raw.get('pay_revision', 0)
             if type(pay_rev) is not int or pay_rev < 0:
                 raise TenantError('registry.json billing.pay_revision 无效')
+            auth_sync_seq = billing_raw.get('auth_sync_seq', 0)
+            if type(auth_sync_seq) is not int or auth_sync_seq < 0:
+                raise TenantError('registry.json billing.auth_sync_seq 无效')
             billing_val = {
                 'enabled': b_enabled,
                 'image': b_image,
@@ -1123,6 +1095,7 @@ def _validate_registry_doc(doc: Any) -> dict[str, Any]:
                 'pay_max_active_tenants': pay_max,
                 'pay_ingress_subnet': pay_subnet,
                 'pay_revision': pay_rev,
+                'auth_sync_seq': auth_sync_seq,
             }
     out_doc: dict[str, Any] = {'version': 1, 'tenants': validated, 'retired_token_hashes': retired}
     if billing_val:
@@ -1309,13 +1282,26 @@ def _run_cmd(cmd: list[str], *, check: bool = True, input_text: str | None = Non
     return proc
 
 
-def _run_cmd_sanitized(cmd: list[str], *, label: str, timeout: float = 60.0) -> subprocess.CompletedProcess:
-    """Run a command whose stdout/stderr may contain QR URLs or tokens; NEVER echo raw output on failure."""
+class _WeChatLoginRejected(TenantError):
+    """Definite, sanitized upstream login error returned by the bridge CLI."""
+
+
+def _run_cmd_sanitized(
+    cmd: list[str],
+    *,
+    label: str,
+    timeout: float = 60.0,
+    input_text: str | None = None,
+) -> subprocess.CompletedProcess:
+    """Run a command whose stdout/stderr/stdin may contain QR URLs, PINs, or tokens; NEVER echo raw output on failure."""
     try:
-        proc = _run_cmd(cmd, check=False, timeout=timeout)
+        proc = _run_cmd(cmd, check=False, input_text=input_text, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         raise TenantError(f'{label}超时（>{int(timeout)}s）') from exc
     if proc.returncode != 0:
+        if (proc.returncode == 1 and 'poll' in cmd and '--json-output' in cmd
+                and (proc.stdout or '').strip() == '{"error_code":"login_rejected"}'):
+            raise _WeChatLoginRejected('微信拒绝本次配对，请重新扫码')
         raise TenantError(f'{label}失败（exit={proc.returncode}）')
     return proc
 
@@ -2706,8 +2692,12 @@ def upgrade_tenant(
 def disable_tenant_wechat(
     tenants_root: Path,
     tenant_id: str,
+    *,
+    block_self_serve: bool = True,
+    offline: bool = False,
+    docker_bin: str = 'docker',
 ) -> dict[str, Any]:
-    """Disable tenant WeChat in registry and revoke bridge.token; running sidecar stops on next apply."""
+    """Disable tenant WeChat in registry, revoke bridge.token & self-serve bind auth; sidecar stops on next apply."""
     tid = validate_tenant_id(tenant_id)
     with tenants_lock(tenants_root) as root:
         reg = load_registry(root)
@@ -2716,6 +2706,14 @@ def disable_tenant_wechat(
         entry = reg['tenants'][tid]
         rdir = tenant_runtime_dir(root, tid)
         verify_sqlite_tenant_marker(rdir / 'state.sqlite3', tid)
+        if entry.get('billing_mode') == 'managed' or entry.get('provision_order_id'):
+            _billing_wechat_revoke(
+                root, reg, tid,
+                disable_by_admin=bool(block_self_serve),
+                reason='wechat_disabled',
+                offline=offline,
+                docker_bin=docker_bin,
+            )
         bpath = rdir / 'bridge.token'
         revoked = False
         if os.path.lexists(bpath):
@@ -2726,6 +2724,7 @@ def disable_tenant_wechat(
             revoked = True
         was_enabled = bool(entry.get('wechat_enabled'))
         entry['wechat_enabled'] = False
+        entry['wechat_disabled_by_admin'] = bool(block_self_serve)
         entry['wechat_revision'] = int(entry.get('wechat_revision') or 0) + 1
         entry['updated_at'] = utc_now_iso()
         save_registry(root, reg)
@@ -2734,6 +2733,7 @@ def disable_tenant_wechat(
             'tenant_id': tid,
             'was_enabled': was_enabled,
             'wechat_enabled': False,
+            'wechat_disabled_by_admin': bool(block_self_serve),
             'bridge_token_revoked': revoked,
             'apply_required': True,
             'message': '已停用租户微信登记并吊销 bridge.token；待执行 apply 后才会停止并移除当前运行的边车容器',
@@ -2742,8 +2742,11 @@ def disable_tenant_wechat(
 
 def _probe_backend_wechat_support(backend_cid: str, *, tenant_id: str, docker_bin: str) -> None:
     probe_py = (
-        'import bridge.wechat_bridge as wb, server.tenant_boundary as tb, sys; '
-        'ok = hasattr(tb, "resolve_tenant_wechat_env") and hasattr(wb, "TENANT_MEDIA_NOTICE"); '
+        'import bridge.wechat_bridge as wb, inspect, server.tenant_boundary as tb, sys; '
+        'sig = inspect.signature(wb.Bridge.poll_login); '
+        'ok = (hasattr(tb, "resolve_tenant_wechat_env") and hasattr(wb, "TENANT_MEDIA_NOTICE") '
+        'and hasattr(wb.Bridge, "VALID_LOGIN_STATUSES") and "allow_unseeded_binded_redirect" in sig.parameters '
+        'and "--pin-stdin" in inspect.getsource(wb.main)); '
         'sys.exit(0 if ok else 1)'
     )
     proc = _run_cmd(
@@ -2753,23 +2756,100 @@ def _probe_backend_wechat_support(backend_cid: str, *, tenant_id: str, docker_bi
     )
     if proc.returncode != 0:
         raise TenantError(
-            f'租户 {tenant_id} 当前运行镜像不支持独立微信边车协议，请先执行 upgrade {tenant_id} 并 apply 升级后再扫码'
+            f'租户 {tenant_id} 当前运行镜像不支持新版独立微信边车与安全扫码协议（--pin-stdin），请先执行 upgrade {tenant_id} 并 apply 升级后再扫码'
         )
 
 
-def _cleanup_expired_login_stages(tenant_dir: Path, *, now_epoch: float | None = None) -> None:
+def _cleanup_wechat_bind_helper_containers(
+    *,
+    tenant_id: str | None = None,
+    session_id: str | None = None,
+    challenge_id: str | None = None,
+    exclude_session_ids: set[str] | None = None,
+    exclude_lease_gen: int | None = None,
+    require_confirmation: bool = False,
+    docker_bin: str = 'docker',
+) -> int:
+    """Verify and forcefully remove orphaned ephemeral wechat-bind-helper containers before stage cleanup."""
+    cmd = _docker_cmd(docker_bin) + [
+        'ps', '-aq',
+        '--filter', 'label=pa.managed_by=pa-tenants',
+        '--filter', f'label=pa.tenant_role={WECHAT_BIND_HELPER_LABEL_ROLE}',
+    ]
+    if tenant_id:
+        cmd.extend(['--filter', f'label=pa.tenant_id={validate_tenant_id(tenant_id)}'])
+    if session_id:
+        cmd.extend(['--filter', f'label=pa.bind_session_id={session_id}'])
+    if challenge_id:
+        cmd.extend(['--filter', f'label=pa.bind_challenge_id={challenge_id}'])
+    try:
+        proc = _run_cmd(cmd, check=False, timeout=15.0)
+    except (TenantError, OSError, subprocess.TimeoutExpired) as exc:
+        if require_confirmation:
+            raise TenantError('无法核实扫码临时容器状态，保留私有暂存目录以待重试') from exc
+        return 0
+    if proc.returncode != 0:
+        if require_confirmation:
+            raise TenantError('无法核实扫码临时容器状态，保留私有暂存目录以待重试')
+        return 0
+    removed = 0
+    for raw_cid in proc.stdout.splitlines():
+        cid = raw_cid.strip()
+        if not cid:
+            continue
+        info = _inspect_resource('container', cid, docker_bin=docker_bin)
+        if info is None:
+            continue
+        labels = (info.get('Config') or {}).get('Labels') or {}
+        if (
+            labels.get('pa.managed_by') != 'pa-tenants'
+            or labels.get('pa.tenant_role') != WECHAT_BIND_HELPER_LABEL_ROLE
+        ):
+            continue
+        if tenant_id and labels.get('pa.tenant_id') != tenant_id:
+            continue
+        if session_id and labels.get('pa.bind_session_id') != session_id:
+            continue
+        if challenge_id and labels.get('pa.bind_challenge_id') != challenge_id:
+            continue
+        if exclude_session_ids and labels.get('pa.bind_session_id') in exclude_session_ids:
+            continue
+        if exclude_lease_gen is not None and labels.get('pa.bind_lease_gen') == str(exclude_lease_gen):
+            continue
+        full_cid = str(info.get('Id') or '')
+        target = full_cid if HEX64_RE.fullmatch(full_cid) else cid
+        rm_proc = _run_cmd(_docker_cmd(docker_bin) + ['rm', '-f', target], check=False, timeout=20.0)
+        if rm_proc.returncode == 0:
+            removed += 1
+        elif require_confirmation and _inspect_resource('container', target, docker_bin=docker_bin) is not None:
+            raise TenantError('无法回收扫码临时容器，稍后重试')
+    return removed
+
+
+def _cleanup_expired_login_stages(
+    tenant_dir: Path,
+    *,
+    now_epoch: float | None = None,
+    active_challenges: set[str] | None = None,
+    docker_bin: str | None = None,
+) -> None:
     now_ts = time.time() if now_epoch is None else now_epoch
     if not tenant_dir.is_dir():
         return
     for child in tenant_dir.iterdir():
         if not child.name.startswith('.wechat-login-') or child.is_symlink() or not child.is_dir():
             continue
+        cid_suffix = child.name.removeprefix('.wechat-login-')
+        if active_challenges and cid_suffix in active_challenges:
+            continue
         meta_path = child / '.challenge.json'
         expired = False
+        if not WECHAT_LOGIN_CHALLENGE_ID_RE.fullmatch(cid_suffix):
+            continue
         if meta_path.is_file() and not meta_path.is_symlink():
             try:
                 meta = parse_strict_json(read_regular_file_bounded(meta_path, max_bytes=4096, label='challenge'), 'challenge')
-                exp = meta.get('expires_at_epoch')
+                exp = meta.get('expires_at_epoch') if isinstance(meta, dict) else None
                 if isinstance(exp, (int, float)) and now_ts > float(exp) + 120:
                     expired = True
             except TenantError:
@@ -2781,6 +2861,10 @@ def _cleanup_expired_login_stages(tenant_dir: Path, *, now_epoch: float | None =
             except OSError:
                 pass
         if expired:
+            if docker_bin:
+                _cleanup_wechat_bind_helper_containers(
+                    tenant_id=tenant_dir.name, challenge_id=cid_suffix, docker_bin=docker_bin, require_confirmation=True,
+                )
             shutil.rmtree(child, ignore_errors=True)
 
 
@@ -2795,9 +2879,15 @@ def _run_ephemeral_wechat_bridge(
     docker_bin: str,
     timeout: float,
     label: str,
+    input_text: str | None = None,
+    extra_labels: dict[str, str] | None = None,
+    container_name: str | None = None,
 ) -> dict[str, Any]:
-    cmd = _docker_cmd(docker_bin) + [
-        'run', '--rm', '--pull=never',
+    cmd = _docker_cmd(docker_bin) + ['run', '--rm']
+    if input_text is not None:
+        cmd.append('-i')
+    cmd.extend([
+        '--pull=never',
         '--network', f'container:{backend_cid}',
         '--read-only',
         '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777',
@@ -2808,6 +2898,21 @@ def _run_ephemeral_wechat_bridge(
         '--memory-swap', f'{WECHAT_SIDECAR_MEMSWAP_MB}m',
         '--cpus', WECHAT_SIDECAR_CPUS,
         '--pids-limit', str(WECHAT_SIDECAR_PIDS_LIMIT),
+        '--label', 'pa.managed_by=pa-tenants',
+        '--label', f'pa.tenant_role={WECHAT_BIND_HELPER_LABEL_ROLE}',
+    ])
+    challenge = (extra_labels or {}).get('pa.bind_challenge_id', '')
+    if not container_name and WECHAT_LOGIN_CHALLENGE_ID_RE.fullmatch(challenge):
+        # A timeout can kill the Docker client while its helper is still exiting.
+        # Docker enforces one live container per challenge across retries.
+        container_name = 'pa-wx-login-' + challenge
+    if container_name:
+        validate_docker_name(container_name, '微信扫码临时容器名')
+        cmd.extend(['--name', container_name])
+    if extra_labels:
+        for k in sorted(extra_labels):
+            cmd.extend(['--label', f'{k}={extra_labels[k]}'])
+    cmd.extend([
         '-e', 'PA_TENANT_MODE=1',
         '-e', 'OPA_TENANT_MODE=1',
         '-e', 'PYTHONUNBUFFERED=1',
@@ -2817,8 +2922,16 @@ def _run_ephemeral_wechat_bridge(
         '--tenant-mode',
         '--state-dir', '/data/wechat',
         *bridge_args,
-    ]
-    proc = _run_cmd_sanitized(cmd, label=label, timeout=timeout)
+    ])
+    try:
+        proc = _run_cmd_sanitized(cmd, label=label, timeout=timeout, input_text=input_text)
+    except TenantError as exc:
+        if isinstance(exc.__cause__, subprocess.TimeoutExpired) and challenge and extra_labels:
+            _cleanup_wechat_bind_helper_containers(
+                tenant_id=extra_labels['pa.tenant_id'], session_id=extra_labels.get('pa.bind_session_id'),
+                challenge_id=challenge, docker_bin=docker_bin, require_confirmation=True,
+            )
+        raise
     raw = (proc.stdout or '').encode('utf-8')
     if len(raw) > 64 * 1024:
         raise TenantError(f'{label}输出超过安全大小上限')
@@ -2830,6 +2943,278 @@ def _run_ephemeral_wechat_bridge(
     if not isinstance(doc, dict):
         raise TenantError(f'{label}返回结构无效')
     return doc
+
+
+def _read_wechat_state_snapshot(
+    wechat_dir: Path,
+    *,
+    label: str,
+    required: bool = True,
+    strict_mode: bool = True,
+    expected_uid: int | None = None,
+) -> tuple[dict[str, Any], dict[str, str]] | None:
+    """Read & validate `state.json` ONCE so validation and commit operate on the exact same snapshot."""
+    if os.path.lexists(wechat_dir) and wechat_dir.is_symlink():
+        raise TenantError(f'{label} 微信目录不能是符号链接：{wechat_dir}')
+    if not wechat_dir.exists():
+        if required:
+            raise TenantError(f'{label} 缺少微信状态目录：{wechat_dir}')
+        return None
+    if not wechat_dir.is_dir():
+        raise TenantError(f'{label} 微信路径不是普通目录：{wechat_dir}')
+    state_path = wechat_dir / 'state.json'
+    if not os.path.lexists(state_path):
+        if required:
+            raise TenantError(f'{label} 缺少微信状态文件：{state_path}')
+        return None
+    if state_path.is_symlink():
+        raise TenantError(f'{label} 微信状态文件不能是符号链接：{state_path}')
+    if expected_uid is not None:
+        st = os.lstat(state_path)
+        if st.st_uid != expected_uid:
+            raise TenantError(f'{label} 微信状态文件属主异常（期望 UID {expected_uid}，实际 {st.st_uid}）')
+    raw = read_regular_file_bounded(
+        state_path,
+        max_bytes=WECHAT_STATE_MAX_BYTES,
+        label=f'{label} state.json',
+        mode=0o600 if strict_mode else None,
+    )
+    doc = parse_strict_json(raw, f'{label} state.json')
+    if not isinstance(doc, dict) or doc.get('version') != 1:
+        raise TenantError(f'{label} 微信状态文件版本或结构无效')
+    account = doc.get('account')
+    if account is None or account == {}:
+        if required:
+            raise TenantError(f'{label} 尚未完成微信账号绑定')
+        return None
+    if not isinstance(account, dict):
+        raise TenantError(f'{label} 微信 account 字段格式无效')
+    parsed: dict[str, str] = {}
+    for field in ('owner_id', 'bot_id', 'bot_token'):
+        val = account.get(field)
+        if not isinstance(val, str) or not val.strip() or len(val) > 512 or any(ord(c) < 32 or ord(c) == 127 for c in val):
+            raise TenantError(f'{label} 微信账号缺少有效的 {field}')
+        parsed[field] = val.strip()
+    baseurl = account.get('baseurl')
+    if baseurl is None:
+        baseurl = doc.get('baseurl')
+    if baseurl is not None and baseurl != '':
+        parsed['baseurl'] = _validate_wechat_api_origin(baseurl, label)
+    parsed['owner_id_hash'] = sha256_text(parsed['owner_id'])
+    parsed['bot_id_hash'] = sha256_text(parsed['bot_id'])
+    parsed['bot_token_hash'] = sha256_text(parsed['bot_token'])
+    return doc, parsed
+
+
+def _stop_verified_tenant_wechat_sidecar(
+    tenant_id: str,
+    *,
+    wdir: Path,
+    docker_bin: str = 'docker',
+) -> bool:
+    """Stop and remove ONLY the verified target tenant's running WeChat sidecar before mutating state.json."""
+    tid = validate_tenant_id(tenant_id)
+    wname = tenant_wechat_container_name(tid)
+    info = _inspect_resource('container', wname, docker_bin=docker_bin)
+    if info is None:
+        return False
+    labels = (info.get('Config') or {}).get('Labels') or {}
+    if (
+        labels.get('pa.managed_by') != 'pa-tenants'
+        or labels.get('pa.tenant_role') != 'wechat'
+        or labels.get('pa.tenant_id') != tid
+    ):
+        raise TenantError(f'拒绝停止非目标租户归属的微信边车容器：{wname}')
+    mounts = info.get('Mounts') or []
+    w_mount = next((m for m in mounts if isinstance(m, dict) and m.get('Destination') == '/data/wechat'), None)
+    if w_mount is None or str(w_mount.get('Source') or '') != str(wdir.resolve()):
+        raise TenantError(f'运行中的微信边车容器挂载目录与租户 {tid} 不匹配，拒绝停止')
+    _cleanup_owned_container(wname, docker_bin=docker_bin)
+    return True
+
+
+@contextmanager
+def _wechat_state_lock(wechat_dir: Path, *, uid: int, gid: int):
+    """Acquire bridge.lock (fcntl.LOCK_EX) on the tenant's wechat dir to serialize writes against any bridge process."""
+    lock_path = wechat_dir / 'bridge.lock'
+    if os.path.lexists(lock_path) and lock_path.is_symlink():
+        raise TenantError(f'拒绝使用符号链接锁文件：{lock_path}')
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        lock_stat = os.fstat(fd)
+        if not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_nlink != 1:
+            raise TenantError('微信状态锁必须是独立普通文件')
+        if os.geteuid() == 0:
+            os.fchown(fd, uid, gid)
+        os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise TenantError('微信状态锁正被其他进程持有，请稍后重试') from exc
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _commit_wechat_binding_locked(
+    root: Path,
+    reg: dict[str, Any],
+    tid: str,
+    *,
+    expected_instance_id: str,
+    expected_wechat_revision: int,
+    confirmed_status: str,
+    stage_dir: Path,
+    eff_owner_state_dir: Path | None,
+    require_owner_check: bool = False,
+    clear_admin_block: bool = False,
+    docker_bin: str = 'docker',
+    before_disk_mutate_fn: Any = None,
+    after_state_write_fn: Any = None,
+) -> dict[str, Any]:
+    """Validate identity/collisions on a single staged snapshot, stop old sidecar, merge under bridge.lock & save registry."""
+    if tid not in reg['tenants']:
+        raise TenantError(f'扫码等待期间租户 {tid} 已被删除，已废弃本次登录结果')
+    entry = reg['tenants'][tid]
+    if entry['status'] != 'active':
+        raise TenantError(f'扫码等待期间租户 {tid} 状态已变更为 {entry["status"]}，已废弃本次登录结果')
+    if entry.get('instance_id') != expected_instance_id:
+        raise TenantError(f'扫码等待期间租户 {tid} 已被重建（代次不一致），已废弃本次登录结果')
+    if entry['wechat_revision'] != expected_wechat_revision:
+        raise TenantError('扫码等待期间微信配置已变更，已废弃本次登录结果')
+
+    rdir = tenant_runtime_dir(root, tid)
+    wdir = tenant_wechat_dir(root, tid)
+    verify_sqlite_tenant_marker(rdir / 'state.sqlite3', tid)
+    expected_uid = entry['uid'] if os.geteuid() == 0 else None
+
+    if confirmed_status == 'binded_redirect':
+        existing_snap = _read_wechat_state_snapshot(
+            wdir, label=f'租户 {tid}', required=True, strict_mode=True, expected_uid=expected_uid,
+        )
+        assert existing_snap is not None
+        _, acct = existing_snap
+        if (
+            acct['owner_id_hash'] != entry.get('wechat_owner_id_hash')
+            or acct['bot_id_hash'] != entry.get('wechat_bot_id_hash')
+            or acct['bot_token_hash'] != entry.get('wechat_bot_token_hash')
+        ):
+            raise TenantError(f'微信返回 binded_redirect，但租户 {tid} 本地不存在已验证的同一绑定，已拒绝')
+        validated_account: dict[str, str] | None = None
+    else:
+        staged_snap = _read_wechat_state_snapshot(
+            stage_dir, label=f'租户 {tid} 扫码暂存', required=True, strict_mode=True, expected_uid=expected_uid,
+        )
+        assert staged_snap is not None
+        _, acct = staged_snap
+        validated_account = {
+            'owner_id': acct['owner_id'],
+            'bot_id': acct['bot_id'],
+            'bot_token': acct['bot_token'],
+        }
+        if 'baseurl' in acct:
+            validated_account['baseurl'] = acct['baseurl']
+
+    # 1. Cross-account collision check FIRST (owner + all active/suspended/disabled/unpurged peers).
+    owner_h, bot_h, tok_h, owner_wechat_checked = _collect_all_wechat_identities(
+        root, reg, exclude_tenant=tid, owner_state_dir=eff_owner_state_dir,
+    )
+    if require_owner_check and not owner_wechat_checked:
+        raise TenantError('未配置可核实的主实例状态目录，无法执行主实例微信防碰撞校验，已拒绝提交')
+    _assert_no_wechat_collision(acct, owner_h, bot_h, tok_h, tenant_id=tid)
+
+    # 2. Strict identity immutability for this tenant (registered owner/bot, DB wechat_sender & on-disk state.json).
+    reg_owner_h = str(entry.get('wechat_owner_id_hash') or '')
+    reg_bot_h = str(entry.get('wechat_bot_id_hash') or '')
+    if (reg_owner_h and reg_owner_h != acct['owner_id_hash']) or (reg_bot_h and reg_bot_h != acct['bot_id_hash']):
+        raise TenantError(f'扫码微信账号与租户 {tid} 已登记的微信身份（owner/bot）不一致，已拒绝替换并保留原绑定')
+
+    db_sender = _read_db_wechat_sender(rdir / 'state.sqlite3')
+    if db_sender and sha256_text(db_sender) != acct['owner_id_hash']:
+        raise TenantError(f'扫码微信账号与租户 {tid} 数据库已绑定的 wechat_sender 不一致，已拒绝并保留原状态')
+
+    if os.path.lexists(wdir / 'state.json'):
+        prev_snap = _read_wechat_state_snapshot(
+            wdir, label=f'租户 {tid} 现有状态', required=False, strict_mode=True, expected_uid=expected_uid,
+        )
+        if prev_snap is not None:
+            _, prev_acct = prev_snap
+            if (
+                prev_acct['owner_id_hash'] != acct['owner_id_hash']
+                or prev_acct['bot_id_hash'] != acct['bot_id_hash']
+            ):
+                raise TenantError(f'扫码微信账号与租户 {tid} 本地已有微信身份不一致，已拒绝替换并保留原绑定')
+
+    # 3. Optional pre-mutation hook (e.g. atomic SQLite `committing` boundary + `.wechat-commit-intent.json` write).
+    if callable(before_disk_mutate_fn):
+        before_disk_mutate_fn(entry, acct)
+
+    # 4. Stop ONLY verified target old sidecar, lock `bridge.lock`, re-read latest state & merge validated account ONLY.
+    if validated_account is not None:
+        final_wdir = ensure_private_dir(wdir, f'租户 {tid} 微信目录', mode=0o700)
+        if os.geteuid() == 0:
+            os.chown(final_wdir, entry['uid'], entry['gid'])
+        _stop_verified_tenant_wechat_sidecar(tid, wdir=final_wdir, docker_bin=docker_bin)
+        final_state_path = final_wdir / 'state.json'
+        with _wechat_state_lock(final_wdir, uid=entry['uid'], gid=entry['gid']):
+            commit_doc: dict[str, Any] = {
+                'version': 1,
+                'cursor': '',
+                'account': dict(validated_account),
+                'login': None,
+                'pause_until': 0,
+                'contexts': {},
+                'inbox': {},
+                'outbox': {},
+            }
+            if os.path.lexists(final_state_path):
+                latest_snap = _read_wechat_state_snapshot(
+                    final_wdir, label=f'租户 {tid} 最新状态', required=False, strict_mode=True, expected_uid=expected_uid,
+                )
+                if latest_snap is not None:
+                    prev_doc, prev_acct = latest_snap
+                    if (
+                        prev_acct['owner_id_hash'] != acct['owner_id_hash']
+                        or prev_acct['bot_id_hash'] != acct['bot_id_hash']
+                    ):
+                        raise TenantError(f'锁后复核发现租户 {tid} 本地微信身份不匹配，已拒绝覆盖')
+                    merged = dict(prev_doc)
+                    merged['account'] = dict(validated_account)
+                    merged['login'] = None
+                    merged['pause_until'] = 0
+                    commit_doc = merged
+            atomic_write_private(
+                final_state_path,
+                json.dumps(commit_doc, ensure_ascii=False, indent=2) + '\n',
+                mode=0o600,
+            )
+            if os.geteuid() == 0:
+                os.chown(final_state_path, entry['uid'], entry['gid'])
+        if callable(after_state_write_fn):
+            after_state_write_fn(entry, acct)
+
+    _, bridge_rotated, _ = _ensure_bridge_token_locked(
+        root, reg, tid, owner_state_dir=eff_owner_state_dir, force_rotate=False,
+    )
+    entry['wechat_enabled'] = True
+    if clear_admin_block:
+        entry['wechat_disabled_by_admin'] = False
+    entry['wechat_owner_id_hash'] = acct['owner_id_hash']
+    entry['wechat_bot_id_hash'] = acct['bot_id_hash']
+    entry['wechat_bot_token_hash'] = acct['bot_token_hash']
+    entry['wechat_revision'] = int(entry.get('wechat_revision') or 0) + 1
+    entry['updated_at'] = utc_now_iso()
+    save_registry(root, reg)
+    return {
+        'acct': acct,
+        'db_sender': db_sender,
+        'owner_wechat_checked': owner_wechat_checked,
+        'bridge_rotated': bridge_rotated,
+        'new_wechat_revision': entry['wechat_revision'],
+    }
 
 
 def wechat_login_tenant(
@@ -2860,6 +3245,11 @@ def wechat_login_tenant(
     tid = validate_tenant_id(tenant_id)
     if type(timeout_s) is not int or not 10 <= timeout_s <= 600:
         raise TenantError('timeout_s 必须为 10..600 秒的整数')
+    clean_pin: str | None = None
+    if pin_code is not None:
+        if not isinstance(pin_code, str) or not WECHAT_BIND_PIN_RE.fullmatch(pin_code.strip()):
+            raise TenantError('安全验证码必须为 1 到 16 位 ASCII 数字')
+        clean_pin = pin_code.strip()
     if continue_challenge is not None:
         if not isinstance(continue_challenge, str) or not WECHAT_LOGIN_CHALLENGE_ID_RE.fullmatch(continue_challenge):
             raise TenantError('challenge_id 格式无效')
@@ -2887,6 +3277,7 @@ def wechat_login_tenant(
         _verify_linux_tenant_firewall()
 
     # Phase 1 (short lock): validate live tenant backend, image capability, and create/resume private staging dir.
+    challenge_expires_epoch: float | None = None
     with tenants_lock(tenants_root) as root:
         reg = load_registry(root)
         if tid not in reg['tenants']:
@@ -2909,7 +3300,7 @@ def wechat_login_tenant(
             entry, rdir, gateway_name=gateway_container, docker_bin=docker_bin, require_cid=True,
         )
         _probe_backend_wechat_support(backend_cid, tenant_id=tid, docker_bin=docker_bin)
-        _cleanup_expired_login_stages(tenant_dir)
+        _cleanup_expired_login_stages(tenant_dir, docker_bin=docker_bin)
 
         if continue_challenge is not None:
             challenge_id = continue_challenge
@@ -2927,7 +3318,8 @@ def wechat_login_tenant(
                     or meta.get('wechat_revision') != expected_wechat_revision
                     or meta.get('challenge_id') != challenge_id):
                 raise TenantError('扫码挑战元数据与当前租户实例不匹配，已拒绝继续')
-            if time.time() > float(meta.get('expires_at_epoch') or 0):
+            challenge_expires_epoch = float(meta.get('expires_at_epoch') or 0)
+            if time.time() > challenge_expires_epoch:
                 shutil.rmtree(stage_dir, ignore_errors=True)
                 raise TenantError('该扫码挑战已过期，请重新生成二维码')
         else:
@@ -2936,13 +3328,14 @@ def wechat_login_tenant(
             stage_dir.mkdir(mode=0o700)
             if os.geteuid() == 0:
                 os.chown(stage_dir, uid, gid)
+            challenge_expires_epoch = int(time.time()) + timeout_s
             meta = {
                 'tenant_id': tid,
                 'instance_id': expected_instance_id,
                 'wechat_revision': expected_wechat_revision,
                 'challenge_id': challenge_id,
                 'created_at': utc_now_iso(),
-                'expires_at_epoch': int(time.time()) + timeout_s,
+                'expires_at_epoch': challenge_expires_epoch,
             }
             meta_path = stage_dir / '.challenge.json'
             atomic_write_private(meta_path, json.dumps(meta, ensure_ascii=False) + '\n', mode=0o600)
@@ -2950,6 +3343,8 @@ def wechat_login_tenant(
                 os.chown(meta_path, uid, gid)
 
         root_resolved = root
+
+    helper_labels = {'pa.tenant_id': tid, 'pa.bind_challenge_id': challenge_id}
 
     # Phase 2 (UNLOCKED): request QR & optionally poll for scan confirmation inside ephemeral hardened container.
     written_png: Path | None = None
@@ -2966,6 +3361,7 @@ def wechat_login_tenant(
                 docker_bin=docker_bin,
                 timeout=45.0,
                 label='租户微信二维码申请',
+                extra_labels=helper_labels,
             )
             qr_url = validate_wechat_qr_url(login_resp.get('qr_url'))
             qr_mod = _load_qr_render()
@@ -3000,17 +3396,22 @@ def wechat_login_tenant(
         if callable(on_qr_ready):
             on_qr_ready({'tenant_id': tid, 'challenge_id': challenge_id, 'qr_png': str(written_png) if written_png else None, 'terminal_qr': terminal_qr})
 
-    deadline = time.monotonic() + timeout_s
+    assert challenge_expires_epoch is not None
+    remaining_wall = max(0.0, challenge_expires_epoch - time.time())
+    deadline = time.monotonic() + min(float(timeout_s), remaining_wall)
     confirmed_status = ''
-    pending_pin = pin_code
+    pending_pin = clean_pin
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             shutil.rmtree(stage_dir, ignore_errors=True)
             raise TenantError(f'等待租户 {tid} 微信扫码超时（>{timeout_s}s），已取消本次挑战')
-        poll_args = ['poll', '--login', '--json-output']
-        if pending_pin:
-            poll_args.extend(['--pin', pending_pin])
+        poll_args = ['poll', '--login', '--json-output', '--allow-unseeded-binded-redirect']
+        pin_stdin_payload: str | None = None
+        if pending_pin is not None:
+            poll_args.append('--pin-stdin')
+            pin_stdin_payload = pending_pin + '\n'
+            # Single delivery: NEVER auto-resend the same PIN if this poll has an uncertain outcome.
             pending_pin = None
         try:
             poll_resp = _run_ephemeral_wechat_bridge(
@@ -3023,7 +3424,12 @@ def wechat_login_tenant(
                 docker_bin=docker_bin,
                 timeout=max(5.0, min(50.0, remaining + 5.0)),
                 label='租户微信扫码状态轮询',
+                input_text=pin_stdin_payload,
+                extra_labels=helper_labels,
             )
+        except _WeChatLoginRejected:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
         except TenantError:
             if time.monotonic() + 2.0 < deadline:
                 time.sleep(1.5)
@@ -3045,7 +3451,7 @@ def wechat_login_tenant(
             continue
         if status == 'need_verifycode':
             raise TenantError(
-                f'微信要求输入安全验证码；请执行 wechat-login {tid} --continue-challenge {challenge_id} --wait --pin <验证码>'
+                f'微信要求输入安全验证码；请执行 wechat-login {tid} --continue-challenge {challenge_id} --wait --pin-stdin'
             )
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise TenantError(f'租户 {tid} 微信扫码登录未完成（状态：{status or "unknown"}），请重新生成二维码')
@@ -3053,95 +3459,24 @@ def wechat_login_tenant(
     # Phase 3 (short lock): re-verify tenant identity, cross-account uniqueness & DB binding, then commit atomically.
     with tenants_lock(tenants_root) as root:
         try:
+            if time.monotonic() >= deadline:
+                raise TenantError('微信扫码挑战已过期，请重新生成二维码')
+            if os.path.lexists(_wechat_commit_intent_path(root, tid)):
+                raise TenantError('租户存在待恢复的微信提交，请稍后重试')
             reg = load_registry(root)
-            if tid not in reg['tenants']:
-                raise TenantError(f'扫码等待期间租户 {tid} 已被删除，已废弃本次登录结果')
-            entry = reg['tenants'][tid]
-            if entry['status'] != 'active':
-                raise TenantError(f'扫码等待期间租户 {tid} 状态已变更为 {entry["status"]}，已废弃本次登录结果')
-            if entry.get('instance_id') != expected_instance_id:
-                raise TenantError(f'扫码等待期间租户 {tid} 已被重建（代次不一致），已废弃本次登录结果')
-            if entry['wechat_revision'] != expected_wechat_revision:
-                raise TenantError('扫码等待期间微信配置已变更，已废弃本次登录结果')
-
-            rdir = tenant_runtime_dir(root, tid)
-            wdir = tenant_wechat_dir(root, tid)
-            verify_sqlite_tenant_marker(rdir / 'state.sqlite3', tid)
-
-            if confirmed_status == 'binded_redirect':
-                existing_acct = _read_wechat_account(
-                    wdir, label=f'租户 {tid}', required=True, strict_mode=True,
-                    expected_uid=entry['uid'] if os.geteuid() == 0 else None,
-                )
-                assert existing_acct is not None
-                if (existing_acct['owner_id_hash'] != entry.get('wechat_owner_id_hash')
-                        or existing_acct['bot_id_hash'] != entry.get('wechat_bot_id_hash')):
-                    raise TenantError(f'微信返回 binded_redirect，但租户 {tid} 本地不存在已验证的同一绑定，已拒绝')
-                acct = existing_acct
-                staged_doc = None
-            else:
-                acct = _read_wechat_account(
-                    stage_dir, label=f'租户 {tid} 扫码暂存', required=True, strict_mode=True,
-                    expected_uid=entry['uid'] if os.geteuid() == 0 else None,
-                )
-                assert acct is not None
-                staged_doc = parse_strict_json(
-                    read_regular_file_bounded(stage_dir / 'state.json', max_bytes=WECHAT_STATE_MAX_BYTES, label='staged state.json', mode=0o600),
-                    'staged state.json',
-                )
-
-            db_sender = _read_db_wechat_sender(rdir / 'state.sqlite3')
-            if db_sender and sha256_text(db_sender) != acct['owner_id_hash']:
-                raise TenantError(f'扫码微信账号与租户 {tid} 数据库已绑定的 wechat_sender 不一致，已拒绝并保留原状态')
-
-            owner_h, bot_h, tok_h, owner_wechat_checked = _collect_all_wechat_identities(
-                root, reg, exclude_tenant=tid, owner_state_dir=eff_owner_state_dir,
+            commit_res = _commit_wechat_binding_locked(
+                root,
+                reg,
+                tid,
+                expected_instance_id=expected_instance_id,
+                expected_wechat_revision=expected_wechat_revision,
+                confirmed_status=confirmed_status,
+                stage_dir=stage_dir,
+                eff_owner_state_dir=eff_owner_state_dir,
+                require_owner_check=False,
+                clear_admin_block=True,
+                docker_bin=docker_bin,
             )
-            _assert_no_wechat_collision(acct, owner_h, bot_h, tok_h, tenant_id=tid)
-
-            if staged_doc is not None:
-                final_wdir = ensure_private_dir(wdir, f'租户 {tid} 微信目录', mode=0o700)
-                if os.geteuid() == 0:
-                    os.chown(final_wdir, entry['uid'], entry['gid'])
-                final_state_path = final_wdir / 'state.json'
-                commit_doc = dict(staged_doc)
-                commit_doc['login'] = None
-                commit_doc['pause_until'] = 0
-                if os.path.lexists(final_state_path):
-                    prev_acct = _read_wechat_account(
-                        final_wdir, label=f'租户 {tid} 现有状态', required=False, strict_mode=True,
-                        expected_uid=entry['uid'] if os.geteuid() == 0 else None,
-                    )
-                    if (prev_acct is not None
-                            and prev_acct['owner_id_hash'] == acct['owner_id_hash']
-                            and prev_acct['bot_id_hash'] == acct['bot_id_hash']):
-                        prev_doc = parse_strict_json(
-                            read_regular_file_bounded(final_state_path, max_bytes=WECHAT_STATE_MAX_BYTES, label='existing state.json', mode=0o600),
-                            'existing state.json',
-                        )
-                        if isinstance(prev_doc, dict):
-                            prev_doc['account'] = staged_doc['account']
-                            prev_doc['login'] = None
-                            prev_doc['pause_until'] = 0
-                            commit_doc = prev_doc
-                atomic_write_private(
-                    final_state_path,
-                    json.dumps(commit_doc, ensure_ascii=False, indent=2) + '\n',
-                    mode=0o600,
-                )
-                if os.geteuid() == 0:
-                    os.chown(final_state_path, entry['uid'], entry['gid'])
-
-            _, bridge_rotated, _ = _ensure_bridge_token_locked(
-                root, reg, tid, owner_state_dir=eff_owner_state_dir, force_rotate=False,
-            )
-            entry['wechat_enabled'] = True
-            entry['wechat_owner_id_hash'] = acct['owner_id_hash']
-            entry['wechat_bot_id_hash'] = acct['bot_id_hash']
-            entry['wechat_bot_token_hash'] = acct['bot_token_hash']
-            entry['wechat_revision'] = int(entry.get('wechat_revision') or 0) + 1
-            entry['updated_at'] = utc_now_iso()
-            save_registry(root, reg)
         finally:
             shutil.rmtree(stage_dir, ignore_errors=True)
 
@@ -3168,9 +3503,9 @@ def wechat_login_tenant(
         'scan_confirmed': True,
         'wechat_bound': True,
         'sidecar_ready': bool(apply_result and tid in (apply_result.get('active_wechat_tenants') or ())),
-        'first_message_bound': bool(db_sender),
-        'owner_wechat_collision_checked': owner_wechat_checked,
-        'bridge_token_issued': bridge_rotated,
+        'first_message_bound': bool(commit_res['db_sender']),
+        'owner_wechat_collision_checked': commit_res['owner_wechat_checked'],
+        'bridge_token_issued': commit_res['bridge_rotated'],
         'qr_png': str(written_png) if written_png is not None else None,
         'apply_required': not apply_after,
         'apply_result': apply_result,
@@ -3183,6 +3518,7 @@ def rotate_tenant_mcp_token(
     *,
     owner_state_dir: Path | None = None,
     restart_if_running: bool = True,
+    offline: bool = False,
     docker_bin: str = 'docker',
 ) -> dict[str, Any]:
     tid = validate_tenant_id(tenant_id)
@@ -3213,10 +3549,20 @@ def rotate_tenant_mcp_token(
             old_hash = None
 
         new_token = _generate_unique_token(forbidden_tokens, forbidden_hashes)
+        # Revoke old activation & WeChat bind grants/sessions BEFORE writing the new mcp.token!
+        if entry.get('billing_mode') == 'managed':
+            _billing_wechat_revoke(
+                root, reg, tid,
+                clear_auth=False,
+                reason='mcp_token_rotated',
+                offline=offline,
+                docker_bin=docker_bin,
+            )
         if entry.get('provision_order_id'):
-            _billing_lifecycle(root, reg, tid, 'revoke-activation', offline=False, docker_bin=docker_bin)
+            _billing_lifecycle(root, reg, tid, 'revoke-activation', offline=offline, docker_bin=docker_bin)
         if old_hash and old_hash not in entry['revoked_token_hashes']:
             entry['revoked_token_hashes'] = sorted(set(entry['revoked_token_hashes']) | {old_hash})
+        entry['unverified_mcp_hash'] = sha256_text(new_token)
         entry['updated_at'] = utc_now_iso()
         save_registry(root, reg)
         atomic_write_private(mpath, new_token + '\n', mode=0o600)
@@ -3226,6 +3572,16 @@ def rotate_tenant_mcp_token(
             _restart_tenant(container_id, docker_bin=docker_bin)
             _verify_live_mcp_rotation(container_id, old_token=old_token, new_token=new_token, docker_bin=docker_bin)
             live_verified = True
+            entry['unverified_mcp_hash'] = ''
+            save_registry(root, reg)
+        bcfg = reg.get('billing') or {}
+        if (live_verified and bcfg.get('enabled') and bcfg.get('pay_enabled')
+                and entry.get('billing_mode') == 'managed' and entry.get('status') == 'active'):
+            # The daemon will publish a deferred rotation once live authentication succeeds.
+            try:
+                _sync_tenant_auth_locked(root, reg, bcfg, offline=offline, docker_bin=docker_bin)
+            except TenantError:
+                pass
         return {
             'ok': True,
             'tenant_id': tid,
@@ -3238,7 +3594,14 @@ def rotate_tenant_mcp_token(
         }
 
 
-def set_tenant_status(tenants_root: Path, tenant_id: str, new_status: str, *, docker_bin='docker') -> dict[str, Any]:
+def set_tenant_status(
+    tenants_root: Path,
+    tenant_id: str,
+    new_status: str,
+    *,
+    offline: bool = False,
+    docker_bin: str = 'docker',
+) -> dict[str, Any]:
     tid = validate_tenant_id(tenant_id)
     if new_status not in ('active', 'suspended'):
         raise TenantError(f'无效租户状态：{new_status!r}')
@@ -3252,9 +3615,19 @@ def set_tenant_status(tenants_root: Path, tenant_id: str, new_status: str, *, do
             if entry['status'] == 'provisioning':
                 raise TenantError('租户仍在开通中，请由开通流程完成就绪核验')
             if entry['status'] == 'suspended':
-                _admit_registry_tenant(root, reg, tid, entry['instance_id'], offline=False, docker_bin=docker_bin)
-        elif reg['tenants'][tid].get('provision_order_id'):
-            _billing_lifecycle(root, reg, tid, 'revoke-activation', offline=False, docker_bin=docker_bin)
+                _admit_registry_tenant(root, reg, tid, entry['instance_id'], offline=offline, docker_bin=docker_bin)
+        else:
+            entry = reg['tenants'][tid]
+            if entry.get('provision_order_id'):
+                _billing_lifecycle(root, reg, tid, 'revoke-activation', offline=offline, docker_bin=docker_bin)
+            if entry.get('billing_mode') == 'managed' or entry.get('provision_order_id'):
+                _billing_wechat_revoke(
+                    root, reg, tid,
+                    clear_auth=True,
+                    reason='tenant_suspended',
+                    offline=offline,
+                    docker_bin=docker_bin,
+                )
         reg['tenants'][tid]['status'] = new_status
         reg['tenants'][tid]['updated_at'] = utc_now_iso()
         save_registry(root, reg)
@@ -3266,6 +3639,36 @@ def _billing_lifecycle(root, reg, tid, action, *, offline, docker_bin):
     if cfg.get('enabled'):
         _run_billing_cli(billing_state_dir(root), [action, tid], uid=cfg['uid'], gid=cfg['gid'],
                          image=cfg['image'], offline=offline, docker_bin=docker_bin)
+
+
+def _billing_wechat_revoke(
+    root: Path,
+    reg: dict[str, Any],
+    tid: str,
+    *,
+    clear_auth: bool = False,
+    disable_by_admin: bool = False,
+    reason: str = 'auth_revoked',
+    offline: bool = False,
+    docker_bin: str = 'docker',
+) -> None:
+    cfg = reg.get('billing') or {}
+    if not (cfg.get('enabled') and cfg.get('pay_enabled')):
+        return
+    cli = ['pay-wechat-revoke', tid, '--reason', reason]
+    if clear_auth:
+        cli.append('--clear-auth')
+    if disable_by_admin:
+        cli.append('--disable-by-admin')
+    _run_billing_cli(
+        billing_state_dir(root),
+        cli,
+        uid=cfg['uid'],
+        gid=cfg['gid'],
+        image=cfg['image'],
+        offline=offline,
+        docker_bin=docker_bin,
+    )
 
 
 def delete_tenant(tenants_root: Path, tenant_id: str, *, offline=False, docker_bin='docker') -> dict[str, Any]:
@@ -4326,6 +4729,235 @@ def _cleanup_owned_network(network_name: str, *, docker_bin: str = 'docker') -> 
     _run_cmd([docker_bin, 'network', 'rm', network_name], timeout=20.0)
 
 
+def _wechat_commit_intent_path(tenants_root: Path, tenant_id: str) -> Path:
+    tid = validate_tenant_id(tenant_id)
+    path = tenants_root / 'tenants' / tid / WECHAT_BIND_COMMIT_INTENT_NAME
+    _check_no_symlink_components(path, '微信提交意图文件')
+    return path
+
+
+def _read_wechat_commit_intent(path: Path) -> dict[str, Any] | None:
+    if not os.path.lexists(path):
+        return None
+    if path.is_symlink() or not path.is_file():
+        raise TenantError(f'微信提交意图路径无效：{path}')
+    raw = read_regular_file_bounded(path, max_bytes=16 * 1024, label=WECHAT_BIND_COMMIT_INTENT_NAME, mode=0o600)
+    doc = parse_strict_json(raw, WECHAT_BIND_COMMIT_INTENT_NAME)
+    if not isinstance(doc, dict) or doc.get('version') != 1:
+        raise TenantError(f'微信提交意图文件结构无效：{path}')
+    return doc
+
+
+def _write_wechat_commit_intent(path: Path, intent: dict[str, Any]) -> None:
+    atomic_write_private(path, json.dumps(intent, ensure_ascii=False, indent=2) + '\n', mode=0o600)
+
+
+def _iter_wechat_commit_intents(tenants_root: Path) -> list[Path]:
+    tbase = tenants_root / 'tenants'
+    if not tbase.is_dir():
+        return []
+    found: list[Path] = []
+    for child in sorted(tbase.iterdir()):
+        if child.name.startswith('.') or child.is_symlink() or not child.is_dir():
+            continue
+        if not TENANT_ID_RE.fullmatch(child.name) or child.name in RESERVED_TENANT_IDS:
+            continue
+        ipath = child / WECHAT_BIND_COMMIT_INTENT_NAME
+        if os.path.lexists(ipath):
+            found.append(ipath)
+    return found
+
+
+def _finish_wechat_bind_session_best_effort(
+    root: Path,
+    bcfg: dict[str, Any],
+    *,
+    session_id: str,
+    worker_id: str,
+    lease_gen: int,
+    outcome: str,
+    error_code: str = '',
+    error_message: str = '',
+    force_recover: bool = False,
+    offline: bool = False,
+    docker_bin: str = 'docker',
+) -> bool:
+    if not bcfg.get('enabled'):
+        return False
+    cli = [
+        'pay-wechat-finish-session', session_id,
+        '--worker-id', worker_id,
+        '--lease-gen', str(lease_gen),
+        '--outcome', outcome,
+    ]
+    if error_code:
+        cli.extend(['--error-code', error_code[:64]])
+    if error_message:
+        cli.extend(['--error-message', error_message[:180]])
+    if force_recover:
+        cli.append('--force-recover')
+    try:
+        _run_billing_cli(
+            billing_state_dir(root),
+            cli,
+            uid=bcfg['uid'],
+            gid=bcfg['gid'],
+            image=bcfg['image'],
+            offline=offline,
+            docker_bin=docker_bin,
+        )
+        return True
+    except (TenantError, OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _reconcile_commit_intents_before_apply_locked(
+    root: Path,
+    reg: dict[str, Any],
+    bcfg: dict[str, Any],
+    *,
+    offline_billing: bool = False,
+    docker_bin: str = 'docker',
+) -> list[tuple[Path, dict[str, Any]]]:
+    """Resolve uncommitted/stale WeChat commit intents BEFORE apply; return post-registry intents to finalize AFTER apply."""
+    pending_post_apply: list[tuple[Path, dict[str, Any]]] = []
+    for ipath in _iter_wechat_commit_intents(root):
+        try:
+            intent = _read_wechat_commit_intent(ipath)
+        except TenantError as exc:
+            raise TenantError('微信提交意图无法校验，需要检查恢复记录') from exc
+        if intent is None:
+            continue
+        sid = str(intent.get('session_id') or '')
+        tid = str(intent.get('tenant_id') or '')
+        iid = str(intent.get('instance_id') or '')
+        wid = str(intent.get('worker_id') or 'recover-host')
+        lgen = int(intent.get('lease_gen') or 0)
+        from_rev = int(intent.get('from_wechat_revision') or 0)
+        target_rev = int(intent.get('target_wechat_revision') or 0)
+        if ipath.parent.name != tid or target_rev != from_rev + 1 or not WECHAT_BIND_SESSION_ID_RE.fullmatch(sid):
+            raise TenantError('微信提交意图与其路径或修订不符')
+        entry = reg['tenants'].get(tid)
+        status_changed = entry is None or entry.get('instance_id') != iid or entry.get('status') != 'active'
+        if status_changed:
+            error_code, error_message = 'tenant_changed', '租户状态已变更，微信绑定已中止'
+        else:
+            cur_rev = int(entry.get('wechat_revision') or 0)
+            if intent.get('rollback_first_bind') and (
+                cur_rev == target_rev or (cur_rev == target_rev + 1 and not entry.get('wechat_enabled'))
+            ):
+                wdir = tenant_wechat_dir(root, tid)
+                _stop_verified_tenant_wechat_sidecar(tid, wdir=wdir, docker_bin=docker_bin)
+                wstate = wdir / 'state.json'
+                bpath = tenant_runtime_dir(root, tid) / 'bridge.token'
+                if cur_rev == target_rev:
+                    if not intent.get('had_bridge_token') and bpath.exists():
+                        btok = read_strict_token_file(bpath, f'{tid}/bridge.token', mode=0o600)
+                        entry['revoked_token_hashes'] = sorted(set(entry['revoked_token_hashes']) | {sha256_text(btok)})
+                    entry.update(wechat_enabled=False, wechat_owner_id_hash='', wechat_bot_id_hash='',
+                                 wechat_bot_token_hash='', wechat_revision=target_rev + 1, updated_at=utc_now_iso())
+                    save_registry(root, reg)
+                if not intent.get('had_bridge_token'):
+                    bpath.unlink(missing_ok=True)
+                if not intent.get('had_wechat_state'):
+                    wstate.unlink(missing_ok=True)
+                cur_rev = target_rev + 1
+                error_code, error_message = 'apply_failed', '微信边车启动校验失败，请稍后重试或联系管理员'
+            elif cur_rev == from_rev:
+                wdir = tenant_wechat_dir(root, tid)
+                wstate = wdir / 'state.json'
+                # Reconnect can install a fresh upstream token before committing its registry revision.
+                # Roll forward only the exact owner/bot/token validated before the durable mutation boundary.
+                if intent.get('prev_wechat_enabled') and intent.get('mutation_started'):
+                    acct = _read_wechat_account(wdir, label=f'租户 {tid} 提交恢复', required=True, strict_mode=True)
+                    assert acct is not None
+                    if (acct['owner_id_hash'] != entry.get('wechat_owner_id_hash')
+                            or acct['bot_id_hash'] != entry.get('wechat_bot_id_hash')):
+                        raise TenantError('恢复微信提交时发现已有账号身份不符')
+                    if acct['bot_token_hash'] == intent.get('target_bot_token_hash'):
+                        entry['wechat_bot_token_hash'] = acct['bot_token_hash']
+                        entry['wechat_revision'] = target_rev
+                        entry['updated_at'] = utc_now_iso()
+                        save_registry(root, reg)
+                        cur_rev = target_rev
+                    elif acct['bot_token_hash'] == entry.get('wechat_bot_token_hash'):
+                        # The old sidecar may have been stopped. Reapply and verify it before reporting failure.
+                        pending_post_apply.append((ipath, {**intent, 'restore_previous': True}))
+                        continue
+                    else:
+                        raise TenantError('恢复微信提交时发现已有凭据指纹不符')
+                elif not intent.get('prev_wechat_enabled') and not intent.get('prev_wechat_owner_id_hash'):
+                    if intent.get('mutation_started', True) and not intent.get('had_wechat_state') and not wstate.is_symlink():
+                        wstate.unlink(missing_ok=True)
+                    if intent.get('had_bridge_token') is False:
+                        bridge_token = tenant_runtime_dir(root, tid) / 'bridge.token'
+                        if not bridge_token.is_symlink():
+                            bridge_token.unlink(missing_ok=True)
+                error_code, error_message = 'commit_interrupted', '提交过程被中断，请重新扫码绑定'
+            else:
+                error_code, error_message = 'superseded', '微信配置已被后续操作更新，请重新确认状态'
+            if cur_rev == target_rev and entry.get('wechat_enabled'):
+                pending_post_apply.append((ipath, intent))
+                continue
+        if _finish_wechat_bind_session_best_effort(
+            root, bcfg, session_id=sid, worker_id=wid, lease_gen=lgen,
+            outcome='failed', error_code=error_code, error_message=error_message,
+            force_recover=True, offline=offline_billing, docker_bin=docker_bin,
+        ):
+            ipath.unlink(missing_ok=True)
+            _fsync_dir(ipath.parent)
+    return pending_post_apply
+
+
+def _finalize_commit_intents_after_apply_locked(
+    root: Path,
+    bcfg: dict[str, Any],
+    pending_intents: list[tuple[Path, dict[str, Any]]],
+    *,
+    active_wechat_ids: list[str],
+    offline_billing: bool = False,
+    docker_bin: str = 'docker',
+) -> None:
+    active_set = set(active_wechat_ids)
+    for ipath, intent in pending_intents:
+        tid = str(intent.get('tenant_id') or '')
+        if tid not in active_set:
+            continue
+        ok = _finish_wechat_bind_session_best_effort(
+            root, bcfg,
+            session_id=str(intent['session_id']),
+            worker_id=str(intent.get('worker_id') or 'recover-host'),
+            lease_gen=int(intent.get('lease_gen') or 0),
+            outcome='failed' if intent.get('restore_previous') else 'completed',
+            error_code='commit_interrupted' if intent.get('restore_previous') else '',
+            error_message='提交过程被中断，请重新扫码绑定' if intent.get('restore_previous') else '',
+            force_recover=True,
+            offline=offline_billing,
+            docker_bin=docker_bin,
+        )
+        if ok:
+            ipath.unlink(missing_ok=True)
+            _fsync_dir(ipath.parent)
+
+
+def _backfill_missing_instance_ids_locked(root: Path, reg: dict[str, Any]) -> bool:
+    """Assign persistent instance_id to active/suspended legacy tenants missing one after verifying SQLite marker."""
+    changed = False
+    for tid, entry in sorted(reg['tenants'].items()):
+        if entry['status'] not in ('active', 'suspended') or entry.get('instance_id'):
+            continue
+        try:
+            verify_sqlite_tenant_marker(tenant_runtime_dir(root, tid) / 'state.sqlite3', tid)
+        except (TenantError, OSError):
+            continue
+        entry['instance_id'] = secrets.token_hex(16)
+        entry['updated_at'] = utc_now_iso()
+        changed = True
+    if changed:
+        save_registry(root, reg)
+    return changed
+
+
 def apply_tenants(
     tenants_root: Path,
     *,
@@ -4338,6 +4970,7 @@ def apply_tenants(
     docker_bin: str = 'docker',
     skip_admission_check: bool = False,
     skip_firewall_check: bool = False,
+    offline_billing: bool = False,
     _provision_target: tuple[str, str, str] | None = None,
 ) -> dict[str, Any]:
     """Validate candidates, reconcile billing gateway, tenant backends/sidecars/networks, and live-reload Caddy."""
@@ -4360,6 +4993,11 @@ def apply_tenants(
     with tenants_lock(tenants_root) as root:
         reg = load_registry(root)
         applied = load_applied(root)
+        _backfill_missing_instance_ids_locked(root, reg)
+        bcfg_initial: dict[str, Any] = reg.get('billing') or {}
+        pending_commit_intents = _reconcile_commit_intents_before_apply_locked(
+            root, reg, bcfg_initial, offline_billing=offline_billing, docker_bin=docker_bin,
+        )
         active = [t for t in reg['tenants'].values() if t['status'] == 'active']
         staged = None
         if _provision_target is not None:
@@ -4706,6 +5344,9 @@ def apply_tenants(
             'generation': next_gen,
             'applied_at': utc_now_iso(),
             'config_digest': digest,
+            'wechat_bind_revisions': {
+                e['id']: [e['instance_id'], _access_revision(e, bcfg)] for e in wechat_active
+            },
             'managed_subnets': desired_subnets,
             'domain': domain,
             'owner_network': eff_owner_net,
@@ -4724,6 +5365,13 @@ def apply_tenants(
             staged['status'] = 'active'
             staged['updated_at'] = utc_now_iso()
             save_registry(root, reg)
+        if pending_commit_intents:
+            _finalize_commit_intents_after_apply_locked(
+                root, bcfg, pending_commit_intents,
+                active_wechat_ids=wechat_active_ids,
+                offline_billing=offline_billing,
+                docker_bin=docker_bin,
+            )
         return {
             'ok': True,
             'generation': next_gen,
@@ -5042,18 +5690,116 @@ def pay_reconcile(
     )
 
 
+def _sync_tenant_auth_locked(
+    root: Path,
+    reg: dict[str, Any],
+    bcfg: dict[str, Any],
+    *,
+    offline: bool = False,
+    docker_bin: str = 'docker',
+) -> dict[str, Any]:
+    """Host-authoritative sync of active managed tenants' MCP token SHA-256 hashes & WeChat sidecar state."""
+    _backfill_missing_instance_ids_locked(root, reg)
+    applied = load_applied(root)
+    applied_active = set(applied.get('active_tenants') or ()) & set(applied.get('managed_billing_tenants') or ())
+    applied_wechat = set(applied.get('active_wechat_tenants') or ())
+    items: list[dict[str, Any]] = []
+    read_errors: list[str] = []
+    for tid in sorted(reg['tenants']):
+        entry = reg['tenants'][tid]
+        if entry['status'] != 'active' or entry.get('billing_mode') != 'managed':
+            continue
+        iid = str(entry.get('instance_id') or '')
+        if not iid:
+            read_errors.append(f'{tid}: missing instance_id')
+            continue
+        try:
+            rdir = tenant_runtime_dir(root, tid)
+            mcp_tok = read_strict_token_file(rdir / 'mcp.token', f'{tid}/mcp.token', mode=0o600)
+            token_hash = sha256_text(mcp_tok)
+            if token_hash in entry['revoked_token_hashes']:
+                raise TenantError('租户令牌已吊销')
+            if entry.get('unverified_mcp_hash'):
+                if entry['unverified_mcp_hash'] != token_hash or tid not in applied_active or offline:
+                    raise TenantError('轮换后的租户令牌尚未通过在线校验')
+                cid = _running_tenant_container(tid, rdir, docker_bin=docker_bin)
+                if not cid:
+                    raise TenantError('租户后端尚未启动')
+                _verify_live_mcp_rotation(cid, old_token=None, new_token=mcp_tok, docker_bin=docker_bin)
+                entry['unverified_mcp_hash'] = ''
+        except (TenantError, OSError, subprocess.TimeoutExpired) as exc:
+            # Isolate per-tenant token read errors (e.g. explicit different UID) so other tenants & heartbeats continue.
+            read_errors.append(f'{tid}: {type(exc).__name__}')
+            continue
+        wechat_enabled = bool(entry.get('wechat_enabled'))
+        if wechat_enabled:
+            sidecar_running = (
+                (tid in applied_wechat)
+                if offline
+                else _container_running(tenant_wechat_container_name(tid), docker_bin=docker_bin)
+            )
+        else:
+            sidecar_running = False
+        items.append({
+            'tenant_id': tid,
+            'instance_id': iid,
+            'mcp_token_hash': token_hash,
+            'applied': tid in applied_active,
+            'managed_billing': True,
+            'wechat_enabled': wechat_enabled,
+            'wechat_sidecar_running': bool(sidecar_running),
+            'wechat_disabled_by_admin': bool(entry.get('wechat_disabled_by_admin', False)),
+        })
+    next_seq = int(bcfg.get('auth_sync_seq') or 0) + 1
+    bcfg['auth_sync_seq'] = next_seq
+    reg['billing'] = bcfg
+    save_registry(root, reg)
+    res = _run_billing_cli(
+        billing_state_dir(root),
+        ['pay-sync-tenant-auth'],
+        uid=bcfg['uid'],
+        gid=bcfg['gid'],
+        image=bcfg['image'],
+        input_text=json.dumps(
+            {'host_sync_seq': next_seq, 'tenants': items, 'full_snapshot': True},
+            ensure_ascii=False,
+        ) + '\n',
+        offline=offline,
+        docker_bin=docker_bin,
+    )
+    res['host_sync_seq'] = next_seq
+    res['read_errors'] = read_errors
+    return res
+
+
+def sync_tenant_auth_to_billing(
+    tenants_root: Path,
+    *,
+    offline: bool = False,
+    docker_bin: str = 'docker',
+) -> dict[str, Any]:
+    """Acquire tenants_lock, backfill legacy empty instance_ids, and sync tenant MCP token SHA-256 hashes to billing DB."""
+    with tenants_lock(tenants_root) as root:
+        reg = load_registry(root)
+        bcfg = _require_billing_cfg(reg)
+        return _sync_tenant_auth_locked(root, reg, bcfg, offline=offline, docker_bin=docker_bin)
+
+
 def pay_sync_capacity(
     tenants_root: Path,
     *,
     provisioner_enabled: bool = True,
+    wechat_worker_enabled: bool = False,
+    sync_auth: bool = True,
     max_active_tenants: int | None = None,
     offline: bool = False,
     docker_bin: str = 'docker',
 ) -> dict[str, Any]:
-    """Sync host capacity, RAM/disk headroom, provisioner heartbeat & tenant instance_id backfill."""
+    """Sync host capacity, RAM/disk headroom, provisioner & WeChat worker heartbeats, instance backfill & auth hashes."""
     with tenants_lock(tenants_root) as root:
         reg = load_registry(root)
         bcfg = _require_billing_cfg(reg)
+        _backfill_missing_instance_ids_locked(root, reg)
         current_ids = sorted(
             tid for tid, entry in reg['tenants'].items()
             if entry['status'] in ('active', 'provisioning')
@@ -5071,6 +5817,7 @@ def pay_sync_capacity(
         headroom_ok = disk_free >= OWNER_RESERVE_DISK_BYTES and (
             avail_ram is None or (avail_ram - 128) >= OWNER_RESERVE_RAM_MIB
         )
+        now_s = utc_now_iso()
         payload = {
             'max_active_tenants': eff_max,
             'current_tenant_ids': current_ids,
@@ -5079,15 +5826,24 @@ def pay_sync_capacity(
             'ram_available_mib': avail_ram,
             'disk_free_mib': disk_free // (1024 * 1024),
             'provisioner_enabled': bool(provisioner_enabled),
-            'provisioner_heartbeat_at': utc_now_iso() if provisioner_enabled else '',
+            'provisioner_heartbeat_at': now_s if provisioner_enabled else '',
+            'wechat_worker_heartbeat_at': now_s if wechat_worker_enabled else '',
             'instance_map': instance_map,
         }
-        return _run_billing_cli(
+        cap_res = _run_billing_cli(
             billing_state_dir(root), ['pay-sync-capacity'],
             uid=bcfg['uid'], gid=bcfg['gid'], image=bcfg['image'],
             input_text=json.dumps(payload, ensure_ascii=False) + '\n',
             offline=offline, docker_bin=docker_bin,
         )
+        if sync_auth:
+            try:
+                cap_res['auth_sync'] = _sync_tenant_auth_locked(
+                    root, reg, bcfg, offline=offline, docker_bin=docker_bin,
+                )
+            except (TenantError, OSError) as exc:
+                cap_res['auth_sync_error'] = _redact_review_tokens(str(exc))[:180]
+        return cap_res
 
 
 def provision_one_pending_order(
@@ -5104,6 +5860,8 @@ def provision_one_pending_order(
     allow_sandbox: bool = False,
     skip_admission_check: bool = False,
     skip_firewall_check: bool = False,
+    wechat_worker_enabled: bool = False,
+    sync_auth: bool = True,
     offline: bool = False,
     docker_bin: str = 'docker',
     post_stage_hook: Any = None,
@@ -5136,7 +5894,14 @@ def provision_one_pending_order(
         offline=offline, docker_bin=docker_bin,
     )
     if not claim_res.get('claimed'):
-        pay_sync_capacity(tenants_root, provisioner_enabled=True, offline=offline, docker_bin=docker_bin)
+        pay_sync_capacity(
+            tenants_root,
+            provisioner_enabled=True,
+            wechat_worker_enabled=wechat_worker_enabled,
+            sync_auth=sync_auth,
+            offline=offline,
+            docker_bin=docker_bin,
+        )
         return {'ok': True, 'provisioned': False, 'worker_id': wid}
 
     order = claim_res['order']
@@ -5299,7 +6064,14 @@ def provision_one_pending_order(
                 input_text=mcp_tok + '\n',
                 offline=offline, docker_bin=docker_bin,
             )
-        pay_sync_capacity(tenants_root, provisioner_enabled=True, offline=offline, docker_bin=docker_bin)
+        pay_sync_capacity(
+            tenants_root,
+            provisioner_enabled=True,
+            wechat_worker_enabled=wechat_worker_enabled,
+            sync_auth=True,
+            offline=offline,
+            docker_bin=docker_bin,
+        )
         return {
             'ok': True,
             'provisioned': True,
@@ -5614,52 +6386,855 @@ def dispatch_pending_review_notifications(
     return {'ok': True, 'dispatched': dispatched, 'failed': failed}
 
 
+class _BindSessionClosed(TenantError):
+    """Internal signal that a WeChat bind session was cancelled, expired, or lost its lease."""
+
+
+def _parse_utc_iso_epoch(raw: str) -> float:
+    cleaned = str(raw or '').strip()
+    if not cleaned:
+        raise TenantError('缺少时间戳')
+    try:
+        dt = datetime.fromisoformat(cleaned.replace('Z', '+00:00'))
+    except ValueError as exc:
+        raise TenantError('时间戳格式无效') from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _check_wechat_bind_host_headroom(tenants_root: Path) -> None:
+    """Fail-closed live host RAM/disk check before launching an ephemeral WeChat login helper or committing."""
+    disk_free = shutil.disk_usage(tenants_root).free
+    if disk_free < OWNER_RESERVE_DISK_BYTES:
+        raise TenantError('宿主机磁盘剩余空间不足（低于 2 GiB 保留线），暂拒绝微信扫码绑定')
+    avail_ram = _available_host_ram_mib()
+    if avail_ram is None:
+        raise TenantError('无法读取宿主机可用内存，暂拒绝微信扫码绑定')
+    if avail_ram < OWNER_RESERVE_RAM_MIB + WECHAT_SIDECAR_MEM_MB:
+        raise TenantError('宿主机可用内存紧张，暂无法启动微信扫码临时容器')
+
+
+def recover_wechat_commit_intents(
+    tenants_root: Path,
+    *,
+    https_env_file: Path | None = None,
+    owner_state_dir: Path | None = None,
+    base_https_compose: Path | None = None,
+    owner_network: str | None = None,
+    gateway_container: str = 'personal-agent-https-https-gateway-1',
+    caddy_image: str = DEFAULT_CADDY_IMAGE,
+    skip_admission_check: bool = False,
+    skip_firewall_check: bool = False,
+    offline: bool = False,
+    docker_bin: str = 'docker',
+) -> dict[str, Any]:
+    """Recover stranded `.wechat-commit-intent.json` files deterministically across crashes without duplicate apply."""
+    completed_directly = 0
+    applied_intents = 0
+    need_apply = False
+    with tenants_lock(tenants_root) as root:
+        if not _iter_wechat_commit_intents(root):
+            return {'ok': True, 'recovered': 0, 'applied': False}
+        reg = load_registry(root)
+        applied = load_applied(root)
+        bcfg: dict[str, Any] = reg.get('billing') or {}
+        pending = _reconcile_commit_intents_before_apply_locked(
+            root, reg, bcfg, offline_billing=offline, docker_bin=docker_bin,
+        )
+        applied_wechat = set(applied.get('active_wechat_tenants') or ())
+        for ipath, intent in pending:
+            tid = str(intent.get('tenant_id') or '')
+            entry = reg['tenants'].get(tid)
+            already_live = False
+            proof = (applied.get('wechat_bind_revisions') or {}).get(tid)
+            if (entry is not None and tid in applied_wechat and not intent.get('restore_previous')
+                    and applied.get('in_progress_generation') is None
+                    and proof == [entry['instance_id'], _access_revision(entry, bcfg)]):
+                if offline:
+                    already_live = True
+                else:
+                    try:
+                        runtime = tenant_runtime_dir(root, tid)
+                        backend_cid = _verify_live_isolation(entry, runtime, gateway_name=gateway_container,
+                                                             docker_bin=docker_bin, require_cid=True)
+                        scid = _verify_wechat_sidecar_isolation(
+                            entry, runtime, tenant_wechat_dir(root, tid), backend_cid=backend_cid, docker_bin=docker_bin,
+                        )
+                        winfo = _inspect_resource('container', scid, docker_bin=docker_bin) or {}
+                        labels = (winfo.get('Config') or {}).get('Labels') or {}
+                        if labels.get('pa.access_revision') == proof[1]:
+                            _verify_live_bridge_auth(scid, runtime / 'bridge.token', docker_bin=docker_bin)
+                            already_live = True
+                    except TenantError:
+                        pass  # Normal apply will verify and reconcile runtime drift.
+            if already_live:
+                ok = _finish_wechat_bind_session_best_effort(
+                    root, bcfg,
+                    session_id=str(intent['session_id']),
+                    worker_id=str(intent.get('worker_id') or 'recover-host'),
+                    lease_gen=int(intent.get('lease_gen') or 0),
+                    outcome='completed',
+                    force_recover=True,
+                    offline=offline,
+                    docker_bin=docker_bin,
+                )
+                if ok:
+                    ipath.unlink(missing_ok=True)
+                    _fsync_dir(ipath.parent)
+                    completed_directly += 1
+            else:
+                need_apply = True
+                applied_intents += 1
+
+    if need_apply:
+        apply_tenants(
+            tenants_root,
+            https_env_file=https_env_file,
+            owner_state_dir=owner_state_dir,
+            base_https_compose=base_https_compose,
+            owner_network=owner_network,
+            gateway_container=gateway_container,
+            caddy_image=caddy_image,
+            docker_bin=docker_bin,
+            skip_admission_check=skip_admission_check,
+            skip_firewall_check=skip_firewall_check,
+            offline_billing=offline,
+        )
+    return {
+        'ok': True,
+        'recovered': completed_directly + applied_intents,
+        'completed_directly': completed_directly,
+        'applied': need_apply,
+    }
+
+
+def _classify_bind_error(exc: Exception) -> tuple[str, str]:
+    msg = str(exc)
+    if isinstance(exc, _WeChatLoginRejected):
+        return 'login_rejected', '微信拒绝本次配对，请重新扫码'
+    if '冲突' in msg:
+        return 'wechat_identity_collision', '该微信账号已被其他实例使用，请使用您本人的独立微信号扫码'
+    if '已登记的微信身份' in msg or '已有微信身份' in msg or 'wechat_sender' in msg:
+        return 'wechat_identity_mismatch', '请使用该租户原已绑定的同一微信账号扫码重连（不支持更换他人微信）'
+    if 'pin-stdin' in msg or '当前运行镜像不支持' in msg:
+        return 'image_upgrade_required', '当前租户镜像版本过旧，请联系管理员执行 upgrade + apply 升级后再扫码'
+    if '内存' in msg or '磁盘' in msg:
+        return 'host_headroom_low', '宿主机当前资源紧张，请稍后重试微信扫码绑定'
+    if 'binded_redirect' in msg:
+        return 'binded_redirect_unverified', '微信返回历史已绑定跳转，但本地缺少已校验的旧凭据，请重新发起绑定'
+    if '防碰撞校验' in msg:
+        return 'owner_check_unavailable', '宿主机主实例防碰撞校验未就绪，请联系管理员检查配置'
+    return 'bind_failed', '微信扫码绑定未完成，请稍后重新生成二维码'
+
+
+def process_wechat_bind_session(
+    tenants_root: Path,
+    session: dict[str, Any],
+    *,
+    worker_id: str,
+    https_env_file: Path | None = None,
+    owner_state_dir: Path | None = None,
+    base_https_compose: Path | None = None,
+    owner_network: str | None = None,
+    gateway_container: str = 'personal-agent-https-https-gateway-1',
+    caddy_image: str = DEFAULT_CADDY_IMAGE,
+    skip_admission_check: bool = False,
+    skip_firewall_check: bool = False,
+    offline: bool = False,
+    docker_bin: str = 'docker',
+    stop_event: threading.Event | None = None,
+    test_hooks: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Execute one claimed self-serve WeChat QR binding session end-to-end without holding tenants_lock while polling."""
+    sid = str(session['session_id']).strip()
+    if not WECHAT_BIND_SESSION_ID_RE.fullmatch(sid):
+        raise TenantError('无效微信绑定会话 ID')
+    tid = validate_tenant_id(session['tenant_id'])
+    iid = str(session.get('instance_id') or '').strip()
+    lease_gen = int(session['lease_gen'])
+    hooks = test_hooks or {}
+    expires_epoch = _parse_utc_iso_epoch(str(session.get('expires_at') or ''))
+    deadline_mono = time.monotonic() + max(0.0, expires_epoch - time.time())
+
+    eff_owner_state_dir = owner_state_dir
+    if https_env_file is not None:
+        env_path = Path(https_env_file).expanduser()
+        if not env_path.is_file():
+            raise TenantError(f'缺少 HTTPS 配置文件：{env_path}')
+        env_vals = parse_env_file(env_path)
+        data_dir_raw = env_vals.get('PA_DATA_DIR', '')
+        if data_dir_raw:
+            dd = Path(data_dir_raw).expanduser()
+            if eff_owner_state_dir is None and dd.is_absolute():
+                eff_owner_state_dir = dd
+    validate_roots_disjoint(tenants_root, owner_state_dir=eff_owner_state_dir, https_data_dir=DEFAULT_HTTPS_DATA_DIR)
+
+    stage_dir: Path | None = None
+    challenge_id = ''
+    root_resolved = Path(tenants_root).expanduser().resolve()
+    bcfg: dict[str, Any] = {}
+    bdir = billing_state_dir(root_resolved)
+    entered_committing = False
+    intent_path: Path | None = None
+    prev_wechat_enabled = False
+    prev_owner_h = ''
+    prev_bot_h = ''
+    prev_tok_h = ''
+
+    def _run_session_cli(cli_args: list[str], *, input_text: str | None = None) -> dict[str, Any]:
+        try:
+            return _run_billing_cli(
+                bdir, cli_args,
+                uid=bcfg['uid'], gid=bcfg['gid'], image=bcfg['image'],
+                input_text=input_text, offline=offline, docker_bin=docker_bin,
+            )
+        except TenantError as exc:
+            msg = str(exc)
+            if any(marker in msg for marker in ('已离开可更新状态', '已关闭', '已不可提交', '租约已失效', '会话不存在', '已变更或撤销', '已撤销')):
+                raise _BindSessionClosed(msg) from exc
+            raise
+
+    def _sleep_interruptible(seconds: float) -> None:
+        dur = max(0.0, seconds)
+        if dur <= 0:
+            return
+        if stop_event is not None:
+            stop_event.wait(dur)
+        else:
+            time.sleep(dur)
+
+    try:
+        # Phase 1 (short lock): verify target tenant, isolation, bridge --pin-stdin capability & live host headroom.
+        with tenants_lock(tenants_root) as root:
+            root_resolved = root
+            reg = load_registry(root)
+            bcfg = _require_billing_cfg(reg)
+            bdir = billing_state_dir(root)
+            if not skip_firewall_check:
+                _verify_linux_tenant_firewall()
+            if tid not in reg['tenants']:
+                raise TenantError(f'租户 {tid} 不存在')
+            entry = reg['tenants'][tid]
+            if entry['status'] != 'active' or entry.get('billing_mode') != 'managed':
+                raise TenantError(f'租户 {tid} 当前状态不支持自助微信绑定')
+            if entry.get('wechat_disabled_by_admin'):
+                raise TenantError(f'管理员已禁用租户 {tid} 的自助微信绑定')
+            if not iid or entry.get('instance_id') != iid:
+                raise TenantError(f'租户 {tid} 实例代次不匹配')
+            if eff_owner_state_dir is None:
+                raise TenantError('未配置可核实的主实例状态目录，无法执行主实例微信防碰撞校验')
+            if not skip_admission_check:
+                _check_wechat_bind_host_headroom(root)
+
+            rdir = tenant_runtime_dir(root, tid)
+            tenant_dir = rdir.parent
+            verify_sqlite_tenant_marker(rdir / 'state.sqlite3', tid)
+            backend_cid = _verify_live_isolation(
+                entry, rdir, gateway_name=gateway_container, docker_bin=docker_bin, require_cid=True,
+            )
+            _probe_backend_wechat_support(backend_cid, tenant_id=tid, docker_bin=docker_bin)
+            _cleanup_expired_login_stages(tenant_dir, docker_bin=docker_bin)
+
+            expected_wechat_revision = int(entry.get('wechat_revision') or 0)
+            prev_wechat_enabled = bool(entry.get('wechat_enabled'))
+            prev_owner_h = str(entry.get('wechat_owner_id_hash') or '')
+            prev_bot_h = str(entry.get('wechat_bot_id_hash') or '')
+            prev_tok_h = str(entry.get('wechat_bot_token_hash') or '')
+            uid, gid, image = entry['uid'], entry['gid'], entry['image']
+
+            challenge_id = secrets.token_hex(12)
+            stage_dir = tenant_dir / f'.wechat-login-{challenge_id}'
+            stage_dir.mkdir(mode=0o700)
+            if os.geteuid() == 0:
+                os.chown(stage_dir, uid, gid)
+            meta = {
+                'tenant_id': tid,
+                'instance_id': iid,
+                'wechat_revision': expected_wechat_revision,
+                'challenge_id': challenge_id,
+                'session_id': sid,
+                'lease_gen': lease_gen,
+                'created_at': utc_now_iso(),
+                'expires_at_epoch': int(expires_epoch),
+            }
+            meta_path = stage_dir / '.challenge.json'
+            atomic_write_private(meta_path, json.dumps(meta, ensure_ascii=False) + '\n', mode=0o600)
+            if os.geteuid() == 0:
+                os.chown(meta_path, uid, gid)
+
+        helper_labels = {
+            'pa.tenant_id': tid,
+            'pa.bind_session_id': sid,
+            'pa.bind_lease_gen': str(lease_gen),
+            'pa.bind_challenge_id': challenge_id,
+        }
+
+        # Phase 2 (UNLOCKED): request official QR, render PNG locally, publish via private stdin & poll until confirmed.
+        if deadline_mono - time.monotonic() <= 0:
+            _finish_wechat_bind_session_best_effort(
+                root_resolved, bcfg,
+                session_id=sid, worker_id=worker_id, lease_gen=lease_gen,
+                outcome='expired', error_code='bind_expired', error_message='二维码已超时，请重新生成',
+                offline=offline, docker_bin=docker_bin,
+            )
+            return {'ok': True, 'session_id': sid, 'outcome': 'expired'}
+
+        login_resp = _run_ephemeral_wechat_bridge(
+            ['login', '--json-output'],
+            stage_dir=stage_dir,
+            backend_cid=backend_cid,
+            image=image,
+            uid=uid,
+            gid=gid,
+            docker_bin=docker_bin,
+            timeout=min(45.0, max(5.0, deadline_mono - time.monotonic())),
+            label='自助微信二维码申请',
+            extra_labels=helper_labels,
+        )
+        qr_url = validate_wechat_qr_url(login_resp.get('qr_url'))
+        qr_png_bytes = _load_qr_render().render_png_bytes(qr_url, scale=6, quiet_zone=4)
+        qr_b64 = base64.b64encode(qr_png_bytes).decode('ascii')
+
+        _run_session_cli(
+            [
+                'pay-wechat-update-session', sid,
+                '--worker-id', worker_id,
+                '--lease-gen', str(lease_gen),
+                '--status', 'qr_ready',
+                '--challenge-id', challenge_id,
+                '--lease-seconds', '90',
+                '--read-qr-stdin',
+            ],
+            input_text=json.dumps({'qr_png_b64': qr_b64}, ensure_ascii=False) + '\n',
+        )
+
+        current_status = 'qr_ready'
+        lease_renew_at = time.monotonic() + 25.0
+        confirmed_status = ''
+
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return {'ok': True, 'session_id': sid, 'outcome': 'stopped'}
+            remaining = deadline_mono - time.monotonic()
+            if remaining <= 0:
+                _finish_wechat_bind_session_best_effort(
+                    root_resolved, bcfg,
+                    session_id=sid, worker_id=worker_id, lease_gen=lease_gen,
+                    outcome='expired', error_code='bind_expired', error_message='二维码已超时，请重新生成',
+                    offline=offline, docker_bin=docker_bin,
+                )
+                return {'ok': True, 'session_id': sid, 'outcome': 'expired'}
+
+            if not skip_admission_check:
+                _check_wechat_bind_host_headroom(root_resolved)
+            poll_resp: dict[str, Any] | None = None
+            if current_status == 'need_pin':
+                pin_res = _run_session_cli([
+                    'pay-wechat-take-pin', sid,
+                    '--worker-id', worker_id,
+                    '--lease-gen', str(lease_gen),
+                ])
+                if not pin_res.get('has_pin'):
+                    if time.monotonic() >= lease_renew_at:
+                        _run_session_cli([
+                            'pay-wechat-update-session', sid,
+                            '--worker-id', worker_id,
+                            '--lease-gen', str(lease_gen),
+                            '--status', 'need_pin',
+                            '--lease-seconds', '90',
+                        ])
+                        lease_renew_at = time.monotonic() + 25.0
+                    _sleep_interruptible(min(1.5, remaining))
+                    continue
+                # Single-delivery PIN: ciphertext is already wiped in SQLite; pass ONLY via private stdin.
+                pin_value = str(pin_res.get('pin') or '').strip()
+                pin_res.clear()
+                if not WECHAT_BIND_PIN_RE.fullmatch(pin_value):
+                    _run_session_cli([
+                        'pay-wechat-update-session', sid,
+                        '--worker-id', worker_id,
+                        '--lease-gen', str(lease_gen),
+                        '--status', 'need_pin',
+                        '--lease-seconds', '90',
+                    ])
+                    lease_renew_at = time.monotonic() + 25.0
+                    continue
+                try:
+                    poll_resp = _run_ephemeral_wechat_bridge(
+                        ['poll', '--login', '--json-output', '--pin-stdin', '--allow-unseeded-binded-redirect'],
+                        stage_dir=stage_dir,
+                        backend_cid=backend_cid,
+                        image=image,
+                        uid=uid,
+                        gid=gid,
+                        docker_bin=docker_bin,
+                        timeout=max(5.0, min(50.0, remaining + 5.0)),
+                        label='自助微信验证码提交轮询',
+                        input_text=pin_value + '\n',
+                        extra_labels=helper_labels,
+                    )
+                except _WeChatLoginRejected:
+                    raise
+                except TenantError:
+                    # Uncertain PIN delivery outcome: NEVER auto-resend same PIN; switch to plain poll to check status!
+                    current_status = 'pin_submitted'
+                    _sleep_interruptible(min(1.5, max(0.0, deadline_mono - time.monotonic())))
+                    continue
+                finally:
+                    pin_value = ''
+            else:
+                try:
+                    poll_resp = _run_ephemeral_wechat_bridge(
+                        ['poll', '--login', '--json-output', '--allow-unseeded-binded-redirect'],
+                        stage_dir=stage_dir,
+                        backend_cid=backend_cid,
+                        image=image,
+                        uid=uid,
+                        gid=gid,
+                        docker_bin=docker_bin,
+                        timeout=max(5.0, min(50.0, remaining + 5.0)),
+                        label='自助微信扫码状态轮询',
+                        extra_labels=helper_labels,
+                    )
+                except _WeChatLoginRejected:
+                    raise
+                except TenantError:
+                    if time.monotonic() + 2.0 < deadline_mono:
+                        if time.monotonic() >= lease_renew_at:
+                            _run_session_cli([
+                                'pay-wechat-update-session', sid,
+                                '--worker-id', worker_id,
+                                '--lease-gen', str(lease_gen),
+                                '--status', current_status,
+                                '--lease-seconds', '90',
+                            ])
+                            lease_renew_at = time.monotonic() + 25.0
+                        _sleep_interruptible(1.5)
+                        continue
+                    raise
+
+            status = str((poll_resp or {}).get('status') or '')
+            if status in ('confirmed', 'binded_redirect'):
+                confirmed_status = status
+                break
+            if status in ('scaned', 'scaned_but_redirect'):
+                if current_status != 'scanned' or time.monotonic() >= lease_renew_at:
+                    _run_session_cli([
+                        'pay-wechat-update-session', sid,
+                        '--worker-id', worker_id,
+                        '--lease-gen', str(lease_gen),
+                        '--status', 'scanned',
+                        '--lease-seconds', '90',
+                    ])
+                    current_status = 'scanned'
+                    lease_renew_at = time.monotonic() + 25.0
+                _sleep_interruptible(min(1.0, max(0.0, deadline_mono - time.monotonic())))
+                continue
+            if status == 'wait':
+                if current_status != 'qr_ready' or time.monotonic() >= lease_renew_at:
+                    _run_session_cli([
+                        'pay-wechat-update-session', sid,
+                        '--worker-id', worker_id,
+                        '--lease-gen', str(lease_gen),
+                        '--status', 'qr_ready',
+                        '--lease-seconds', '90',
+                    ])
+                    current_status = 'qr_ready'
+                    lease_renew_at = time.monotonic() + 25.0
+                _sleep_interruptible(min(1.0, max(0.0, deadline_mono - time.monotonic())))
+                continue
+            if status == 'need_verifycode':
+                _run_session_cli([
+                    'pay-wechat-update-session', sid,
+                    '--worker-id', worker_id,
+                    '--lease-gen', str(lease_gen),
+                    '--status', 'need_pin',
+                    '--lease-seconds', '90',
+                ])
+                current_status = 'need_pin'
+                lease_renew_at = time.monotonic() + 25.0
+                continue
+            if status == 'expired':
+                _finish_wechat_bind_session_best_effort(
+                    root_resolved, bcfg,
+                    session_id=sid, worker_id=worker_id, lease_gen=lease_gen,
+                    outcome='expired', error_code='wechat_qr_expired', error_message='微信登录二维码已过期，请重新生成',
+                    offline=offline, docker_bin=docker_bin,
+                )
+                return {'ok': True, 'session_id': sid, 'outcome': 'expired'}
+            if status == 'verify_code_blocked':
+                _finish_wechat_bind_session_best_effort(
+                    root_resolved, bcfg,
+                    session_id=sid, worker_id=worker_id, lease_gen=lease_gen,
+                    outcome='failed', error_code='verify_code_blocked', error_message='微信安全验证码校验受限，请稍后重新生成二维码',
+                    offline=offline, docker_bin=docker_bin,
+                )
+                return {'ok': True, 'session_id': sid, 'outcome': 'failed'}
+            _finish_wechat_bind_session_best_effort(
+                root_resolved, bcfg,
+                session_id=sid, worker_id=worker_id, lease_gen=lease_gen,
+                outcome='failed', error_code='bridge_unexpected_status', error_message='微信扫码状态异常，请重新生成二维码',
+                offline=offline, docker_bin=docker_bin,
+            )
+            return {'ok': True, 'session_id': sid, 'outcome': 'failed'}
+
+        if callable(hooks.get('after_stage_confirmed')):
+            hooks['after_stage_confirmed'](sid, tid, stage_dir)
+
+        # Phase 3 (short lock): re-verify, atomically enter uncancellable `committing`, persist intent & write state/registry.
+        if deadline_mono - time.monotonic() <= 0:
+            _finish_wechat_bind_session_best_effort(
+                root_resolved, bcfg,
+                session_id=sid, worker_id=worker_id, lease_gen=lease_gen,
+                outcome='expired', error_code='bind_expired', error_message='二维码已超时，请重新生成',
+                offline=offline, docker_bin=docker_bin,
+            )
+            return {'ok': True, 'session_id': sid, 'outcome': 'expired'}
+
+        with tenants_lock(tenants_root) as root:
+            reg = load_registry(root)
+            if not skip_admission_check:
+                _check_wechat_bind_host_headroom(root)
+            ipath = _wechat_commit_intent_path(root, tid)
+
+            def _enter_commit_boundary(entry_obj: dict[str, Any], acct_obj: dict[str, str]) -> None:
+                nonlocal entered_committing, intent_path
+                if entry_obj.get('wechat_disabled_by_admin'):
+                    raise TenantError(f'管理员已禁用租户 {tid} 的自助微信绑定')
+                if os.path.lexists(ipath):
+                    raise TenantError('租户存在待恢复的微信提交，请稍后重试')
+                if backend_cid != _verify_live_isolation(
+                    entry_obj, tenant_runtime_dir(root, tid), gateway_name=gateway_container,
+                    docker_bin=docker_bin, require_cid=True,
+                ):
+                    raise TenantError('扫码期间租户后端已更换，请重新扫码')
+                # Persist durable commit intent BEFORE entering SQLite `committing` so a SIGKILL right after
+                # `begin-commit` can NEVER strand a `committing` row without an on-disk recovery record!
+                intent_doc = {
+                    'version': 1,
+                    'session_id': sid,
+                    'tenant_id': tid,
+                    'instance_id': iid,
+                    'worker_id': worker_id,
+                    'lease_gen': lease_gen,
+                    'from_wechat_revision': expected_wechat_revision,
+                    'target_wechat_revision': expected_wechat_revision + 1,
+                    'prev_wechat_enabled': prev_wechat_enabled,
+                    'prev_wechat_owner_id_hash': prev_owner_h,
+                    'prev_wechat_bot_id_hash': prev_bot_h,
+                    'prev_wechat_bot_token_hash': prev_tok_h,
+                    'target_bot_token_hash': acct_obj['bot_token_hash'],
+                    'had_bridge_token': (tenant_runtime_dir(root, tid) / 'bridge.token').exists(),
+                    'had_wechat_state': (tenant_wechat_dir(root, tid) / 'state.json').exists(),
+                    'mutation_started': False,
+                    'created_at': utc_now_iso(),
+                }
+                _write_wechat_commit_intent(ipath, intent_doc)
+                entered_committing = True
+                intent_path = ipath
+                try:
+                    _run_session_cli([
+                        'pay-wechat-begin-commit', sid,
+                        '--worker-id', worker_id,
+                        '--lease-gen', str(lease_gen),
+                        '--lease-seconds', '120',
+                    ])
+                except _BindSessionClosed:
+                    ipath.unlink(missing_ok=True)
+                    _fsync_dir(ipath.parent)
+                    raise
+                # An ambiguous CLI acknowledgment must leave the durable intent for recovery.
+                intent_doc['mutation_started'] = True
+                _write_wechat_commit_intent(ipath, intent_doc)
+
+            assert stage_dir is not None
+            _commit_wechat_binding_locked(
+                root,
+                reg,
+                tid,
+                expected_instance_id=iid,
+                expected_wechat_revision=expected_wechat_revision,
+                confirmed_status=confirmed_status,
+                stage_dir=stage_dir,
+                eff_owner_state_dir=eff_owner_state_dir,
+                require_owner_check=True,
+                clear_admin_block=False,
+                docker_bin=docker_bin,
+                before_disk_mutate_fn=_enter_commit_boundary,
+                after_state_write_fn=hooks.get('after_state_write'),
+            )
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            stage_dir = None
+
+        if callable(hooks.get('after_registry_save')):
+            hooks['after_registry_save'](sid, tid, intent_path)
+
+        # Phase 4 (UNLOCKED): apply_tenants reconciles sidecar, verifies isolation + loopback auth & finalizes commit intent!
+        try:
+            apply_res = apply_tenants(
+                tenants_root,
+                https_env_file=https_env_file,
+                owner_state_dir=eff_owner_state_dir,
+                base_https_compose=base_https_compose,
+                owner_network=owner_network,
+                gateway_container=gateway_container,
+                caddy_image=caddy_image,
+                docker_bin=docker_bin,
+                skip_admission_check=skip_admission_check,
+                skip_firewall_check=skip_firewall_check,
+                offline_billing=offline,
+            )
+        except (TenantError, OSError, subprocess.TimeoutExpired):
+            # A reconnect already installed the verified account. Leave it committing and retry apply.
+            if prev_wechat_enabled or prev_owner_h:
+                return {'ok': False, 'session_id': sid, 'outcome': 'committing'}
+            with tenants_lock(tenants_root) as root:
+                reg = load_registry(root)
+                entry = reg['tenants'].get(tid)
+                intent = _read_wechat_commit_intent(ipath)
+                if intent and intent.get('session_id') == sid and entry and entry.get('instance_id') == iid:
+                    if int(entry.get('wechat_revision') or 0) == expected_wechat_revision + 1:
+                        intent['rollback_first_bind'] = True
+                        _write_wechat_commit_intent(ipath, intent)
+                    _reconcile_commit_intents_before_apply_locked(root, reg, bcfg, offline_billing=offline, docker_bin=docker_bin)
+            raise
+
+        if callable(hooks.get('after_apply_before_finish')):
+            hooks['after_apply_before_finish'](sid, tid, apply_res)
+
+        # apply owns journal finalization under the host lock. A failed billing ACK leaves it retryable.
+        with tenants_lock(tenants_root) as root:
+            remaining_intent = _read_wechat_commit_intent(ipath)
+            if remaining_intent and remaining_intent.get('session_id') == sid:
+                return {'ok': False, 'session_id': sid, 'outcome': 'committing'}
+            entry = load_registry(root)['tenants'].get(tid)
+            ready = (entry is not None and entry.get('instance_id') == iid
+                     and entry.get('wechat_revision') == expected_wechat_revision + 1
+                     and tid in (apply_res.get('active_wechat_tenants') or ()))
+        return {
+            'ok': ready, 'session_id': sid, 'tenant_id': tid,
+            'outcome': 'completed' if ready else 'closed', 'sidecar_ready': ready,
+        }
+    except _BindSessionClosed:
+        return {'ok': True, 'session_id': sid, 'outcome': 'closed'}
+    except (TenantError, OSError, ValueError) as exc:
+        if entered_committing and intent_path is not None and intent_path.exists():
+            return {'ok': False, 'session_id': sid, 'outcome': 'committing'}
+        if not entered_committing and bcfg.get('enabled'):
+            err_code, err_msg = _classify_bind_error(exc)
+            _finish_wechat_bind_session_best_effort(
+                root_resolved, bcfg,
+                session_id=sid, worker_id=worker_id, lease_gen=lease_gen,
+                outcome='failed', error_code=err_code, error_message=err_msg,
+                offline=offline, docker_bin=docker_bin,
+            )
+        return {'ok': False, 'session_id': sid, 'outcome': 'failed', 'error': _redact_review_tokens(str(exc))[:180]}
+    finally:
+        if challenge_id:
+            _cleanup_wechat_bind_helper_containers(
+                tenant_id=tid, session_id=sid, challenge_id=challenge_id, docker_bin=docker_bin,
+                require_confirmation=True,
+            )
+        if stage_dir is not None and os.path.lexists(stage_dir):
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+class _WeChatBindWorkerPool:
+    """Bounded background thread pool so long-polling WeChat QR logins never starve provision_loop."""
+
+    def __init__(self, *, max_workers: int = WECHAT_BIND_MAX_WORKERS, stop_event: threading.Event | None = None):
+        self.max_workers = max(1, min(4, int(max_workers)))
+        self.stop_event = stop_event or threading.Event()
+        self._lock = threading.Lock()
+        self._threads: dict[tuple[str, int], threading.Thread] = {}
+        self.dispatched_count = 0
+
+    def active_session_ids(self) -> set[str]:
+        with self._lock:
+            dead = [sid for sid, t in self._threads.items() if not t.is_alive()]
+            for sid in dead:
+                self._threads.pop(sid, None)
+            return {sid for sid, _ in self._threads}
+
+    def dispatch_available(
+        self,
+        tenants_root: Path,
+        *,
+        worker_id: str,
+        https_env_file: Path | None = None,
+        owner_state_dir: Path | None = None,
+        base_https_compose: Path | None = None,
+        owner_network: str | None = None,
+        gateway_container: str = 'personal-agent-https-https-gateway-1',
+        caddy_image: str = DEFAULT_CADDY_IMAGE,
+        skip_admission_check: bool = False,
+        skip_firewall_check: bool = False,
+        offline: bool = False,
+        docker_bin: str = 'docker',
+    ) -> int:
+        launched = 0
+        with tenants_lock(tenants_root) as root:
+            reg = load_registry(root)
+            bcfg = reg.get('billing') or {}
+            if not (bcfg.get('enabled') and bcfg.get('pay_enabled')):
+                return 0
+            bdir = billing_state_dir(root)
+
+        while True:
+            with self._lock:
+                dead = [sid for sid, t in self._threads.items() if not t.is_alive()]
+                for sid in dead:
+                    self._threads.pop(sid, None)
+                if len(self._threads) >= self.max_workers:
+                    break
+            claim = _run_billing_cli(
+                bdir,
+                ['pay-wechat-claim-session', '--worker-id', worker_id, '--lease-seconds', '90'],
+                uid=bcfg['uid'],
+                gid=bcfg['gid'],
+                image=bcfg['image'],
+                offline=offline,
+                docker_bin=docker_bin,
+            )
+            if not claim.get('claimed') or not isinstance(claim.get('session'), dict):
+                break
+            sess = claim['session']
+            sid = str(sess['session_id'])
+
+            def _run_one(target_sess: dict[str, Any] = sess) -> None:
+                try:
+                    process_wechat_bind_session(
+                        tenants_root,
+                        target_sess,
+                        worker_id=worker_id,
+                        https_env_file=https_env_file,
+                        owner_state_dir=owner_state_dir,
+                        base_https_compose=base_https_compose,
+                        owner_network=owner_network,
+                        gateway_container=gateway_container,
+                        caddy_image=caddy_image,
+                        skip_admission_check=skip_admission_check,
+                        skip_firewall_check=skip_firewall_check,
+                        offline=offline,
+                        docker_bin=docker_bin,
+                        stop_event=self.stop_event,
+                    )
+                except Exception as exc:
+                    print(f'自助微信扫码后台处理异常：{_redact_review_tokens(exc)}', file=sys.stderr, flush=True)
+
+            t = threading.Thread(target=_run_one, name=f'pa-wx-bind-{sid[:10]}', daemon=True)
+            with self._lock:
+                self._threads[sid, int(sess['lease_gen'])] = t
+                self.dispatched_count += 1
+            t.start()
+            launched += 1
+        return launched
+
+    def wait_all(self, timeout: float = 5.0) -> None:
+        with self._lock:
+            threads = list(self._threads.values())
+        end = time.monotonic() + max(0.0, timeout)
+        for t in threads:
+            rem = end - time.monotonic()
+            if rem <= 0:
+                break
+            t.join(timeout=rem)
+
+
 def provision_loop(
     tenants_root: Path,
     *,
     interval_seconds: float = 5.0,
     max_iterations: int | None = None,
+    stop_event: threading.Event | None = None,
+    enable_wechat_bind_worker: bool = True,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Host-side provisioning daemon loop: keeps capacity heartbeat fresh, dispatches review alerts & provisions paid orders."""
+    """Host-side provisioning daemon loop: keeps heartbeats fresh, dispatches review alerts, provisions orders & binds WeChat."""
     interval = max(1.0, min(60.0, float(interval_seconds)))
     iterations = 0
     provisioned_count = 0
     dispatched_reviews = 0
     failed_reviews = 0
+    dispatched_wechat_binds = 0
+    loop_stop = stop_event or threading.Event()
+    wid = str(kwargs.get('worker_id') or f'prov-{os.getpid()}-{secrets.token_hex(3)}').strip()
     review_kwargs = {
         k: kwargs[k]
         for k in ('owner_state_dir', 'worker_id', 'offline', 'docker_bin', 'offline_sender')
         if k in kwargs
     }
+    review_kwargs.setdefault('worker_id', wid)
     prov_kwargs = {k: v for k, v in kwargs.items() if k != 'offline_sender'}
-    while max_iterations is None or iterations < max_iterations:
-        iterations += 1
-        did_provision = False
-        try:
-            res = provision_one_pending_order(tenants_root, **prov_kwargs)
-            if res.get('provisioned'):
-                provisioned_count += 1
-                did_provision = True
-        except (TenantError, OSError) as exc:
-            print(f'自动开通巡检异常：{_redact_review_tokens(exc)}', file=sys.stderr, flush=True)
-        try:
-            rev_res = dispatch_pending_review_notifications(tenants_root, **review_kwargs)
-            dispatched_reviews += int(rev_res.get('dispatched') or 0)
-            failed_reviews += int(rev_res.get('failed') or 0)
-        except (TenantError, OSError) as exc:
-            print(f'人工核款提醒巡检异常：{_redact_review_tokens(exc)}', file=sys.stderr, flush=True)
-        if did_provision and (max_iterations is None or iterations < max_iterations):
-            continue
-        if max_iterations is not None and iterations >= max_iterations:
-            break
-        time.sleep(interval)
+    prov_kwargs.setdefault('worker_id', wid)
+    prov_kwargs['wechat_worker_enabled'] = bool(enable_wechat_bind_worker)
+    wx_kwargs = {
+        k: kwargs[k]
+        for k in (
+            'https_env_file', 'owner_state_dir', 'base_https_compose', 'owner_network',
+            'gateway_container', 'caddy_image', 'skip_admission_check', 'skip_firewall_check',
+            'offline', 'docker_bin',
+        )
+        if k in kwargs
+    }
+    wechat_pool = _WeChatBindWorkerPool(max_workers=WECHAT_BIND_MAX_WORKERS, stop_event=loop_stop)
+
+    next_recovery = 0.0
+
+    try:
+        while max_iterations is None or iterations < max_iterations:
+            if loop_stop.is_set():
+                break
+            iterations += 1
+            if enable_wechat_bind_worker and time.monotonic() >= next_recovery:
+                next_recovery = time.monotonic() + 30.0
+                try:
+                    with tenants_lock(tenants_root) as root:
+                        for tid in load_registry(root)['tenants']:
+                            _cleanup_expired_login_stages(
+                                tenant_runtime_dir(root, tid).parent, docker_bin=str(wx_kwargs.get('docker_bin') or 'docker'),
+                            )
+                    recover_wechat_commit_intents(tenants_root, **wx_kwargs)
+                except (TenantError, OSError, subprocess.TimeoutExpired) as exc:
+                    print(f'微信提交与暂存目录恢复异常：{_redact_review_tokens(exc)}', file=sys.stderr, flush=True)
+            did_provision = False
+            try:
+                res = provision_one_pending_order(tenants_root, **prov_kwargs)
+                if res.get('provisioned'):
+                    provisioned_count += 1
+                    did_provision = True
+            except (TenantError, OSError) as exc:
+                print(f'自动开通巡检异常：{_redact_review_tokens(exc)}', file=sys.stderr, flush=True)
+            try:
+                rev_res = dispatch_pending_review_notifications(tenants_root, **review_kwargs)
+                dispatched_reviews += int(rev_res.get('dispatched') or 0)
+                failed_reviews += int(rev_res.get('failed') or 0)
+            except (TenantError, OSError) as exc:
+                print(f'人工核款提醒巡检异常：{_redact_review_tokens(exc)}', file=sys.stderr, flush=True)
+            if enable_wechat_bind_worker:
+                try:
+                    dispatched_wechat_binds += wechat_pool.dispatch_available(
+                        tenants_root, worker_id=wid, **wx_kwargs,
+                    )
+                except (TenantError, OSError) as exc:
+                    print(f'自助微信扫码派发异常：{_redact_review_tokens(exc)}', file=sys.stderr, flush=True)
+            if did_provision and (max_iterations is None or iterations < max_iterations):
+                continue
+            if max_iterations is not None and iterations >= max_iterations:
+                break
+            loop_stop.wait(interval)
+    finally:
+        if max_iterations is None:
+            loop_stop.set()
+            wechat_pool.wait_all(timeout=5.0)
     return {
         'ok': True,
         'iterations': iterations,
         'provisioned_count': provisioned_count,
         'dispatched_reviews': dispatched_reviews,
         'failed_reviews': failed_reviews,
+        'dispatched_wechat_binds': dispatched_wechat_binds,
     }
 
 
@@ -5788,7 +7363,8 @@ def main(argv: list[str] | None = None) -> int:
     p_wl.add_argument('--wait', action='store_true', help='阻塞等待扫码确认并完成跨账号隔离校验')
     p_wl.add_argument('--continue-challenge', default=None, help='继续之前的扫码挑战 ID（配合 --wait）')
     p_wl.add_argument('--timeout', type=int, default=WECHAT_LOGIN_DEFAULT_TIMEOUT_S, help='最长等待扫码秒数（10–600）')
-    p_wl.add_argument('--pin', default=None, help='微信要求二次校验时传入的验证码（配合 --continue-challenge --wait）')
+    p_wl.add_argument('--pin', default=None, help='微信要求二次校验时传入的验证码（建议使用 --pin-stdin 避免出现在命令行参数中）')
+    p_wl.add_argument('--pin-stdin', action='store_true', help='从标准输入私有读取微信二次校验数字验证码（1–16 位）')
     p_wl.add_argument('--apply', action='store_true', help='扫码确认后立即执行 apply 启动边车容器（配合 --wait）')
     p_wl.add_argument('--https-env', type=Path, default=None, help='https.env 路径（用于 --apply 及主实例防碰撞校验）')
     p_wl.add_argument('--base-https-compose', type=Path, default=None)
@@ -5803,6 +7379,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_dw = sub.add_parser('disable-wechat', help='停用租户微信通道并吊销 bridge.token（需 apply 停止并移除边车）')
     p_dw.add_argument('tenant_id')
+    p_dw.add_argument('--allow-self-serve', action='store_true', help='停用当前边车但允许租户稍后通过网页自助重绑微信')
+    p_dw.add_argument('--offline', action='store_true')
 
     p_pr = sub.add_parser('pair', help='为指定租户签发 10 分钟一次性设备配对码')
     p_pr.add_argument('tenant_id')
@@ -5970,7 +7548,11 @@ def main(argv: list[str] | None = None) -> int:
     p_psc = py_sub.add_parser('sync-capacity', help='同步宿主机容量、内存/磁盘余量、心跳与实例代次映射')
     p_psc.add_argument('--max-active-tenants', type=int, default=None)
     p_psc.add_argument('--no-provisioner', action='store_true')
+    p_psc.add_argument('--wechat-worker', action='store_true')
     p_psc.add_argument('--offline', action='store_true')
+
+    p_psta = py_sub.add_parser('sync-tenant-auth', help='同步活跃托管计费租户的 MCP 令牌哈希与微信边车状态到计费库')
+    p_psta.add_argument('--offline', action='store_true')
 
     for p_name, p_help in (
         ('provision-pending', '执行一次宿主机待开通订单领取与自动开通'),
@@ -6064,6 +7646,13 @@ def main(argv: list[str] | None = None) -> int:
                 print(info['terminal_qr'], file=sys.stderr, flush=True)
             print(f'挑战 ID：{info["challenge_id"]}，等待好友使用微信扫码确认…', file=sys.stderr, flush=True)
 
+        if args.pin and args.pin_stdin:
+            raise TenantError('--pin 与 --pin-stdin 不能同时使用')
+        eff_pin = args.pin
+        if args.pin_stdin:
+            eff_pin = sys.stdin.read(65).strip()
+            if not WECHAT_BIND_PIN_RE.fullmatch(eff_pin):
+                raise TenantError('从标准输入读取的微信安全验证码必须为 1 到 16 位 ASCII 数字')
         res = wechat_login_tenant(
             args.tenants_dir, args.tenant_id,
             qr_png=args.qr_png,
@@ -6080,14 +7669,20 @@ def main(argv: list[str] | None = None) -> int:
             render_terminal=not args.no_terminal_qr,
             invert_terminal_qr=args.invert_terminal_qr,
             scale=args.scale,
-            pin_code=args.pin,
+            pin_code=eff_pin,
             skip_firewall_check=args.skip_firewall_check,
             skip_admission_check=args.skip_admission_check,
             on_qr_ready=_emit_qr_stderr if args.wait else None,
             docker_bin=args.docker_bin,
         )
     elif args.command == 'disable-wechat':
-        res = disable_tenant_wechat(args.tenants_dir, args.tenant_id)
+        res = disable_tenant_wechat(
+            args.tenants_dir,
+            args.tenant_id,
+            block_self_serve=not args.allow_self_serve,
+            offline=args.offline,
+            docker_bin=args.docker_bin,
+        )
     elif args.command == 'pair':
         print(issue_tenant_pair_code(args.tenants_dir, args.tenant_id, offline=args.offline, docker_bin=args.docker_bin))
         return 0
@@ -6114,6 +7709,13 @@ def main(argv: list[str] | None = None) -> int:
             skip_admission_check=args.skip_admission_check,
             skip_firewall_check=args.skip_firewall_check,
         )
+        if res.get('pay_enabled'):
+            try:
+                res['tenant_auth_sync'] = sync_tenant_auth_to_billing(
+                    args.tenants_dir, docker_bin=args.docker_bin,
+                )
+            except TenantError as exc:
+                res['tenant_auth_sync_error'] = _redact_review_tokens(str(exc))[:180]
     elif args.command == 'list':
         res = list_tenants_summary(args.tenants_dir)
     elif args.command == 'firewall-rules':
@@ -6302,7 +7904,14 @@ def main(argv: list[str] | None = None) -> int:
             res = pay_sync_capacity(
                 args.tenants_dir,
                 provisioner_enabled=not args.no_provisioner,
+                wechat_worker_enabled=bool(args.wechat_worker),
                 max_active_tenants=args.max_active_tenants,
+                offline=args.offline,
+                docker_bin=args.docker_bin,
+            )
+        elif pc == 'sync-tenant-auth':
+            res = sync_tenant_auth_to_billing(
+                args.tenants_dir,
                 offline=args.offline,
                 docker_bin=args.docker_bin,
             )

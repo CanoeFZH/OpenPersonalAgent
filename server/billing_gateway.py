@@ -412,6 +412,88 @@ class BillingStore:
             'CREATE INDEX IF NOT EXISTS idx_pay_review_due '
             'ON payment_review_requests(notify_status, notify_next_attempt_at, requested_at)'
         )
+        BillingStore._init_wechat_bind_tables(conn)
+
+    @staticmethod
+    def _init_wechat_bind_tables(conn: sqlite3.Connection) -> None:
+        conn.execute('''CREATE TABLE IF NOT EXISTS tenant_auth_hashes(
+            tenant_id TEXT PRIMARY KEY,
+            instance_id TEXT NOT NULL,
+            mcp_token_hash TEXT NOT NULL,
+            bind_auth_gen INTEGER NOT NULL DEFAULT 1,
+            host_sync_seq INTEGER NOT NULL DEFAULT 0,
+            applied INTEGER NOT NULL DEFAULT 0,
+            managed_billing INTEGER NOT NULL DEFAULT 1,
+            wechat_enabled INTEGER NOT NULL DEFAULT 0,
+            wechat_sidecar_running INTEGER NOT NULL DEFAULT 0,
+            wechat_disabled_by_admin INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            verified_at TEXT NOT NULL DEFAULT ''
+        )''')
+        columns = {r[1] for r in conn.execute('PRAGMA table_info(tenant_auth_hashes)')}
+        if 'verified_at' not in columns:
+            conn.execute("ALTER TABLE tenant_auth_hashes ADD COLUMN verified_at TEXT NOT NULL DEFAULT ''")
+        conn.execute('''CREATE TABLE IF NOT EXISTS wechat_auth_full_snapshot(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            host_sync_seq INTEGER NOT NULL
+        )''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS wechat_revoked_mcp_hashes(
+            tenant_id TEXT NOT NULL,
+            instance_id TEXT NOT NULL,
+            token_hash TEXT NOT NULL,
+            PRIMARY KEY(tenant_id, instance_id, token_hash)
+        )''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS order_wechat_bind_grants(
+            order_id TEXT PRIMARY KEY REFERENCES payment_orders(order_id) ON DELETE CASCADE,
+            tenant_id TEXT NOT NULL,
+            instance_id TEXT NOT NULL,
+            bind_auth_gen INTEGER NOT NULL DEFAULT 1,
+            expires_at TEXT NOT NULL,
+            revoked_at TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS wechat_bind_sessions(
+            session_id TEXT PRIMARY KEY,
+            tenant_id TEXT NOT NULL,
+            instance_id TEXT NOT NULL,
+            order_id TEXT NOT NULL DEFAULT '',
+            auth_source TEXT NOT NULL CHECK(auth_source IN ('order_secret', 'mcp_token')),
+            bind_auth_gen INTEGER NOT NULL DEFAULT 1,
+            session_secret_hash TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN (
+                'requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted',
+                'committing', 'completed', 'expired', 'failed', 'cancelled'
+            )),
+            challenge_id TEXT NOT NULL DEFAULT '',
+            qr_png_b64 TEXT NOT NULL DEFAULT '',
+            pin_ciphertext_b64 TEXT NOT NULL DEFAULT '',
+            pin_nonce_b64 TEXT NOT NULL DEFAULT '',
+            pin_key_version INTEGER NOT NULL DEFAULT 0,
+            pin_attempts INTEGER NOT NULL DEFAULT 0,
+            worker_id TEXT NOT NULL DEFAULT '',
+            lease_gen INTEGER NOT NULL DEFAULT 0,
+            lease_until TEXT NOT NULL DEFAULT '',
+            error_code TEXT NOT NULL DEFAULT '',
+            error_message TEXT NOT NULL DEFAULT '',
+            client_ip_hash TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )''')
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_wechat_bind_active_tenant "
+            "ON wechat_bind_sessions(tenant_id) "
+            "WHERE status IN ('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted', 'committing')"
+        )
+        conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_wechat_bind_status_exp '
+            'ON wechat_bind_sessions(status, expires_at)'
+        )
+        conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_wechat_bind_ip_time '
+            'ON wechat_bind_sessions(client_ip_hash, created_at)'
+        )
 
     def _init_db(self) -> None:
         with self._lock, closing(self._connect()) as conn:
@@ -874,6 +956,22 @@ class BillingStore:
                 if row is None:
                     raise BillingError(f'租户 {tid} 尚未开通计费账户')
                 conn.execute('UPDATE billing_accounts SET status=?, updated_at=? WHERE tenant_id=?', (status, now_s, tid))
+                if status == 'frozen':
+                    conn.execute(
+                        "UPDATE order_wechat_bind_grants SET revoked_at=?, updated_at=? WHERE tenant_id=? AND revoked_at=''",
+                        (now_s, now_s, tid),
+                    )
+                    conn.execute(
+                        "UPDATE wechat_bind_sessions "
+                        "SET status='cancelled', qr_png_b64='', pin_ciphertext_b64='', pin_nonce_b64='', "
+                        "    worker_id='', lease_until='', error_code='account_frozen', error_message='计费账户已冻结，微信绑定已取消', updated_at=? "
+                        "WHERE tenant_id=? AND status IN ('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted')",
+                        (now_s, tid),
+                    )
+                    conn.execute(
+                        "UPDATE tenant_auth_hashes SET bind_auth_gen=bind_auth_gen+1, updated_at=? WHERE tenant_id=?",
+                        (now_s, tid),
+                    )
                 updated = conn.execute('SELECT * FROM billing_accounts WHERE tenant_id=?', (tid,)).fetchone()
                 conn.execute('COMMIT')
                 return self._format_account(updated)
@@ -1623,6 +1721,47 @@ def main(argv: list[str] | None = None) -> int:
     p_arn.add_argument('--error', default='')
     p_arn.add_argument('--retry-delay-seconds', type=int, default=15)
 
+    sub.add_parser('pay-sync-tenant-auth', help='同步租户 MCP 哈希与微信边车状态快照（JSON 从 stdin 读取）')
+
+    p_wrev = sub.add_parser('pay-wechat-revoke', help='撤销租户微信自助绑定资格与活跃扫码会话')
+    p_wrev.add_argument('tenant_id')
+    p_wrev.add_argument('--clear-auth', action='store_true')
+    p_wrev.add_argument('--disable-by-admin', action='store_true')
+    p_wrev.add_argument('--reason', default='auth_revoked')
+
+    p_wcs = sub.add_parser('pay-wechat-claim-session', help='原子领取一条待处理的自助微信扫码绑定会话')
+    p_wcs.add_argument('--worker-id', required=True)
+    p_wcs.add_argument('--lease-seconds', type=int, default=90)
+
+    p_wus = sub.add_parser('pay-wechat-update-session', help='更新租户微信扫码绑定会话进度与可选 QR PNG（JSON 从 stdin）')
+    p_wus.add_argument('session_id')
+    p_wus.add_argument('--worker-id', required=True)
+    p_wus.add_argument('--lease-gen', type=int, required=True)
+    p_wus.add_argument('--status', required=True, choices=('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted'))
+    p_wus.add_argument('--challenge-id', default=None)
+    p_wus.add_argument('--lease-seconds', type=int, default=90)
+    p_wus.add_argument('--read-qr-stdin', action='store_true')
+
+    p_wtp = sub.add_parser('pay-wechat-take-pin', help='原子取出并销毁密封的微信配对验证码')
+    p_wtp.add_argument('session_id')
+    p_wtp.add_argument('--worker-id', required=True)
+    p_wtp.add_argument('--lease-gen', type=int, required=True)
+
+    p_wbc = sub.add_parser('pay-wechat-begin-commit', help='原子竞争进入不可取消的 committing 提交阶段')
+    p_wbc.add_argument('session_id')
+    p_wbc.add_argument('--worker-id', required=True)
+    p_wbc.add_argument('--lease-gen', type=int, required=True)
+    p_wbc.add_argument('--lease-seconds', type=int, default=120)
+
+    p_wfs = sub.add_parser('pay-wechat-finish-session', help='写入微信扫码绑定会话最终结果并清理临时数据')
+    p_wfs.add_argument('session_id')
+    p_wfs.add_argument('--worker-id', required=True)
+    p_wfs.add_argument('--lease-gen', type=int, required=True)
+    p_wfs.add_argument('--outcome', required=True, choices=('completed', 'failed', 'expired', 'cancelled'))
+    p_wfs.add_argument('--error-code', default='')
+    p_wfs.add_argument('--error-message', default='')
+    p_wfs.add_argument('--force-recover', action='store_true')
+
     args = parser.parse_args(argv)
     if args.command == 'serve':
         app = BillingGatewayApp(args.billing_dir)
@@ -1720,12 +1859,29 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.command in ('retire-account', 'purge-account', 'revoke-activation'):
         tid = validate_tenant_id(args.tenant_id)
+        now_s = utc_now_iso()
         with closing(store._connect()) as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
             conn.execute(
                 "UPDATE payment_orders SET activation_ciphertext_b64='', activation_nonce_b64='', updated_at=? "
                 "WHERE target_tenant_id=? AND activation_claimed_at='' AND activation_ciphertext_b64!=''",
-                (utc_now_iso(), tid),
+                (now_s, tid),
+            )
+            conn.execute(
+                "UPDATE order_wechat_bind_grants SET revoked_at=?, updated_at=? "
+                "WHERE tenant_id=? AND revoked_at=''",
+                (now_s, now_s, tid),
+            )
+            conn.execute(
+                "UPDATE wechat_bind_sessions "
+                "SET status='cancelled', qr_png_b64='', pin_ciphertext_b64='', pin_nonce_b64='', "
+                "    error_code='auth_revoked', error_message='授权已撤销', updated_at=? "
+                "WHERE tenant_id=? AND status IN ('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted')",
+                (now_s, tid),
+            )
+            conn.execute(
+                "UPDATE tenant_auth_hashes SET applied=0, verified_at='', bind_auth_gen=bind_auth_gen+1, updated_at=? "
+                "WHERE tenant_id=?", (now_s, tid),
             )
             if args.command == 'purge-account':
                 conn.execute('DELETE FROM billing_accounts WHERE tenant_id=?', (tid,))
@@ -1821,6 +1977,7 @@ def main(argv: list[str] | None = None) -> int:
                 disk_free_mib=doc.get('disk_free_mib'),
                 provisioner_enabled=bool(doc.get('provisioner_enabled', True)),
                 provisioner_heartbeat_at=doc.get('provisioner_heartbeat_at'),
+                wechat_worker_heartbeat_at=doc.get('wechat_worker_heartbeat_at'),
                 instance_map=doc.get('instance_map'),
                 from_locked_registry=doc.get('from_locked_registry') is True,
             )
@@ -1881,6 +2038,68 @@ def main(argv: list[str] | None = None) -> int:
                 owner_notification_id=args.owner_notification_id,
                 error_message=args.error,
                 retry_delay_seconds=args.retry_delay_seconds,
+            )
+        elif args.command == 'pay-sync-tenant-auth':
+            raw_in = sys.stdin.read(262145).strip()
+            doc = json.loads(raw_in) if raw_in else {}
+            if not isinstance(doc, dict):
+                raise BillingError('pay-sync-tenant-auth stdin 必须为 JSON 对象')
+            res = pstore.sync_tenant_auth_hashes(
+                host_sync_seq=int(doc.get('host_sync_seq') or 0),
+                tenants=list(doc.get('tenants') or []),
+                full_snapshot=bool(doc.get('full_snapshot', False)),
+            )
+        elif args.command == 'pay-wechat-revoke':
+            res = pstore.revoke_tenant_wechat_bind(
+                args.tenant_id,
+                clear_auth=bool(args.clear_auth),
+                disable_by_admin=bool(args.disable_by_admin),
+                reason=args.reason,
+            )
+        elif args.command == 'pay-wechat-claim-session':
+            res = pstore.claim_wechat_bind_session_lease(
+                args.worker_id,
+                lease_seconds=args.lease_seconds,
+            )
+        elif args.command == 'pay-wechat-update-session':
+            qr_b64 = None
+            if args.read_qr_stdin:
+                raw_in = sys.stdin.read(131073).strip()
+                doc = json.loads(raw_in) if raw_in else {}
+                if not isinstance(doc, dict):
+                    raise BillingError('pay-wechat-update-session stdin 必须为 JSON 对象')
+                qr_b64 = str(doc.get('qr_png_b64') or '')
+            res = pstore.update_wechat_bind_session(
+                args.session_id,
+                worker_id=args.worker_id,
+                lease_gen=args.lease_gen,
+                status=args.status,
+                challenge_id=args.challenge_id,
+                qr_png_b64=qr_b64,
+                lease_seconds=args.lease_seconds,
+            )
+        elif args.command == 'pay-wechat-take-pin':
+            res = pstore.take_wechat_bind_pin(
+                args.session_id,
+                worker_id=args.worker_id,
+                lease_gen=args.lease_gen,
+            )
+        elif args.command == 'pay-wechat-begin-commit':
+            res = pstore.begin_wechat_bind_commit(
+                args.session_id,
+                worker_id=args.worker_id,
+                lease_gen=args.lease_gen,
+                lease_seconds=args.lease_seconds,
+            )
+        elif args.command == 'pay-wechat-finish-session':
+            res = pstore.finish_wechat_bind_session(
+                args.session_id,
+                worker_id=args.worker_id,
+                lease_gen=args.lease_gen,
+                outcome=args.outcome,
+                error_code=args.error_code,
+                error_message=args.error_message,
+                force_recover=bool(args.force_recover),
             )
         else:
             parser.error('未知支付命令')
