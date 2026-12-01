@@ -190,7 +190,7 @@ def format_help():
 
 def format_config(cfg):
     level = cfg.get('level', 'balanced')
-    mem_mode = cfg.get('memory_mode', 'confirm')
+    mem_mode = cfg.get('memory_mode', 'auto')
     max_l2 = cfg.get('max_l2_per_day', DEFAULT_MAX_L2_PER_DAY)
     qh = cfg.get('quiet_hours', DEFAULT_QUIET_HOURS)
     return (
@@ -213,7 +213,7 @@ def format_status(state):
     threads = state.get('threads') or []
     actions = state.get('actions') or []
     level = cfg.get('level', 'balanced')
-    mem_mode = cfg.get('memory_mode', 'confirm')
+    mem_mode = cfg.get('memory_mode', 'auto')
     lines = [
         '主动助手状态：',
         f"· 主动级别：{PROACTIVE_LEVEL_LABELS.get(level, level)}",

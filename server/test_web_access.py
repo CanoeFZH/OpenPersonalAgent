@@ -1,9 +1,13 @@
 """Public-web tests use synthetic pages and mocked DNS/transport, never the internet."""
+import base64
 import gzip
 import json
+from pathlib import Path
 import socket
+import tempfile
 import unittest
 from unittest import mock
+from urllib.parse import quote
 from . import web_access as web
 
 
@@ -98,6 +102,104 @@ class WebAccessTests(unittest.TestCase):
         self.assertEqual([c.args[1] for c in request.call_args_list], ['93.184.216.34', '8.8.8.8'])
         self.assertEqual(resolver.call_count, 1)
 
+    def test_pa129_nested_wrappers_rechecked_before_dns_and_return_canonical_target(self):
+        target = 'https://Ｍ．ＸＶＩＤＥＯＳ．ＣＯＭ。/a'
+        def bing(url):
+            encoded = base64.urlsafe_b64encode(url.encode()).decode().rstrip('=')
+            return 'https://www.bing.com/ck/a?u=a1' + encoded
+
+        def duck(url):
+            return 'https://duckduckgo.com/l/?uddg=' + quote(quote(url, safe=''), safe='')
+
+        for url in (bing(target), duck(target), duck(bing(target)), 'https://%78videos.com/',
+                    'https://duckduckgo.com/l/?uddg=https://example.org&uddg=https://xvideos.com'):
+            with self.subTest(url=url):
+                self.assertTrue(web.is_blocked_public_url(url))
+                client, resolver, requester = self.client()
+                self.assertEqual(client.fetch(url)['status'], 'error')
+                resolver.assert_not_called()
+                requester.assert_not_called()
+        client, resolver, requester = self.client(response(status=302, location=bing(target)))
+        self.assertTrue(client.fetch('https://example.org/redirect')['blocked'])
+        self.assertEqual(resolver.call_count, 1)
+        self.assertEqual(requester.call_count, 1)
+        clean = 'https://www.sussex.ac.uk/p?a=x%26y'
+        rows = client._clean_results([{'title': 'Sussex results', 'url': duck(bing(clean))}], query='Sussex')
+        self.assertEqual([row['url'] for row in rows], [clean])
+
+    def test_pa129_normalized_private_labels_and_tenant_blocked_redirect(self):
+        for url in ('https://ｌｏｃａｌｈｏｓｔ/', 'https://example。local/'):
+            with self.subTest(url=url), self.assertRaises(web.WebError):
+                web.normalize_url(url)
+        calls = []
+        def redirect(url, *args):
+            calls.append(url)
+            return {'status': 302, 'headers': {'location': 'https://xvideos.com/doc'}, 'body': b''}
+        access = web.WebAccess(resolver=lambda *args: ['93.184.216.34'],
+                                      requester=redirect, strict_tenant_egress=True)
+        result = access.fetch('https://paper.example.org/')
+        self.assertTrue(result['blocked'])
+        self.assertEqual(calls, ['https://paper.example.org/'])
+
+    def test_pa129_zero_budget_starts_no_dns_and_short_budget_is_preserved(self):
+        for method, value in (('search', 'example'), ('fetch', 'https://example.org'), ('weather', '深圳')):
+            for seconds in (0, -1, float('nan')):
+                with self.subTest(method=method, seconds=seconds):
+                    client, resolver, requester = self.client()
+                    self.assertEqual(getattr(client, method)(value, timeout=seconds)['status'], 'error')
+                    resolver.assert_not_called()
+                    requester.assert_not_called()
+        client, resolver, requester = self.client(response(PAGE))
+        with mock.patch.object(web.time, 'monotonic', return_value=100):
+            self.assertEqual(client.fetch('https://example.org', timeout=0.02)['status'], 'ok')
+        self.assertAlmostEqual(resolver.call_args.args[2], 0.02)
+        self.assertAlmostEqual(requester.call_args.args[2], 0.02)
+
+    def test_pa129_short_query_requires_entity_and_subject(self):
+        samples = [
+            ('周黎安 行政发包制 最新', '周黎安教授最新行程', False),
+            ('湘彬萱 牡丹园 口碑', '牡丹园周边口碑', False),
+            ('John Smith climate', 'John Doe climate', False),
+            ('John Smith climate policy economics', 'John Doe climate policy economics', False),
+            ('Anthropic critical thinking', 'Critical thinking in childhood', False),
+            ('iPhone 16 Pro price', 'iPhone 15 Pro pricing', False),
+            ('ChatGPT pricing', 'OpenAI Sora pricing', False),
+            ('上海天气', '上海烹饪资讯', False),
+            ('欧阳娜娜', '欧阳娜拉发布新专辑', False),
+            ('华为 最新', '最新交通消息', False),
+            ('Python', 'Pythonesque comedy', False),
+            ('华为 最新', 'Huawei news', True),
+            ('张和明', '张和明简介', True),
+            ('ＮＶＩＤＩＡ gross margin', '英伟达毛利率报告', True),
+            ('论文2401.12345摘要', 'arXiv:2401.12345v2', True),
+            ('iPhone 16 Pro price', 'iPhone16 Pro pricing', True),
+            ('机器学习', '机器学习中的希腊字母 λ', True),
+        ]
+        for query, title, expected in samples:
+            with self.subTest(query=query, title=title):
+                items = [{'title': title, 'url': 'https://example.org/a'}]
+                self.assertEqual(bool(web.filter_search_results(query, items)), expected)
+
+    def test_pa129_late_relevant_duplicate_is_retained_in_web_and_news_batches(self):
+        rows = ['<item><title>Report</title><link>https://example.org/old</link></item>'] * 30
+        rows.append('<item><title>Report</title><link>https://example.org/right</link>'
+                    '<description>Project Acorn</description></item>')
+        body = ('<rss><channel>' + ''.join(rows) + '</channel></rss>').encode()
+        for query in ('Project Acorn', 'latest Project Acorn'):
+            with self.subTest(query=query):
+                client, _, _ = self.client(response(body), response(body))
+                self.assertEqual([r['url'] for r in client.search(query)['results']], ['https://example.org/right'])
+
+    def test_pa129_login_wall_checks_host_and_preserves_short_technical_article(self):
+        wall = b'<title>Sign in to continue</title><div id="js_content">' + b'Sign in to continue. ' * 160 + b'</div>'
+        with self.assertRaises(web.WebError):
+            web.parsed_page(wall, 'text/html', url='https://example.org/wall')
+        article = (b'<title>OAuth login design</title><article>Our OAuth guide explains how to display a CAPTCHA '
+                   b'and rotate the access token when a user authenticates to a web service.</article>')
+        self.assertIn('rotate the access token', web.parsed_page(article, 'text/html')[1])
+        plain = b'<script>secret markup placeholder only</script>Article text on SQLite data consistency.'
+        self.assertEqual(web.parsed_page(plain, 'text/plain')[1], 'Article text on SQLite data consistency.')
+
     def test_https_uses_numeric_connection_and_original_sni_without_authentication(self):
         sock = mock.Mock()
         conn = mock.Mock()
@@ -166,7 +268,7 @@ class WebAccessTests(unittest.TestCase):
 
     def test_bing_search_parses_bounded_results_and_filters_unsafe_links(self):
         items = '<item><title>bad</title><link>http://127.0.0.1/private</link></item>'
-        items += ''.join('<item><title>Source %s</title><link>https://example.com/%s</link><description>Actual search excerpt %s.</description></item>' % (n, n, n) for n in range(8))
+        items += ''.join('<item><title>Python official documentation source %s</title><link>https://example.com/%s</link><description>Actual search excerpt %s for Python documentation.</description></item>' % (n, n, n) for n in range(8))
         rss = ('<rss><channel>' + items + '</channel></rss>').encode()
         client, _, requester = self.client(response(rss, 'application/rss+xml'))
         result = client.search('Python official documentation')
@@ -358,6 +460,110 @@ class WebAccessTests(unittest.TestCase):
              mock.patch.object(web.threading, 'Timer'):
             with self.assertRaises(web.WebError):
                 web.transport('https://mp.weixin.qq.com/s/gz-bomb', '93.184.216.34', 10, 1024)
+
+
+class AgentWebTransportIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        from .agent import Agent
+        from .store import Store
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        store = Store(Path(temp.name) / 'state.sqlite3', 'synthetic-owner')
+        self.addCleanup(store.close)
+        self.agent = Agent(store, demo=False)
+        self.agent.base = 'https://example.invalid/v1'
+        self.agent.key = 'sk-stub'
+        self.agent.model = 'stub'
+        self.agent.mode = 'model'
+
+    def install_web(self, pages):
+        self.requests = []
+        self.resolver = mock.Mock(return_value=['93.184.216.34'])
+
+        def send(url, address, timeout, max_bytes):
+            self.requests.append(url)
+            if url.startswith('https://www.bing.com/search?'):
+                return response(
+                    b'<rss><channel><item><title>Atlas report</title>'
+                    b'<link>https://source.example.org/start</link>'
+                    b'<description>Atlas data</description></item></channel></rss>', 'application/rss+xml')
+            return pages[url]
+
+        self.agent.web = web.WebAccess(requester=send, resolver=self.resolver)
+
+    def chat(self, text, message_id, steps):
+        payloads = []
+        scripted = iter(steps)
+
+        def model(messages):
+            payload = json.loads(messages[-1]['content'])
+            if 'untrusted_tool_results' in payload:
+                payloads.append(payload['untrusted_tool_results'])
+            return next(scripted)
+
+        with mock.patch.object(self.agent, '_request_model', side_effect=model):
+            result = self.agent.chat(text, message_id)
+        return result['reply'], payloads
+
+    def test_pa129_blocked_redirect_cannot_be_cited_after_search_or_direct_fetch(self):
+        start = 'https://source.example.org/start'
+        blocked = 'https://m.xvideos.com/end'
+        for tool, query in (({'tool': 'web_search', 'query': 'Atlas report'}, '查 Atlas report'),
+                            ({'tool': 'web_fetch', 'url': start}, '读取 ' + start)):
+            with self.subTest(tool=tool['tool']):
+                self.install_web({start: response(status=302, location=blocked)})
+                reply, payloads = self.chat(query, tool['tool'], [
+                    {'tool_calls': [tool]},
+                    {'reply': f'资料 [S1] 见 [链接]({start}) 和 {blocked}', 'actions': []},
+                ])
+                self.assertEqual(self.requests.count(start), 1)
+                self.assertNotIn('m.xvideos.com', [call.args[0] for call in self.resolver.call_args_list])
+                self.assertNotIn(blocked, self.requests)
+                self.assertNotIn('source.example.org', json.dumps(payloads))
+                self.assertNotIn('xvideos.com', json.dumps(payloads))
+                for leaked in ('[S1]', '来源：', start, blocked):
+                    self.assertNotIn(leaked, reply)
+
+    def test_pa129_redirect_alias_reuse_and_last_120_chars_of_turn_budget(self):
+        start = 'https://source.example.org/start'
+        canonical = 'https://source.example.org/atlas'
+        urls = ['https://source.example.org/' + suffix for suffix in ('b', 'c', 'd', 'over')]
+        pages = {
+            start: response(status=302, location='/atlas'),
+            canonical: response(b'A' * 1780, 'text/plain'),
+            urls[0]: response(b'B' * 3600, 'text/plain'),
+            urls[1]: response(b'C' * 500, 'text/plain'),
+            urls[2]: response(b'D' * 1800, 'text/plain'),
+        }
+        self.install_web(pages)
+        reply, payloads = self.chat('查 Atlas report', 'atlas-budget', [
+            {'tool_calls': [
+                {'tool': 'web_search', 'query': 'Atlas report'},
+                {'tool': 'web_fetch', 'url': urls[0]}, {'tool': 'web_fetch', 'url': urls[1]},
+            ]},
+            {'tool_calls': [
+                {'tool': 'web_fetch', 'url': start}, {'tool': 'web_fetch', 'url': urls[2]},
+                {'tool': 'web_fetch', 'url': urls[3]},
+            ]},
+            {'reply': '已查阅资料 [S1, S2, S3, S4]。', 'actions': []},
+        ])
+        first, second = payloads
+        article = first[0]['results'][0]
+        self.assertEqual((article['source_id'], article['url']), ('S1', canonical))
+        self.assertEqual(self.requests[1:], [start, canonical, *urls[:3]])
+        reused = second[0]['page']
+        self.assertEqual(reused['source_id'], article['source_id'])
+        self.assertTrue(reused['reused'])
+        self.assertNotIn('text', reused)
+        self.assertNotIn('snippet', reused)
+        last = second[1]['page']
+        self.assertTrue(last['truncated'])
+        self.assertEqual(last['text'], 'D' * 120)
+        evidence = [article, first[1]['page'], first[2]['page'], last]
+        self.assertEqual(sum(len(s.get('text', '')) + len(s.get('snippet', '')) for s in evidence), 6000)
+        self.assertFalse(second[2]['ok'])
+        self.assertEqual(reply.count(canonical), 1)
+        self.assertNotIn(start, reply)
 
 
 if __name__ == '__main__':

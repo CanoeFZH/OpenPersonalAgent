@@ -57,7 +57,7 @@ class WebAgentTests(unittest.TestCase):
         }
         with mock.patch.object(self.agent, '_request_model', side_effect=[
             {'tool_calls': [{'tool': 'web_search', 'query': 'Python 3.13 新特性'}]},
-            {'reply': '主要新特性如下。', 'actions': []},
+            {'reply': '主要新特性如下 [S1]。', 'actions': []},
         ]):
             res = self.agent.chat('搜一下 Python 3.13 新特性', 'w2')
         self.agent.web.search.assert_called_once_with('Python 3.13 新特性')
@@ -72,7 +72,7 @@ class WebAgentTests(unittest.TestCase):
         self.agent.web.fetch.return_value = {'status': 'error', 'error': '需要登录'}
         with mock.patch.object(self.agent, '_request_model', side_effect=[
             {'tool_calls': [{'tool': 'web_search', 'query': '某报道'}]},
-            {'reply': '根据搜索摘要可知……', 'actions': []},
+            {'reply': '根据搜索摘要可知 [S1]……', 'actions': []},
         ]):
             res = self.agent.chat('查一下某报道', 'w3')
         self.assertIn('仅搜索摘要', res['reply'])
@@ -190,7 +190,7 @@ class WebAgentTests(unittest.TestCase):
         }
         with mock.patch.object(self.agent, '_request_model', side_effect=[
             {'tool_calls': [{'tool': 'web_search', 'query': 'Gemini 最新版本'}]},
-            {'reply': '根据最新公开资料，官方刚发布了新版本更新。', 'actions': []},
+            {'reply': '根据最新公开资料，官方刚发布了新版本更新 [S1]。', 'actions': []},
         ]):
             res = self.agent.chat('最近 Gemini 有什么新版本？', 'w-fresh')
         self.agent.web.search.assert_called_once_with('Gemini 最新版本')

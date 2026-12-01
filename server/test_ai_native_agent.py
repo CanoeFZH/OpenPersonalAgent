@@ -105,7 +105,7 @@ class AINativeAgentTests(unittest.TestCase):
                 ],
             },
             {
-                'reply': '综合检索结果：新版本已发布，北京今天多云。另见 https://fake.invalid/made-up',
+                'reply': '综合检索结果：新版本已发布 [S1][S3]，北京今天多云 [S2]。另见 https://fake.invalid/made-up',
                 'actions': [],
             },
         ]
@@ -164,8 +164,17 @@ class AINativeAgentTests(unittest.TestCase):
                 {'op': 'add_feedback', 'note': '希望简报更精炼'},
             ],
         }
+        # Ungrounded model-invented memories (not in user text) must be rejected.
+        with patch.object(self.app.agent, '_request_model', return_value={
+            'reply': '已记住。',
+            'actions': [{'op': 'add_memory', 'text': '我在杭州做架构师', 'topic': 'location'}],
+        }):
+            r_ungrounded = self.app.agent.chat('帮我建一下这些', 'act-ungrounded', allow_proactive_run=True)
+        self.assertEqual(self.app.store.list_memories(), [])
+        self.assertIn('未实际改动长期记忆', r_ungrounded['reply'])
+
         with patch.object(self.app.agent, '_request_model', return_value=plan_1):
-            r1 = self.app.agent.chat('帮我建一下这些', 'act-1')
+            r1 = self.app.agent.chat('我在杭州做架构师，我对海鲜过敏，帮我建一下这些', 'act-1', allow_proactive_run=True)
         self.assertIn('敏感号码或凭据', r1['reply'])
         items = self.app.store.list_items()
         routines = self.app.store.list_routines()
@@ -195,7 +204,7 @@ class AINativeAgentTests(unittest.TestCase):
             ],
         }
         with patch.object(self.app.agent, '_request_model', return_value=plan_2):
-            r2 = self.app.agent.chat('更新一下并记录这个case', 'act-2')
+            r2 = self.app.agent.chat('我现在搬到深圳了，忘掉海鲜过敏，更新一下并记录这个case', 'act-2', allow_proactive_run=True)
         self.assertEqual(self.app.store.get_item(item_id)['status'], 'done')
         self.assertEqual(len(self.app.store.list_routines()), 1)
         self.assertEqual(self.app.store.list_routines()[0]['time_hm'], '08:30')
@@ -210,7 +219,7 @@ class AINativeAgentTests(unittest.TestCase):
         with patch.object(self.app.agent, '_request_model', return_value={
             'reply': '已暂停记忆。', 'actions': [{'op': 'set_memory_enabled', 'enabled': False}],
         }):
-            self.app.agent.chat('暂停记忆', 'act-pause')
+            self.app.agent.chat('暂停记忆', 'act-pause', allow_proactive_run=True)
         self.assertFalse(self.app.store.memory_enabled())
 
         seen_ctx = {}

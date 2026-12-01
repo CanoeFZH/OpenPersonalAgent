@@ -35,7 +35,7 @@ Watch Radar tracks official announcements, releases, pricing/API changes, earnin
 
 - `/proactive` — Inspect active level, daily/weekly L2 quota, muted topics, and recent actions
 - `/proactive config level off | quiet | balanced`
-- `/proactive config memory confirm | auto`
+- `/proactive config memory confirm | auto` *(default: `auto` — verified owner turns auto-write high-confidence memories with atomic rollback via `/proactive undo [id]`, while `memory_hygiene` cleanups always wait for explicit `/proactive confirm <id>`)*
 - `/proactive config max_l2 0 | 1 | 2`
 - `/proactive config quiet_hours 22:30-08:30`
 - `/proactive confirm <id>` / `/proactive dismiss <id>` / `/proactive undo [id]`

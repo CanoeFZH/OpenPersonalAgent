@@ -25,12 +25,24 @@ class PersonalMemoryTests(unittest.TestCase):
         self.store.close()
         self.temp.cleanup()
 
-    def ask(self, text, response, channel='wechat:owner'):
+    def ask(self, text, response, channel='wechat:owner', *, standalone_text=True, allow_proactive_run=True):
         self.turn += 1
         with mock.patch.object(self.agent, '_request_model', return_value=response) as m:
-            res = self.agent.chat(text, f'mem-{self.turn}', channel=channel)
+            res = self.agent.chat(
+                text, f'mem-{self.turn}', channel=channel,
+                standalone_text=standalone_text,
+                allow_proactive_run=allow_proactive_run,
+            )
             ctx = json.loads(m.call_args.args[0][1]['content']) if m.called else None
             return res, ctx
+
+    def test_unverified_non_standalone_wechat_rejects_memory_write(self):
+        self.ask(
+            '我平时喜欢喝美式',
+            {'reply': '已记住。', 'actions': [{'op': 'add_memory', 'text': '我平时喜欢喝美式', 'topic': 'diet'}]},
+            standalone_text=False, allow_proactive_run=False,
+        )
+        self.assertEqual(self.store.list_memories(), [])
 
     def test_user_preference_persists_with_original_source_without_creating_task(self):
         res, _ = self.ask('我平时喜欢喝美式，回答请先给结论。', {

@@ -4,6 +4,7 @@ import hmac
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import selectors
@@ -64,7 +65,8 @@ CODEX_OFF = (
 
 def _run_timeout_override(raw):
     try:
-        return max(2, min(int(float(raw)), RUN_TIMEOUT))
+        seconds = float(raw)
+        return max(0.0, min(seconds, RUN_TIMEOUT)) if math.isfinite(seconds) else None
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -79,6 +81,13 @@ class WorkerError(Exception):
         self.upstream_status = sanitize_label('status', upstream_status)
         self.retry_after_seconds = retry_after_seconds
         self.provider = sanitize_label('provider', provider) if provider else None
+
+
+def _remaining_run_budget(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise WorkerError('Harness 执行超时', stage='worker', kind='worker_timeout', upstream_status='none')
+    return seconds
 
 
 def read_token(path):
@@ -153,7 +162,7 @@ def _read_error_meta(path):
         return None, None
 
 
-def _reap_process_group(pid):
+def _reap_process_group(pid, *, deadline=None):
     if not isinstance(pid, int) or pid <= 0:
         return
     try:
@@ -161,6 +170,8 @@ def _reap_process_group(pid):
     except (ProcessLookupError, PermissionError, OSError):
         return
     reap_deadline = time.monotonic() + 2.0
+    if deadline is not None:
+        reap_deadline = min(reap_deadline, deadline)
     while time.monotonic() < reap_deadline:
         try:
             os.killpg(pid, 0)
@@ -188,6 +199,7 @@ def run_process(args, cwd, env, payload=b'', timeout=RUN_TIMEOUT, *, controlled_
                             stderr=subprocess.DEVNULL, start_new_session=True)
         if pass_fds:
             popen_kwargs['pass_fds'] = tuple(pass_fds)
+        _remaining_run_budget(deadline)
         proc = subprocess.Popen(args, **popen_kwargs)
         if on_start is not None:
             on_start(proc.pid)
@@ -875,7 +887,7 @@ class Harness:
     def reason(self):
         return self.health()['reason']
 
-    def _preempt_background_oauth(self):
+    def _preempt_background_oauth(self, *, deadline=None):
         with self._bg_state_lock:
             cancel_ev = self._bg_cancel
             pgid = self._bg_pgid
@@ -888,12 +900,16 @@ class Harness:
                 os.killpg(pgid, signal.SIGTERM)
             except (ProcessLookupError, PermissionError, OSError):
                 pass
-        if done_ev is not None and not done_ev.wait(timeout=1.6):
+        if done_ev is not None:
+            grace = 1.6 if deadline is None else min(1.6, max(0.0, deadline - time.monotonic()))
+            if done_ev.wait(timeout=grace):
+                return
             with self._bg_state_lock:
                 pgid = self._bg_pgid
             if isinstance(pgid, int) and pgid > 0:
-                _reap_process_group(pgid)
-            done_ev.wait(timeout=2.0)
+                _reap_process_group(pgid, deadline=deadline)
+            remaining = 2.0 if deadline is None else min(2.0, max(0.0, deadline - time.monotonic()))
+            done_ev.wait(timeout=remaining)
 
     def run(self, messages, *, skip_health=False, is_background=False, timeout_override=None):
         return self._execute(
@@ -1069,6 +1085,7 @@ class Harness:
                               provider='agy-oauth' if self.provider == 'agy-oauth' else None) from None
 
     def _execute_agy_oauth(self, body, *, media=False, is_background=False, timeout_override=None):
+        deadline = time.monotonic() + (RUN_TIMEOUT if timeout_override is None else timeout_override)
         agy_mod = _agy_oauth_module()
         cancel_ev = None
         done_ev = None
@@ -1079,7 +1096,10 @@ class Harness:
                 with self._bg_state_lock:
                     self._fg_waiters += 1
                     fg_registered = True
-                self._preempt_background_oauth()
+                if timeout_override is None:
+                    self._preempt_background_oauth()
+                else:
+                    self._preempt_background_oauth(deadline=deadline)
             else:
                 cancel_ev = threading.Event()
                 done_ev = threading.Event()
@@ -1105,14 +1125,16 @@ class Harness:
                         pass
 
             try:
+                eff_lock_timeout = min(float(self.agy_lock_timeout), _remaining_run_budget(deadline))
                 with agy_mod.acquire_agy_home_lock(
-                    self.agy_home, timeout=self.agy_lock_timeout, cancel_event=cancel_ev,
+                    self.agy_home, timeout=eff_lock_timeout, cancel_event=cancel_ev,
                 ) as lock_fd:
                     if is_background:
                         with self._bg_state_lock:
                             if self._fg_waiters > 0 or (cancel_ev is not None and cancel_ev.is_set()):
                                 raise agy_mod.HomeLockPreempted()
                     # Re-check policy, binary, home, credentials, and cooldown AFTER acquiring HOME lock.
+                    _remaining_run_budget(deadline)
                     live_health = self._oauth_health()
                     if not live_health['ready']:
                         reason = live_health['reason']
@@ -1120,6 +1142,7 @@ class Harness:
                                     else 'worker_not_ready')
                         raise WorkerError(reason, stage='worker', kind=err_kind,
                                           upstream_status='none', provider='agy-oauth')
+                    _remaining_run_budget(deadline)
                     with tempfile.TemporaryDirectory(prefix='pa-harness-') as directory:
                         tmp_dir = Path(directory)
                         cwd, env = private_env(tmp_dir)
@@ -1143,7 +1166,7 @@ class Harness:
                         try:
                             return run_process(
                                 args, cwd, env, body,
-                                timeout=timeout_override or RUN_TIMEOUT,
+                                timeout=_remaining_run_budget(deadline),
                                 controlled_adapter=True,
                                 error_meta_path=err_meta,
                                 cancel_event=cancel_ev,
@@ -1182,6 +1205,9 @@ class Harness:
                     done_ev.set()
 
     def _execute(self, payload, *, media=False, skip_health=False, is_background=False, timeout_override=None):
+        requested = _run_timeout_override(timeout_override)
+        deadline = time.monotonic() + (RUN_TIMEOUT if requested is None else requested)
+        _remaining_run_budget(deadline)
         if not skip_health:
             health = self.health()
             if not health['ready']:
@@ -1193,7 +1219,10 @@ class Harness:
                                   provider='agy-oauth' if self.provider == 'agy-oauth' else None)
         body = json.dumps(payload, ensure_ascii=(self.provider != 'agy-oauth'), separators=(',', ':')).encode('utf-8')
         if self.provider == 'agy-oauth':
-            raw = self._execute_agy_oauth(body, media=media, is_background=is_background, timeout_override=timeout_override)
+            if timeout_override is not None:
+                raw = self._execute_agy_oauth(body, media=media, is_background=is_background, timeout_override=_remaining_run_budget(deadline))
+            else:
+                raw = self._execute_agy_oauth(body, media=media, is_background=is_background)
         else:
             with tempfile.TemporaryDirectory(prefix='pa-harness-') as directory:
                 cwd, env = private_env(Path(directory))
@@ -1222,7 +1251,7 @@ class Harness:
                         args.append('--media')
                     raw = run_process(
                         args, cwd, env, body,
-                        timeout=timeout_override or RUN_TIMEOUT,
+                        timeout=_remaining_run_budget(deadline),
                         controlled_adapter=True,
                         error_meta_path=err_meta,
                         kill_pgrp_on_exit=True,
@@ -1237,7 +1266,7 @@ class Harness:
                         body = PROMPT.encode() + body
                     raw = run_process(
                         args, cwd, env, body,
-                        timeout=timeout_override or RUN_TIMEOUT,
+                        timeout=_remaining_run_budget(deadline),
                         controlled_adapter=(self.kind in ADAPTER_KINDS),
                     )
         try:
@@ -1406,6 +1435,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != '/v1/run' and not media:
             self.reply(404, {'error': '接口不存在'})
             return
+        run_budget = _run_timeout_override(self.headers.get('X-Personal-Agent-Timeout')) if not media else None
+        if run_budget is not None and self.headers.get('X-Personal-Agent-Priority') == 'background':
+            run_budget = min(run_budget, 60)
+        deadline = time.monotonic() + run_budget if run_budget is not None else None
+        if run_budget == 0:
+            self.reply(502, {'error': 'Harness 请求时间已用尽', 'stage': 'worker',
+                             'kind': 'worker_timeout', 'upstream_status': 'none'})
+            return
         # For OAuth Antigravity workers, inspect lock-free OAuth security/config health AND pre-body
         # mode/media checks BEFORE slot acquisition so a busy slot NEVER turns a tampered OAuth
         # policy (`proxy_config`) into `429 worker_busy` that could fall over to DeepSeek, while
@@ -1463,6 +1500,8 @@ class Handler(BaseHTTPRequestHandler):
         t0 = time.monotonic()
         stage_label = 'media' if media else 'worker'
         try:
+            if deadline is not None:
+                _remaining_run_budget(deadline)
             health = self._harness_health()
             self.server.metrics.set_gauge('pa_worker_ready', 1 if health.get('ready') else 0)
             is_oauth_worker = (getattr(self.server.harness, 'provider', None) == 'agy-oauth')
@@ -1525,9 +1564,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 msgs = messages_from(payload)
                 if isinstance(self.server.harness, Harness):
-                    bg_timeout = _run_timeout_override(self.headers.get('X-Personal-Agent-Timeout')) if is_background else None
-                    if bg_timeout is not None:
-                        result = self.server.harness.run(msgs, skip_health=True, is_background=is_background, timeout_override=bg_timeout)
+                    if deadline is not None:
+                        result = self.server.harness.run(
+                            msgs, skip_health=True, is_background=is_background,
+                            timeout_override=_remaining_run_budget(deadline),
+                        )
                     else:
                         result = self.server.harness.run(msgs, skip_health=True, is_background=is_background)
                 else:

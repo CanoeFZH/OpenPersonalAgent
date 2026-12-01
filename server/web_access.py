@@ -4,6 +4,8 @@ Transport uses a validated numeric address while TLS verifies the original host.
 An existing unauthenticated loopback HTTP proxy may tunnel that numeric address.
 Search snippets and page contents remain untrusted source data for the caller.
 """
+import base64
+import binascii
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import html
@@ -11,14 +13,16 @@ from html.parser import HTMLParser
 import http.client
 import ipaddress
 import json
+import math
 import queue
 import re
 import socket
 import ssl
 import threading
 import time
+import unicodedata
 import urllib.request
-from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
 import zlib
 
@@ -106,6 +110,10 @@ class ConnectionFailure(WebError):
     pass
 
 
+class BlockedWebTarget(WebError):
+    """The requested URL or a redirect was denied by the domain policy."""
+
+
 def timestamp():
     return datetime.now(timezone(timedelta(hours=8))).isoformat(timespec='seconds')
 
@@ -130,7 +138,7 @@ def normalize_url(value, *, keep_fragment=False, https_only=False):
         allowed_schemes = {'https'} if https_only else {'http', 'https'}
         if parsed.scheme not in allowed_schemes or parsed.username is not None or parsed.password is not None:
             raise WebError('只读取不含登录凭据的公开 HTTPS 链接。' if https_only else '只读取不含登录凭据的公开 HTTP 或 HTTPS 链接。')
-        host = (parsed.hostname or '').rstrip('.').lower()
+        host = _normalize_host_ascii(parsed.hostname or '')
         port = parsed.port if parsed.port is not None else (443 if parsed.scheme == 'https' else 80)
         allowed_ports = {443} if https_only else {80, 443}
         if not host or '%' in host or '\\' in value or port not in allowed_ports:
@@ -140,7 +148,6 @@ def normalize_url(value, *, keep_fragment=False, https_only=False):
         try:
             numeric = ipaddress.ip_address(host)
         except ValueError:
-            host = host.encode('idna').decode('ascii')
             if len(host) > 253 or any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', part) for part in host.split('.')):
                 raise WebError('网页域名无效。')
         else:
@@ -161,6 +168,11 @@ def remaining(deadline):
     if value <= 0:
         raise WebError('网页读取超时，请稍后重试或换一个公开链接。')
     return value
+
+
+def _read_deadline(default_timeout, requested):
+    seconds = default_timeout if requested is None else float(requested)
+    return time.monotonic() + (min(seconds, 30.0) if math.isfinite(seconds) else 0.0)
 
 
 def trusted_public_dns(host, timeout):
@@ -272,9 +284,484 @@ _SECRET_QUERY_KEYS = frozenset({
     'sig', 'signature', 'x-amz-signature', 'x-amz-security-token', 'x-amz-credential',
     'secret', 'password', 'passwd', 'pwd', 'session', 'session_id', 'cookie', 'jwt',
 })
+_BLOCKED_HOST_TLDS = frozenset({'xxx', 'porn', 'adult', 'sex'})
+_BLOCKED_HOST_DOMAINS = frozenset({
+    'xnxx.com', 'xnxx.place', 'xnxx.es', 'xnxx.watch', 'xnxx3.com', 'xnxx.tv', 'xnxx.health',
+    'xvideos.com', 'xvideos2.com', 'xvideos3.com', 'pornhub.com', 'pornhubpremium.com',
+    'xhamster.com', 'xhamster2.com', 'redtube.com', 'youporn.com', 'tube8.com',
+    'brazzers.com', 'broxxx.com', 'livexxx.com', 'xxx.com', 'sex.com',
+    'spankbang.com', 'chaturbate.com', 'onlyfans.com', 'stripchat.com', 'stripchat.global',
+    'cam4.com', 'livejasmin.com', 'bongacams.com', 'myfreecams.com',
+    'beeg.com', 'eporner.com', 'tnaflix.com', 'porntrex.com', 'motherless.com',
+    'javhd.com', 'javbus.com', 'javlibrary.com', 'missav.com', 'missav.ws', 'thisav.com',
+    '91porn.com', 'nhentai.net', 'hanime.tv', 'fapello.com', 'erome.com',
+})
 _XML_MAX_DEPTH = 32
 _XML_MAX_ELEMENTS = 25000
 _JSON_MAX_DEPTH = 24
+
+
+def _normalize_host_ascii(host):
+    if not isinstance(host, str):
+        return ''
+    raw = host.strip().rstrip('.').lower()
+    if not raw:
+        return ''
+    try:
+        ipaddress.ip_address(raw)
+        return raw
+    except ValueError:
+        pass
+    try:
+        return raw.encode('idna').decode('ascii').rstrip('.').lower()
+    except UnicodeError:
+        return ''
+
+
+def is_blocked_host(host):
+    """Hard-block known adult/NSFW/spam hosts on exact domain or subdomain boundaries."""
+    h = _normalize_host_ascii(host)
+    if not h:
+        return False
+    parts = h.split('.')
+    if parts and parts[-1] in _BLOCKED_HOST_TLDS:
+        return True
+    for dom in _BLOCKED_HOST_DOMAINS:
+        if h == dom or h.endswith('.' + dom):
+            return True
+    return False
+
+
+def _search_target_url(url):
+    """Resolve known provider wrappers offline. Drop ambiguous or malformed wrapper chains."""
+    cur = url.strip() if isinstance(url, str) else ''
+    for _ in range(8):
+        if not cur or len(cur) > 4000 or '\\' in cur:
+            return ''
+        try:
+            parsed = urlsplit(cur)
+            host = _normalize_host_ascii(unquote(parsed.hostname or ''))
+        except ValueError:
+            return ''
+        if is_blocked_host(host):
+            return ''
+        if host == 'bing.com' or host.endswith('.bing.com'):
+            keys = {'url', 'u'} if parsed.path.rstrip('/').lower() == '/ck/a' else {'url'}
+        elif host == 'duckduckgo.com' or host.endswith('.duckduckgo.com'):
+            keys = {'uddg'}
+        else:
+            return cur
+        params = parse_qs(parsed.query, keep_blank_values=True)
+        targets = [value for key, values in params.items() if key.lower() in keys for value in values]
+        if not targets:
+            return cur
+        if len(targets) != 1:
+            return ''
+        inner = targets[0].strip()
+        if inner.startswith('a1') and parsed.path.rstrip('/').lower() == '/ck/a':
+            token = inner[2:]
+            try:
+                inner = base64.b64decode(token + '=' * (-len(token) % 4), altchars=b'-_', validate=True).decode('utf-8')
+            except (UnicodeError, ValueError, binascii.Error):
+                return ''
+        # Decode the wrapper until its target has a scheme, preserving escapes in a real destination path/query.
+        for _ in range(3):
+            if inner.lower().startswith(('https://', 'http://', '//')):
+                break
+            inner = unquote(inner)
+        if inner.startswith('//'):
+            inner = (parsed.scheme or 'https') + ':' + inner
+        if not inner.lower().startswith(('https://', 'http://')):
+            return ''
+        cur = inner
+    return ''
+
+
+def is_blocked_public_url(url):
+    return bool(url) and not _search_target_url(url)
+
+
+_EN_STOPWORDS = frozenset({
+    'the', 'a', 'an', 'of', 'in', 'on', 'at', 'to', 'for', 'from', 'with', 'by', 'about',
+    'is', 'are', 'was', 'were', 'be', 'been', 'being', 'how', 'what', 'why', 'when',
+    'where', 'who', 'which', 'that', 'this', 'these', 'those', 'and', 'or', 'not', 'no',
+    'do', 'does', 'did', 'can', 'could', 'will', 'would', 'should', 'has', 'have', 'had',
+    'vs', 'versus', 'into', 'over', 'under', 'after', 'before', 'between', 'your', 'my',
+    'com', 'org', 'net', 'www', 'http', 'https', 'html', 'php', 'asp',
+    'please', 'me', 'tell', 'show', 'find', 'give',
+})
+_EN_WEAK_TOKENS = frozenset({
+    'latest', 'new', 'news', 'today', 'now', 'best', 'top', 'guide', 'review', 'official',
+    'update', 'updates', 'info', 'information', 'website', 'site', 'page', 'article',
+    'paper', 'blog', 'post', 'video', 'price', 'pricing', 'cost', 'company', 'product',
+    'platform', 'system', 'model', 'models', 'version', 'release', 'china', 'chinese',
+    'us', 'usa', 'singapore', 'beijing', 'shanghai', 'tokyo', 'japan', 'global', 'world',
+    'public', 'search', 'result', 'results', 'check', 'explain', 'analysis', 'research', 'study',
+})
+_CN_WEAK_TOKENS = frozenset({
+    '最新', '最近', '今天', '现在', '目前', '国内', '中国', '美国', '北京', '上海', '深圳',
+    '广州', '杭州', '成都', '新加坡', '日本', '香港', '台湾', '官网', '官方', '新闻', '报道',
+    '文章', '视频', '介绍', '分析', '对比', '评价', '口碑', '情况', '问题', '公司', '平台',
+    '产品', '方案', '推荐', '价格', '费用', '动态', '进展', '消息', '趋势', '前景', '发展',
+    '模型', '系统', '技术', '论文', '文档', '教程', '评测', '横评', '博客', '研究', '指南',
+    '摘要', '总结', '要点', '全文', '原文', '大意',
+    '怎么', '怎样', '如何', '什么', '为什么', '哪些', '多少', '一下', '帮我', '请问',
+    '查一下', '搜一下', '看看', '解释', '调研', '公开', '特价', '信息', '内容', '资料',
+    '测试', '餐厅', '饭店', '酒店', '旅游', '购物', '天气', '特性', '新特性', '版本',
+})
+_LOCATION_GROUPS = (
+    ('china', 'chinese', '中国'), ('us', 'usa', '美国'), ('japan', '日本'), ('singapore', '新加坡'),
+    ('beijing', '北京'), ('shanghai', '上海'), ('tokyo', '东京'), ('shenzhen', '深圳'),
+    ('guangzhou', '广州'), ('hangzhou', '杭州'), ('chengdu', '成都'),
+)
+_LOCATION_TERMS = frozenset(token for group in _LOCATION_GROUPS for token in group)
+_BILINGUAL_ALIAS_CLUSTERS = (
+    ('nvidia', '英伟达', '辉达'),
+    ('amd', '超威'),
+    ('google', '谷歌'),
+    ('apple', '苹果'),
+    ('microsoft', '微软'),
+    ('deepseek', '深度求索'),
+    ('bytedance', '字节跳动', '字节'),
+    ('alibaba', '阿里巴巴', '阿里'),
+    ('tencent', '腾讯'),
+    ('huawei', '华为'),
+    ('xiaomi', '小米'),
+    ('tesla', '特斯拉'),
+    ('wechat', 'weixin', '微信'),
+    ('alipay', '支付宝'),
+    ('j-35a', 'j35a', '歼-35a', '歼35a'),
+    ('j-35', 'j35', '歼-35', '歼35'),
+    ('j-20', 'j20', '歼-20', '歼20'),
+    ('e-4b', 'e4b'),
+    ('ai', '人工智能'),
+    ('llm', '大模型', '大语言模型'),
+    ('rag', '检索增强'),
+    ('tts', '语音合成'),
+    ('agent', 'agents', '智能体'),
+    ('down', '羽绒服', '羽绒'),
+    ('waterproof', 'gore-tex', 'goretex', 'gtx', '防水', '硬壳'),
+    ('remote', '远程', '远控'),
+    ('desktop', '桌面'),
+    ('margin', 'margins', 'gross margin', '毛利', '毛利率', '利润率'),
+    ('router', 'proxy', 'relay', 'gateway', '中转站', '中转', '聚合'),
+    ('anti-aging', 'aging', 'longevity', '抗衰老', '衰老', '长寿'),
+    ('diet', '饮食', '膳食'),
+    ('visa', '美签', '签证'),
+    ('price', 'prices', 'pricing', '定价', '价格', '收费'),
+    ('weather', '天气', '气象'),
+    ('model', 'models', '模型'),
+    ('critical thinking', '批判性思维'),
+    ('critical', '批判性'),
+    ('thinking', '思维'),
+)
+_ALIAS_LOOKUP = {}
+for _cluster in _BILINGUAL_ALIAS_CLUSTERS + _LOCATION_GROUPS:
+    _cset = frozenset(_cluster)
+    for _tok in _cluster:
+        _ALIAS_LOOKUP[_tok] = _ALIAS_LOOKUP.get(_tok, frozenset()) | _cset
+
+_CN_SPLIT_RE = re.compile(
+    r'(?:请问|帮我|请帮我|麻烦|查一下|搜一下|看一下|解释下|解释一下|调研一下|了解一下|介绍一下|'
+    r'怎么样|怎么看|是什么|为什么|有没有|能不能|到底|现在|目前|一下|关于|'
+    r'[的了呢吗啊吧嘛呀哦和与及])+'
+)
+_JUNK_HOST_PATH_RULES = (
+    ('accounts.google.com', ('/v3/signin', '/servicelogin', '/signin'), ('google account', 'signin', 'sign in', '登录')),
+    ('support.google.com', ('/websearch/answer', '/maps', '/youtube/answer'), ('google help', 'google maps', 'youtube help', '谷歌帮助')),
+    ('roote.ekispert.net', ('/',), ('ekispert', '駅すぱあと', '换乘')),
+    ('azquotes.com', ('/',), ('azquotes', 'quotes', '名言', '语录')),
+    ('dictionary.cambridge.org', ('/',), ('cambridge dictionary', '词典', 'dictionary')),
+    ('merriam-webster.com', ('/',), ('merriam', '词典', 'dictionary')),
+    ('dictionary.com', ('/',), ('dictionary', '词典')),
+    ('collinsdictionary.com', ('/',), ('collins', 'dictionary', '词典')),
+    ('arxiv.org', ('/login',), ('arxiv login',)),
+)
+_HIRAGANA_KATAKANA_RE = re.compile(r'[\u3040-\u309f\u30a0-\u30ff]')
+_KNOWN_CN_COMPOUND_SPLITS = (
+    '防水', '羽绒服', '抗衰老', '饮食', '中转站', '毛利', '毛利率', '远程桌面', '远程', '桌面',
+    '行政发包制', '不可能三角', '核潜艇', '对潜通信', '批判性思维', '个人助理', '语音合成',
+    '新特性', '最新版', '最新版本', '大语言模型', '大模型', '智能体', '公开会议', '会议安排',
+    '牡丹园', '湘彬萱', '潇湘阁', '周黎安', '冯骥', '歼-35A', '歼35A', '歼-35', '歼35',
+)
+
+
+def _is_generic_junk_result(query_low, url, title, snippet):
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return True
+    host = _normalize_host_ascii(parsed.hostname or '')
+    path = (parsed.path or '/').lower()
+    if host.endswith('wikipedia.org') and path in ('/wiki/1', '/wiki/1_(number)'):
+        if not re.search(r'(?:数字\s*1|number\s*1|\bwiki/1\b)', query_low):
+            return True
+    if host == 'baike.baidu.com' and path.startswith('/item/1/'):
+        if '数字1' not in query_low and '自然数' not in query_low:
+            return True
+    if host == 'arxiv.org' and path in ('/', '/archive', '/archive/'):
+        if re.search(r'\b\d{4}\.\d{4,5}\b', query_low):
+            return True
+    for bad_host, prefixes, allow_cues in _JUNK_HOST_PATH_RULES:
+        if host == bad_host or host.endswith('.' + bad_host):
+            if any(path.startswith(pfx) for pfx in prefixes):
+                if not any(cue in query_low for cue in allow_cues):
+                    return True
+    return False
+
+
+def _token_in_text(token, text_low, url_low):
+    if not token:
+        return False
+    is_ascii = token.isascii()
+    if is_ascii:
+        pat = re.escape(token)
+        if re.fullmatch(r'\d{4}\.\d{4,5}', token):
+            pat += r'(?:v\d+)?'
+        pat = r'(?<![a-z0-9])' + pat + r'(?![a-z0-9])'
+        return bool(re.search(pat, text_low) or re.search(pat, url_low))
+    return (token in text_low) or (token in url_low)
+
+
+def _extract_query_groups(query):
+    """Parse original search query into (strong_groups, weak_groups, meta) for relevance gating."""
+    raw = ' '.join(unicodedata.normalize('NFKC', str(query or '')).split())
+    low = raw.lower()
+    strong_groups = []
+    weak_groups = []
+    seen_canonical = set()
+
+    def _add_group(tokens, *, weak=False, specificity=1, is_cjk_long=False, exact_phrase=''):
+        cleaned = set()
+        for t in tokens:
+            t_low = str(t or '').strip().lower()
+            if not t_low:
+                continue
+            cleaned.add(t_low)
+            if t_low in _ALIAS_LOOKUP:
+                cleaned.update(_ALIAS_LOOKUP[t_low])
+        if not cleaned:
+            return
+        canon = tuple(sorted(cleaned))
+        if canon in seen_canonical:
+            return
+        seen_canonical.add(canon)
+        entry = {
+            'tokens': frozenset(cleaned),
+            'specificity': specificity,
+            'is_cjk_long': is_cjk_long,
+            'exact_phrase': exact_phrase.lower(),
+        }
+        if weak:
+            weak_groups.append(entry)
+        else:
+            strong_groups.append(entry)
+
+    ordinary_text = list(raw)
+    # Fold spaced product/version spellings (iPhone 16 / iPhone16) into the same group.
+    # Keep years and arXiv identifiers independent from adjacent descriptive words.
+    for m in re.finditer(r'(?i)(?<![a-z0-9])([a-z]{2,20})\s+(\d{1,3}(?:\.\d+)*[a-z]?)(?![.a-z0-9])', raw):
+        word, number = (part.lower() for part in m.groups())
+        if word in _EN_STOPWORDS or word in _EN_WEAK_TOKENS:
+            continue
+        _add_group([word + ' ' + number, word + number, word + '-' + number], specificity=3)
+        ordinary_text[m.start():m.end()] = ' ' * (m.end() - m.start())
+
+    # Code / model / version / arXiv ID tokens, including CJK-prefix codes like 歼-35A / 运-20.
+    for m in re.finditer(
+        r'(?<![A-Za-z0-9])(?:\d{4}\.\d{4,5}(?:v\d+)?|[A-Za-z]{1,20}[-.]?\d+[A-Za-z0-9.-]*|'
+        r'[歼运轰直][-]?\d+[A-Za-z0-9.-]*|\d+(?:\.\d+)*)(?![A-Za-z0-9])',
+        ''.join(ordinary_text),
+    ):
+        tok = m.group(0).lower().rstrip('.-')
+        ordinary_text[m.start():m.end()] = ' ' * (m.end() - m.start())
+        if re.fullmatch(r'20[0-3]\d', tok):
+            _add_group([tok], weak=True, specificity=1)
+            continue
+        variants = {tok, tok.replace('-', '')}
+        code_parts = re.fullmatch(r'([a-z]+)-?(\d+[a-z0-9.]*)', tok)
+        if code_parts:
+            variants.add(' '.join(code_parts.groups()))
+        if tok in _ALIAS_LOOKUP:
+            variants.update(_ALIAS_LOOKUP[tok])
+        _add_group(variants, weak=False, specificity=3)
+
+    # Match bilingual phrases as one concept before considering their component words.
+    for phrase in _ALIAS_LOOKUP:
+        if ' ' in phrase:
+            for m in re.finditer(r'(?<![a-z0-9])' + re.escape(phrase) + r'(?![a-z0-9])', low):
+                _add_group([phrase], specificity=2)
+                ordinary_text[m.start():m.end()] = ' ' * (m.end() - m.start())
+
+    # 2. Pure ASCII words
+    remainder = ''.join(ordinary_text)
+    for m in re.finditer(r'(?<![A-Za-z0-9])[A-Za-z]{2,32}(?![A-Za-z0-9])', remainder):
+        w = m.group(0).lower()
+        if w in _EN_STOPWORDS:
+            continue
+        is_weak = w in _EN_WEAK_TOKENS and 'pricing' not in _ALIAS_LOOKUP.get(w, ())
+        _add_group([w], weak=is_weak, specificity=1 if is_weak else 2)
+
+    # 3. CJK spans (preserving 2-3 char proper names intact; splitting known compounds for 4+ chars)
+    for run in re.findall(r'[\u3400-\u9fff]{2,}', remainder):
+        # First check for known compound subterms inside long CJK runs (e.g., '防水羽绒服' -> '防水', '羽绒服')
+        pieces = ([run] if len(run) <= 3 and not _CN_SPLIT_RE.fullmatch(run)
+                  else [p for p in _CN_SPLIT_RE.split(run) if len(p) >= 2])
+        for piece in pieces:
+            if piece in _CN_WEAK_TOKENS and 'pricing' not in _ALIAS_LOOKUP.get(piece, ()):
+                _add_group([piece], weak=True, specificity=1)
+                continue
+            if len(piece) <= 3:
+                _add_group([piece], weak=False, specificity=3 if len(piece) == 3 else 2, exact_phrase=piece)
+                continue
+            # Length >= 4: check known compound splits first
+            matched_subs = [kw for kw in _KNOWN_CN_COMPOUND_SPLITS if kw in piece and kw != piece]
+            if matched_subs:
+                rem = piece
+                for kw in sorted(matched_subs, key=len, reverse=True):
+                    if kw in rem:
+                        _add_group([kw], weak=(kw in _CN_WEAK_TOKENS), specificity=2, exact_phrase=kw)
+                        rem = rem.replace(kw, ' ')
+                for left in re.findall(r'[\u3400-\u9fff]{2,}', rem):
+                    if left in _CN_WEAK_TOKENS:
+                        _add_group([left], weak=True, specificity=1)
+                    else:
+                        _add_group([left], weak=False, specificity=2, exact_phrase=left)
+            else:
+                # Split leading/trailing weak CJK modifiers (e.g. "产品标准版官方价格" -> weak 产品/官方/价格 + strong 标准版)
+                rem = piece
+                found_weak = []
+                changed_edge = True
+                while changed_edge and len(rem) >= 4:
+                    changed_edge = False
+                    for wt in sorted(_CN_WEAK_TOKENS, key=len, reverse=True):
+                        if len(rem) - len(wt) >= 2 and rem.startswith(wt):
+                            found_weak.append(wt)
+                            rem = rem[len(wt):]
+                            changed_edge = True
+                            break
+                        if len(rem) - len(wt) >= 2 and rem.endswith(wt):
+                            found_weak.append(wt)
+                            rem = rem[:-len(wt)]
+                            changed_edge = True
+                            break
+                if found_weak and len(rem) >= 2:
+                    for wt in found_weak:
+                        _add_group([wt], weak=True, specificity=1)
+                    if rem in _CN_WEAK_TOKENS:
+                        _add_group([rem], weak=True, specificity=1)
+                    elif len(rem) <= 3:
+                        _add_group([rem], weak=False, specificity=3 if len(rem) == 3 else 2, exact_phrase=rem)
+                    else:
+                        _add_group([rem], weak=False, specificity=2, is_cjk_long=True, exact_phrase=rem)
+                else:
+                    # Keep full phrase + bigrams (require exact or >=2 bigram hits in matcher)
+                    _add_group([piece], weak=False, specificity=2, is_cjk_long=True, exact_phrase=piece)
+
+    meta = {
+        'has_cjk': bool(re.search(r'[\u3400-\u9fff]', raw)),
+        'has_kana': bool(_HIRAGANA_KATAKANA_RE.search(raw)),
+        'mentions_japan': bool(re.search(r'日本|日语|日文|日剧|东京|大阪|japan|japanese', low)),
+    }
+    return strong_groups, weak_groups, meta
+
+
+def _group_matches(group, title_low, snippet_low, url_low):
+    """Return (matched: bool, in_title_or_url: bool, score: int)."""
+    full_low = title_low + ' ' + snippet_low
+    for tok in group['tokens']:
+        in_t = _token_in_text(tok, title_low, url_low)
+        if in_t:
+            return True, True, group['specificity'] * 3
+    if any(_token_in_text(tok, snippet_low, '') for tok in group['tokens']):
+        return True, False, group['specificity'] * 2
+    if (group.get('is_cjk_long') and len(group['exact_phrase']) >= 5
+            and group['exact_phrase'] not in _KNOWN_CN_COMPOUND_SPLITS):
+        phrase = group['exact_phrase']
+        bigrams = [phrase[i:i + 2] for i in range(len(phrase) - 1)]
+        bigrams = [bg for bg in dict.fromkeys(bigrams) if bg not in _CN_WEAK_TOKENS]
+        if bigrams:
+            need = max(3, math.ceil(len(bigrams) * 0.7))
+            hits_t = sum(1 for bg in bigrams if bg in title_low)
+            hits_all = sum(1 for bg in bigrams if bg in full_low)
+            if hits_t >= need:
+                return True, True, group['specificity'] * 2
+            if hits_all >= need:
+                return True, False, group['specificity']
+    return False, False, 0
+
+
+def filter_search_results(query, items, *, limit=5, deadline=None):
+    """Filter and rank search candidates against the original query BEFORE truncating to limit."""
+    if not items:
+        return []
+    raw_query = ' '.join(str(query or '').split())
+    query_low = raw_query.lower()
+    strong_groups, weak_groups, meta = _extract_query_groups(raw_query)
+
+    scored = []
+    for idx, item in enumerate(items):
+        if deadline is not None:
+            remaining(deadline)
+        url = str(item.get('url') or '')
+        if not url or is_blocked_public_url(url):
+            continue
+        title = str(item.get('title') or '')
+        snippet = str(item.get('snippet') or '')
+        if _is_generic_junk_result(query_low, url, title, snippet):
+            continue
+        title_low = unicodedata.normalize('NFKC', title).casefold()
+        snippet_low = unicodedata.normalize('NFKC', snippet).casefold()
+        try:
+            parsed = urlsplit(url)
+            url_low = ((parsed.hostname or '') + ' ' + unquote(parsed.path)).casefold()
+        except ValueError:
+            url_low = ''
+
+        matched_strong = 0
+        matched_high_spec = False
+        score = 0
+        for g in strong_groups:
+            ok, in_t, pts = _group_matches(g, title_low, snippet_low, url_low)
+            if ok:
+                matched_strong += 1
+                if g['specificity'] >= 3:
+                    matched_high_spec = True
+                score += pts
+
+        matched_weak_non_year = 0
+        missing_subject = False
+        for g in weak_groups:
+            ok, in_t, pts = _group_matches(g, title_low, snippet_low, url_low)
+            if ok:
+                if not all(re.fullmatch(r'20[0-3]\d', t) for t in g['tokens']):
+                    matched_weak_non_year += 1
+                score += 1 if not in_t else 2
+            elif g['tokens'] & _LOCATION_TERMS or (not strong_groups and g['tokens'] & {'天气', '模型'}):
+                missing_subject = True
+
+        # Japanese kana guard for non-Japanese queries
+        if (meta['has_cjk'] and not meta['has_kana'] and not meta['mentions_japan']
+                and _HIRAGANA_KATAKANA_RE.search(title)):
+            if matched_strong < 2 and not matched_high_spec:
+                continue
+
+        n_strong = len(strong_groups)
+        if n_strong == 0:
+            accepted = matched_weak_non_year >= 1 and not missing_subject
+        else:
+            # A shared region, date or topical phrase cannot stand in for a missing merchant,
+            # person or model version. Generic search words only affect ranking.
+            accepted = matched_strong == n_strong and not missing_subject
+
+        if not accepted:
+            continue
+        is_direct = 0 if (urlsplit(url).hostname or '').lower() == 'news.google.com' else 1
+        pub_key = str(item.get('published_at') or '')
+        scored.append((matched_strong, score, is_direct, pub_key, -idx, item))
+
+    scored.sort(key=lambda row: (row[0], row[1], row[2], row[3], row[4]), reverse=True)
+    return [row[5] for row in scored[:limit]]
 
 
 def _sanitize_validator(value):
@@ -589,8 +1076,9 @@ class PageText(HTMLParser):
     EXCLUDE = {'script', 'style', 'nav', 'footer', 'header', 'aside', 'form', 'noscript', 'svg', 'iframe', 'template'}
     VOID_TAGS = {'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'}
 
-    def __init__(self):
+    def __init__(self, *, wechat_article=False):
         super().__init__(convert_charrefs=True)
+        self.wechat_article = wechat_article
         self.parts, self.title_parts, self.stack = [], [], []
         self.hidden = 0
         self.in_title = False
@@ -615,7 +1103,7 @@ class PageText(HTMLParser):
                 self.og_description = content
         elem_id = (attrs.get('id') or '').strip()
         classes = set((attrs.get('class') or '').split())
-        is_wx_body = (elem_id == 'js_content' or 'rich_media_content' in classes)
+        is_wx_body = self.wechat_article and (elem_id == 'js_content' or 'rich_media_content' in classes)
         style = attrs.get('style', '') or ''
         # WeChat Official Account pages put `visibility: hidden; opacity: 0;` on `#js_content`
         # to avoid FOUC before client JS reveals it. Never discard the article body for that.
@@ -626,10 +1114,10 @@ class PageText(HTMLParser):
         )
         hide = tag in self.EXCLUDE or 'hidden' in attrs or attrs.get('aria-hidden') == 'true' or style_hidden
         if tag not in self.VOID_TAGS:
-            self.stack.append((tag, hide, elem_id == 'js_content', elem_id == 'activity-name', elem_id == 'js_name'))
+            self.stack.append((tag, hide, is_wx_body, elem_id == 'activity-name', elem_id == 'js_name'))
             if hide:
                 self.hidden += 1
-            if elem_id == 'js_content':
+            if is_wx_body:
                 self._js_content_depth += 1
             if elem_id == 'activity-name':
                 self._activity_name_depth += 1
@@ -747,17 +1235,96 @@ def decode_body(body, content_type):
         raise WebError('网页文字编码无法识别，未提供不可靠的乱码正文。') from None
 
 
+_HTML_IN_PLAIN_RE = re.compile(
+    r'</?(?:html|head|body|div|span|p|a|script|style|nav|header|footer|section|article|h[1-6]|ul|li|table|form|input|meta|link)\b[^>]*>',
+    re.I,
+)
+_BOILERPLATE_LINE_RE = re.compile(
+    r'^(?:log\s*in(?:\s*sign\s*up)?|sign\s*in|sign\s*up|create\s+account|forgot\s+password\??|'
+    r'skip\s+to\s+main\s+content|continue\s+with\s+(?:google|apple|github|email)|'
+    r'accept\s+all\s+cookies|manage\s+cookies|cookie\s+policy|privacy\s+policy|terms\s+of\s+service|'
+    r'post|log\s*in\s*/\s*sign\s*up|登录|注册|跳过导航)$',
+    re.I,
+)
+_LOGIN_WALL_TITLE_RE = re.compile(
+    r'^\s*(?:sign\s*in(?:\s+to\s+continue|\s*[-|·].*)?|log\s*in(?:\s+to\s+continue|\s*[-|·].*)?|'
+    r'login(?:\s+required)?|create\s+(?:an?\s+)?account|just\s+a\s+moment\.{0,3}|'
+    r'verify\s+you\s+are\s+human|attention\s+required!?|access\s+denied|security\s+check|'
+    r'请先登录|用户登录|账号登录|安全验证|访问验证)\s*$',
+    re.I,
+)
+_LOGIN_TEMPLATE_CUE_RE = re.compile(
+    r'sign\s*in\s+to\s+continue|log\s*in\s+to\s+continue|please\s+sign\s*in|please\s+log\s*in|'
+    r'enter\s+your\s+password|create\s+an?\s+account\s+to\s+continue|continue\s+with\s+google|'
+    r'forgot\s+(?:your\s+)?password|verify\s+you\s+are\s+human|complete\s+the\s+captcha|'
+    r'security\s+check|access\s+denied|请先登录|登录后查看全文|扫码登录|输入密码登录',
+    re.I,
+)
+
+
+def _strip_page_boilerplate(text, *, preserve_body=False):
+    if preserve_body or not text:
+        return text
+    out = []
+    blank_run = 0
+    for raw_line in text.splitlines():
+        line = ' '.join(raw_line.split())
+        if not line:
+            if blank_run == 0 and out:
+                out.append('')
+            blank_run += 1
+            continue
+        if _BOILERPLATE_LINE_RE.fullmatch(line):
+            continue
+        blank_run = 0
+        out.append(line)
+    return '\n'.join(out).strip()
+
+
+def _is_login_or_challenge_wall(title, extracted, *, has_wx_body=False):
+    if has_wx_body:
+        return False
+    markers = (
+        r'captcha|verify you are human|just a moment|access denied|security check|'
+        r'验证(?:码|身份)|环境异常|访问过于频繁|请在微信客户端打开|需(?:要)?登录|请先登录|'
+        r'login required|sign in to continue'
+    )
+    head = (title or '') + '\n' + (extracted or '')[:1500]
+    if (len(extracted) < 2500 and re.search(markers, head, re.I)
+            and (_LOGIN_WALL_TITLE_RE.fullmatch(title or '') or len(extracted) < 80
+                 or re.search(r'^(?:' + markers + r')', extracted, re.I))):
+        return True
+    # Long login/captcha templates (> 2500 chars): catch wall titles or repeated login-wall prompts
+    # while preserving legitimate technical articles ABOUT login/auth architecture.
+    if title and _LOGIN_WALL_TITLE_RE.match(title):
+        cue_hits = len(_LOGIN_TEMPLATE_CUE_RE.findall(extracted[:6000]))
+        if cue_hits >= 1 or len(extracted) < 8000:
+            return True
+    cue_hits_head = len(_LOGIN_TEMPLATE_CUE_RE.findall(extracted[:2500]))
+    cue_hits_all = len(_LOGIN_TEMPLATE_CUE_RE.findall(extracted[:10000]))
+    if cue_hits_head >= 3 or cue_hits_all >= 5:
+        lines = [ln.strip() for ln in extracted[:6000].splitlines() if ln.strip()]
+        long_prose = sum(1 for ln in lines if len(ln) >= 90 and not _LOGIN_TEMPLATE_CUE_RE.search(ln))
+        if long_prose < 4:
+            return True
+    return False
+
+
 def parsed_page(body, content_type, *, url=''):
     text = decode_body(body, content_type)
     mime = content_type.split(';', 1)[0].strip().lower()
     is_wx = _is_wechat_article_url(url)
     has_wx_body = False
-    if mime in {'text/html', 'application/xhtml+xml'}:
-        if is_wx and re.search(r'wappoc_appmsgcaptcha|secitptpage|环境异常|访问过于频繁|该内容已被发布者删除|此内容因违规无法查看', text[:25000], re.I):
-            raise WebError('该微信公众号页面触发访问校验、已删除或不可公开访问，目前无法读取正文；没有绕过访问限制。')
-        parser = PageText(); parser.feed(text); parser.close()
+    plain_html = mime == 'text/plain' and (
+        re.match(r'(?is)^(?:<!doctype\s+html|<!--|<(?:html|head|body|article|div|p|script|style)\b)', text.lstrip('\ufeff \t\r\n')[:2000])
+        or len(_HTML_IN_PLAIN_RE.findall(text[:6000])) >= 4
+    )
+    if mime in {'text/html', 'application/xhtml+xml'} or plain_html:
+        parser = PageText(wechat_article=is_wx); parser.feed(text); parser.close()
         title, extracted = parser.result()
         has_wx_body = len(PageText._normalize_lines(parser.js_content_parts)) >= 20
+        if is_wx and not has_wx_body and re.search(r'wappoc_appmsgcaptcha|secitptpage|环境异常|访问过于频繁|该内容已被发布者删除|此内容因违规无法查看', text[:25000], re.I):
+            raise WebError('该微信公众号页面触发访问校验、已删除或不可公开访问，目前无法读取正文；没有绕过访问限制。')
         if is_wx and not has_wx_body and len(extracted) < 80:
             fb_title, fb_text = _extract_wechat_fallback_text(text, parser)
             if len(fb_text) >= 20:
@@ -768,8 +1335,10 @@ def parsed_page(body, content_type, *, url=''):
         title, extracted = '', text.strip()
     else:
         raise WebError('此链接不是可读取的网页或纯文本；文件请通过资料收件箱上传。')
-    markers = r'captcha|verify you are human|just a moment|access denied|security check|验证(?:码|身份)|环境异常|访问过于频繁|请在微信客户端打开|需(?:要)?登录|请先登录|login required|sign in to continue'
-    if not has_wx_body and re.search(markers, title + '\n' + extracted[:1500], re.I) and len(extracted) < 2500:
+    if _is_login_or_challenge_wall(title, extracted, has_wx_body=has_wx_body):
+        raise WebError('网页要求登录、验证码或客户端验证，目前无法读取正文；没有绕过访问限制。')
+    extracted = _strip_page_boilerplate(extracted, preserve_body=has_wx_body)
+    if _is_login_or_challenge_wall(title, extracted, has_wx_body=has_wx_body):
         raise WebError('网页要求登录、验证码或客户端验证，目前无法读取正文；没有绕过访问限制。')
     if len(extracted) < 20:
         raise WebError('网页未提供足够可读正文，可能需要登录或动态加载；未假称已读到内容。')
@@ -834,6 +1403,8 @@ class WebAccess:
     def _download(self, url, deadline, *, extra_headers=None, allow_304=False, reject_secret_query=False):
         https_only = self.strict_tenant_egress
         max_redirects = 0 if self.strict_tenant_egress else MAX_REDIRECTS
+        if is_blocked_public_url(url):
+            raise BlockedWebTarget('该外部链接属于受拦截域名，未访问。')
         current = validate_public_url(url, reject_secret_query=reject_secret_query, https_only=https_only)
         original = urlsplit(current)
         for hop in range(max_redirects + 1):
@@ -860,10 +1431,14 @@ class WebAccess:
                 limit_mib = max(1, max_bytes // (1024 * 1024))
                 raise WebError(f'网页内容超过{limit_mib} MiB读取上限，未读取正文。')
             if response['status'] in {301, 302, 303, 307, 308}:
-                if hop >= max_redirects or not headers.get('location'):
+                location = headers.get('location')
+                redirect = urljoin(current, location) if location else ''
+                if redirect and is_blocked_public_url(redirect):
+                    raise BlockedWebTarget('网页跳转目标属于受拦截域名，未继续访问。')
+                if hop >= max_redirects or not location:
                     raise WebError('租户模式禁止跟随 HTTP 重定向。' if self.strict_tenant_egress else '网页跳转次数过多或目标无效，未继续读取。')
                 current = validate_public_url(
-                    urljoin(current, headers['location']),
+                    redirect,
                     reject_secret_query=reject_secret_query,
                     https_only=https_only,
                 )
@@ -924,6 +1499,8 @@ class WebAccess:
                         item_url = validate_public_url(urljoin(final_url, raw_link), keep_fragment=True)
                     except (WebError, ValueError):
                         continue
+                    if is_blocked_public_url(item_url):
+                        continue
                     title = ' '.join((node.findtext('title') or '').split())[:300]
                     if not title:
                         continue
@@ -957,6 +1534,8 @@ class WebAccess:
                     try:
                         item_url = validate_public_url(urljoin(final_url, link_href), keep_fragment=True)
                     except (WebError, ValueError):
+                        continue
+                    if is_blocked_public_url(item_url):
                         continue
                     title = ' '.join((entry.findtext(f'{ns}title') or '').split())[:300]
                     if not title:
@@ -1059,6 +1638,8 @@ class WebAccess:
                     item_url = validate_public_url(raw_ent['url'], keep_fragment=True)
                 except WebError:
                     item_url = final_url
+                if is_blocked_public_url(item_url):
+                    continue
                 pub = _parse_iso_or_rfc_date(title) or _parse_iso_or_rfc_date(raw_ent['summary'])
                 # Skip boilerplate headings that have neither date nor version/release cues when summary is empty.
                 if not pub and not raw_ent['summary'] and not re.search(r'(?:v\d|release|update|api|model|pricing|发布|更新|版本|上线|降价|新增)', title, re.I):
@@ -1085,35 +1666,48 @@ class WebAccess:
             res['error'] = '更新网页读取未完成。'
         return res
 
-    def fetch(self, url):
+    def fetch(self, url, *, timeout=None):
         result = {'status': 'error', 'url': '', 'title': '', 'text': '', 'content_type': '',
                   'truncated': False, 'retrieved_at': timestamp()}
+        deadline = _read_deadline(self.timeout, timeout)
         try:
             result['url'] = normalize_url(url, https_only=self.strict_tenant_egress)
-            final, headers, body = self._download(result['url'], time.monotonic() + self.timeout)
+            final, headers, body = self._download(result['url'], deadline)
             result['url'] = final; result['content_type'] = headers.get('content-type', '')
             title, text = parsed_page(body, result['content_type'], url=final)
             result.update(status='ok', title=title or urlsplit(final).hostname, text=text[:MAX_TEXT], truncated=len(text) > MAX_TEXT)
+        except BlockedWebTarget as error:
+            result.update(blocked=True, error=str(error))
         except WebError as error:
             result['error'] = str(error)
         except Exception:
             result['error'] = '网页读取未完成，请稍后重试；未生成虚构正文。'
         return result
 
-    def _clean_results(self, items, *, limit=5):
-        results, seen, seen_titles = [], set(), set()
+    def _unwrap_search_url(self, raw_url, *, provider):
+        """Unwrap search-engine redirect wrappers ONLY on known search-provider wrapper hosts."""
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            return ''
+        raw = raw_url.strip()
+        if provider == 'duck':
+            raw = urljoin('https://html.duckduckgo.com', raw)
+        return _search_target_url(raw)
+
+    def _clean_results(self, items, *, limit=5, query=None, preserve_order=False, deadline=None):
+        results = []
         for item in items:
+            if deadline is not None:
+                remaining(deadline)
             try:
-                url = normalize_url(item.get('url', ''))
+                url = validate_public_url(
+                    _search_target_url(item.get('url', '')),
+                    reject_secret_query=False,
+                    https_only=self.strict_tenant_egress,
+                )
             except WebError:
-                continue
-            if url in seen:
                 continue
             title = ' '.join(item.get('title', '').split())[:300]
             if not title:
-                continue
-            title_key = re.sub(r'\s+', '', title).casefold()[:60]
-            if title_key in seen_titles:
                 continue
             snippet_parser = PageText(); snippet_parser.feed(item.get('snippet', '')); snippet_parser.close()
             snippet = snippet_parser.result()[1][:800]
@@ -1121,18 +1715,28 @@ class WebAccess:
             if item.get('published_at'):
                 entry['published_at'] = str(item['published_at'])[:32]
             results.append(entry)
-            seen.add(url)
-            seen_titles.add(title_key)
-            if len(results) == limit:
-                break
-        return results
+        if query is not None:
+            filtered = filter_search_results(query, results, limit=len(results), deadline=deadline)
+            if preserve_order:
+                allowed = {id(r) for r in filtered}
+                results = [r for r in results if id(r) in allowed]
+            else:
+                results = filtered
+        chosen, seen, seen_titles = [], set(), set()
+        for row in results:
+            title_key = re.sub(r'\s+', '', row['title']).casefold()
+            if row['url'] not in seen and title_key not in seen_titles:
+                chosen.append(row)
+                seen.add(row['url'])
+                seen_titles.add(title_key)
+                if len(chosen) >= limit:
+                    break
+        return chosen
 
     def _parse_rss(self, body):
-        if re.search(br'<!\s*(?:DOCTYPE|ENTITY)', body, re.I):
-            raise WebError('搜索服务未返回可解析的结果。')
         try:
-            root = ET.fromstring(body)
-        except ET.ParseError:
+            root = _parse_xml_safe(body)
+        except WebError:
             raise WebError('搜索服务未返回可解析的结果。') from None
         if root.tag != 'rss' or root.find('channel') is None:
             raise WebError('搜索服务暂时不可用。')
@@ -1145,32 +1749,35 @@ class WebAccess:
         reported_query = parse_qs(urlsplit(channel_link).query).get('q', [])
         if reported_query and ' '.join(reported_query[0].split()).casefold() != query.casefold():
             raise WebError('搜索服务返回的查询与本次请求不一致，未采用这些结果。')
-        return self._clean_results([{'title': item.findtext('title', ''), 'url': item.findtext('link', ''),
-                                    'snippet': item.findtext('description', '')} for item in root.findall('./channel/item')[:20]])
+        return self._clean_results(
+            [{'title': item.findtext('title', ''), 'url': item.findtext('link', ''),
+              'snippet': item.findtext('description', '')} for item in root.findall('./channel/item')],
+            limit=5, query=query, deadline=deadline,
+        )
 
-    def _bing_news(self, query, deadline):
+    def _bing_news(self, query, deadline, *, orig_query=None):
         _, _, body = self._download('https://www.bing.com/news/search?' + urlencode({'format': 'rss', 'q': query}), deadline)
         root = self._parse_rss(body)
         parsed = []
-        for index, item in enumerate(root.findall('./channel/item')[:25]):
+        for index, item in enumerate(root.findall('./channel/item')):
             raw_link = item.findtext('link', '') or ''
-            real_url = parse_qs(urlsplit(raw_link).query).get('url', [raw_link])[0]
+            real_url = self._unwrap_search_url(raw_link, provider='bing_news')
             ts, pub_date = _parse_pubdate(item.findtext('pubDate', ''))
             desc = item.findtext('description', '') or ''
             snippet = (f'[发布日期 {pub_date}] ' if pub_date else '') + desc
             parsed.append({'title': item.findtext('title', ''), 'url': real_url, 'snippet': snippet,
                            'published_at': pub_date, '_ts': ts, '_order': index})
         parsed.sort(key=lambda row: (-row['_ts'], row['_order']))
-        return self._clean_results(parsed, limit=5)
+        return self._clean_results(parsed, limit=5, query=(orig_query or query), preserve_order=True, deadline=deadline)
 
-    def _google_news(self, query, deadline):
+    def _google_news(self, query, deadline, *, orig_query=None):
         has_cjk = bool(re.search(r'[\u3400-\u9fff]', query))
         params = ({'q': query, 'hl': 'zh-CN', 'gl': 'CN', 'ceid': 'CN:zh-Hans'} if has_cjk
                   else {'q': query, 'hl': 'en-US', 'gl': 'US', 'ceid': 'US:en'})
         _, _, body = self._download('https://news.google.com/rss/search?' + urlencode(params), deadline)
         root = self._parse_rss(body)
         parsed = []
-        for index, item in enumerate(root.findall('./channel/item')[:20]):
+        for index, item in enumerate(root.findall('./channel/item')):
             title = ' '.join((item.findtext('title', '') or '').split())
             link = item.findtext('link', '') or ''
             source_name = ' '.join((item.findtext('source', '') or '').split())
@@ -1180,7 +1787,7 @@ class WebAccess:
             parsed.append({'title': title, 'url': link, 'snippet': snippet,
                            'published_at': pub_date, '_ts': ts, '_order': index})
         parsed.sort(key=lambda row: (-row['_ts'], row['_order']))
-        return self._clean_results(parsed, limit=5)
+        return self._clean_results(parsed, limit=5, query=(orig_query or query), preserve_order=True, deadline=deadline)
 
     def _news_search(self, query, deadline):
         bing_items, google_items = [], []
@@ -1189,14 +1796,18 @@ class WebAccess:
         if compact and len(compact) >= 2 and compact != query:
             attempts.append(compact)
         for candidate in attempts:
+            if time.monotonic() >= deadline:
+                break
             if not bing_items:
                 try:
-                    bing_items = self._bing_news(candidate, deadline)
+                    bing_items = self._bing_news(candidate, deadline, orig_query=query)
                 except Exception:
                     pass
+            if time.monotonic() >= deadline:
+                break
             if not google_items:
                 try:
-                    google_items = self._google_news(candidate, deadline)
+                    google_items = self._google_news(candidate, deadline, orig_query=query)
                 except Exception:
                     pass
             if bing_items or google_items:
@@ -1213,7 +1824,7 @@ class WebAccess:
             chosen.append(item)
         for item, _, _ in tagged:
             chosen.append(item)
-        return self._clean_results(chosen, limit=5)
+        return self._clean_results(chosen, limit=5, query=query, preserve_order=True, deadline=deadline)
 
     def _duck(self, query, deadline):
         _, headers, body = self._download('https://html.duckduckgo.com/html/?' + urlencode({'q': query}), deadline)
@@ -1221,10 +1832,8 @@ class WebAccess:
         if not parser.items:
             raise WebError('搜索服务没有返回可读取结果，可能要求验证。')
         for item in parser.items:
-            url = urljoin('https://html.duckduckgo.com', item['url'])
-            query_params = parse_qs(urlsplit(url).query)
-            item['url'] = query_params.get('uddg', [url])[0]
-        return self._clean_results(parser.items)
+            item['url'] = self._unwrap_search_url(item['url'], provider='duck')
+        return self._clean_results(parser.items, limit=5, query=query, deadline=deadline)
 
     def search(self, query, *, timeout=None):
         result = {'status': 'error', 'query': '', 'results': [], 'provider': '', 'retrieved_at': timestamp()}
@@ -1232,12 +1841,13 @@ class WebAccess:
             result['error'] = '请输入不超过500字符的明确搜索内容。'
             return result
         query = ' '.join(query.split()); result['query'] = query
-        eff_timeout = self.timeout if timeout is None else max(0.5, min(float(timeout), 30.0))
-        deadline = time.monotonic() + eff_timeout
+        deadline = _read_deadline(self.timeout, timeout)
         providers = [('Bing RSS', self._bing), ('DuckDuckGo HTML', self._duck)]
         if is_fresh_query(query):
             providers = [('News RSS', self._news_search)] + providers
         for provider, operation in providers:
+            if time.monotonic() >= deadline:
+                break
             try:
                 results = operation(query, deadline)
                 if results:
@@ -1245,10 +1855,10 @@ class WebAccess:
                     return result
             except Exception:
                 pass
-        result['error'] = '公开搜索服务暂时不可用或未返回结果；没有编造搜索结果。你也可以发一个公开链接让我读取。'
+        result['error'] = '公开搜索服务暂时不可用或未返回相关结果；没有编造搜索结果。你也可以发一个公开链接让我读取。'
         return result
 
-    def weather(self, city):
+    def weather(self, city, *, timeout=None):
         """Fetch live current weather and 3-day forecast via public Open-Meteo APIs (no key)."""
         result = {'status': 'error', 'city': '', 'title': '', 'url': '', 'text': '', 'retrieved_at': timestamp()}
         if not isinstance(city, str) or not 1 <= len(city.strip()) <= 60 or re.search(r'[\x00-\x1f\x7f]', city):
@@ -1256,7 +1866,7 @@ class WebAccess:
             return result
         city = ' '.join(city.split())
         result['city'] = city
-        deadline = time.monotonic() + self.timeout
+        deadline = _read_deadline(self.timeout, timeout)
         try:
             geo_url = 'https://geocoding-api.open-meteo.com/v1/search?' + urlencode({
                 'name': city, 'count': 1, 'language': 'zh', 'format': 'json',

@@ -81,7 +81,7 @@ LABEL_ALLOWLISTS = {
         'provider_timeout', 'provider_http', 'provider_bad_response', 'proxy_busy',
         'proxy_config', 'proxy_upstream_mismatch', 'breaker_open', 'worker_busy',
         'home_busy', 'security_guard', 'worker_not_ready', 'worker_timeout', 'cli_exit', 'bad_json', 'network',
-        'backend_auth', 'invalid_input', 'remember_auto', 'remember_draft', 'research', 'followup_draft',
+        'backend_auth', 'invalid_input', 'remember_auto', 'remember_draft', 'memory_hygiene', 'research', 'followup_draft',
         'watch_alert', 'watch_suggest', 'baseline', 'incremental', 'editorial', 'fallback', 'unknown', 'other',
     },
     'result': {'ok', 'error', 'degraded', 'replayed', 'rejected', 'timeout', 'blocked', 'failed', 'other'},

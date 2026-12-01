@@ -13,12 +13,24 @@ class MemoryControlTests(unittest.TestCase):
     def test_edit_keeps_source_and_delete_removes_memory(self):
         original = '请记住，我习惯先看结论。'
         self.app.agent.mode = 'model'
+        # First-bind WeChat message must NOT persist memories; bind owner first.
+        with patch.object(self.app.agent, '_request_model', return_value={
+            'reply': '你好，已绑定。',
+            'actions': [{'op': 'add_memory', 'text': '我习惯先看结论', 'topic': 'response_style', 'kind': 'explicit'}],
+        }):
+            bind_status, _ = self.req('POST', '/api/messages', {
+                'channel': 'wechat', 'sender_id': 'mock-owner', 'message_id': 'bind-0',
+                'text': original, 'standalone_text': True,
+            }, self.admin)
+        self.assertEqual(bind_status, 200)
+        self.assertEqual(self.req('GET', '/api/memories', token=self.token)[1]['memories'], [])
         with patch.object(self.app.agent, '_request_model', return_value={
             'reply': '好的，记住了你习惯先看结论。',
             'actions': [{'op': 'add_memory', 'text': '我习惯先看结论', 'topic': 'response_style', 'kind': 'explicit'}],
         }):
             status, result = self.req('POST', '/api/messages', {
-                'channel': 'wechat', 'sender_id': 'mock-owner', 'message_id': 'source', 'text': original
+                'channel': 'wechat', 'sender_id': 'mock-owner', 'message_id': 'source',
+                'text': original, 'standalone_text': True,
             }, self.admin)
         self.assertEqual(status, 200, result)
         state = self.req('GET', '/api/memories', token=self.token)[1]

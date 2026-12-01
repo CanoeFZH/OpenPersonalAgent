@@ -21,6 +21,7 @@ import threading
 from . import memory as personal
 from . import proactive_commands as pcmd
 from . import proactive_policy as policy
+from . import web_access
 
 DEFAULT_SCAN_WINDOW_HOURS = 72
 EXTENDED_SCAN_WINDOW_DAYS = 14
@@ -75,7 +76,7 @@ def _dedupe_hash(*parts):
 
 
 def _extract_memory_candidates(messages):
-    """Deterministically extract conservative high-confidence memory candidates from verified owner messages."""
+    """Deterministically extract high-confidence owner memory candidates via shared memory.py extractor."""
     candidates = []
     seen_norm = set()
     for msg in messages:
@@ -84,34 +85,35 @@ def _extract_memory_candidates(messages):
         if not msg.get('memory_eligible', True):
             continue
         text = (msg.get('text') or '').strip()
-        if not 6 <= len(text) <= 220:
+        if not text:
             continue
-        if text.startswith('/') or _MEM_EXCLUDE_RE.search(text) or personal.SECRET.search(text):
-            continue
-        for topic, pattern in _AUTO_MEM_PATTERNS:
-            m = pattern.search(text)
-            if not m:
-                continue
-            fact_text = re.sub(r'\s+', ' ', m.group(0)).strip('，,。.！! ')
-            if len(fact_text) < 5 or personal.SECRET.search(fact_text):
-                continue
+        extracted = personal.extract_owner_memory_candidates(
+            text,
+            source_message_id=msg.get('id') or '',
+            channel=msg.get('channel') or '',
+            verified_owner=bool(msg.get('verified_owner')),
+            memory_eligible=bool(msg.get('memory_eligible', True)),
+            is_synthetic=bool(msg.get('is_synthetic')),
+        )
+        for item in extracted:
+            fact_text = item['fact_text']
             norm = personal.normalized(fact_text)
-            if norm in seen_norm:
+            if not norm or norm in seen_norm:
                 continue
             seen_norm.add(norm)
             candidates.append({
                 'kind': 'memory',
-                'topic': topic,
+                'topic': item['topic'],
                 'topic_key': policy.canonical_topic_key(fact_text),
                 'topic_label': fact_text[:28],
                 'fact_text': fact_text,
-                'confidence': 0.88 if topic in ('diet', 'response_style') else 0.85,
+                'span': item.get('span'),
+                'confidence': item.get('confidence', 0.88),
                 'evidence_ids': [msg['id']],
                 'source_message_id': msg['id'],
                 'channel': msg['channel'],
                 'verified_owner': True,
             })
-            break
     return candidates
 
 
@@ -124,7 +126,7 @@ def _extract_open_loop_candidates(messages, open_items):
         if not msg.get('verified_owner') or msg.get('is_synthetic'):
             continue
         text = (msg.get('text') or '').strip()
-        if not 8 <= len(text) <= 240 or text.startswith('/') or personal.SECRET.search(text):
+        if not 8 <= len(text) <= 240 or text.startswith('/') or personal.contains_secret(text):
             continue
         m = _OPEN_LOOP_RE.search(text)
         if not m:
@@ -392,6 +394,8 @@ class ProactiveEngine:
                 return None
             if not isinstance(w, dict) or w.get('status') != 'ok' or not w.get('url'):
                 return None
+            if web_access.is_blocked_public_url(w['url']):
+                return None
             raw_summary = str(w.get('text') or '').strip()[:600]
             sources.append({
                 'title': str(w.get('title') or f"{spec['entity']} 公共天气预报")[:120],
@@ -414,6 +418,8 @@ class ProactiveEngine:
                     continue
                 title = str(hit.get('title') or '').strip()[:140]
                 url = str(hit.get('url') or hit.get('link') or '').strip()
+                if url and web_access.is_blocked_public_url(url):
+                    continue
                 snippet = str(hit.get('snippet') or hit.get('text') or '').strip()[:260]
                 if not title and not snippet:
                     continue
@@ -530,8 +536,16 @@ class ProactiveEngine:
             )
             if not mem_enabled_before:
                 snapshot['messages'] = []
+                snapshot['memory_messages'] = []
             threads, research_cands, stuck_cands = _extract_research_and_thread_candidates(snapshot, now_dt)
-            mem_cands = _extract_memory_candidates(snapshot.get('messages', [])) if mem_enabled_before else []
+            mem_source_msgs = snapshot.get('memory_messages') if 'memory_messages' in snapshot else snapshot.get('messages', [])
+            mem_cands = _extract_memory_candidates(mem_source_msgs) if mem_enabled_before else []
+            hygiene_cands = (
+                personal.detect_memory_hygiene_candidates(
+                    snapshot.get('memories', []), snapshot.get('memory_source_texts', {}),
+                )
+                if mem_enabled_before else []
+            )
             loop_cands = _extract_open_loop_candidates(snapshot.get('messages', []), snapshot.get('items', []))
 
             # Phase 2: Perform strictly read-only public web research OUTSIDE any SQLite transaction.
@@ -584,76 +598,94 @@ class ProactiveEngine:
                         now_iso=now_iso,
                     )
 
-                # A) Process Smart Memory Candidates (strictly respecting auto vs confirm + pause/forget guard)
+                # A) Process Smart Memory Candidates (skip duplicates/excluded/muted BEFORE enforcing max-2 cap)
                 if mem_enabled_before and mem_enabled_now:
-                    for mc in mem_cands[:2]:
-                        if self.store.is_memory_excluded_or_forgotten(mc['fact_text'], mc['topic'], mc['source_message_id']):
-                            continue
-                        tstate = self.store.get_proactive_thread(mc['topic_key'])
-                        if tstate and tstate.get('muted_until') and now_dt < policy.to_shanghai(tstate['muted_until']):
-                            continue
-                        dedupe_key = f"mem:{_dedupe_hash(mc['topic'], personal.normalized(mc['fact_text']))}"
+                    created_mem_actions = 0
+                    for mc in mem_cands:
+                        if created_mem_actions >= 2:
+                            break
+                        rec = self.store.record_auto_memory_with_action(
+                            source_message_id=mc['source_message_id'],
+                            text=mc['fact_text'],
+                            topic=mc['topic'],
+                            channel=mc.get('channel') or '',
+                            topic_key=mc.get('topic_key') or '',
+                            confidence=mc.get('confidence', 0.88),
+                            evidence_ids=mc.get('evidence_ids') or [mc['source_message_id']],
+                            require_completed_source=True,
+                            now_iso=now_iso,
+                            action_expiry_hours=ACTION_EXPIRY_HOURS,
+                            respect_muted_topic=True,
+                            initial_status='ready',
+                        )
+                        if rec.get('status') == 'auto_inserted':
+                            created_actions.append(rec['action'])
+                            created_mem_actions += 1
+                            decision_reason = 'ok_memory_auto'
+                        elif rec.get('status') == 'draft_created':
+                            created_actions.append(rec['action'])
+                            created_mem_actions += 1
+                            decision_reason = 'ok_memory_draft'
+
+                    # A2) Confirmable legacy memory hygiene drafts (at most 1 per cycle; NEVER auto-mutate)
+                    for hc in hygiene_cands:
+                        revision = _dedupe_hash(
+                            hc['hygiene_type'], hc['expected_text'], hc['expected_updated_at'],
+                            hc['proposed_text'], hc.get('overlap_memory_id'), hc.get('expected_overlap_updated_at'),
+                        )
+                        dedupe_key = f"hygiene:{hc['target_memory_id']}:{revision}"
                         if self.store.proactive_action_exists(dedupe_key):
                             continue
-                        probe = self.store.classify_proactive_memory_candidate(mc['fact_text'], mc['topic'])
-                        if probe['outcome'] == 'duplicate':
+                        tkey = policy.canonical_topic_key(hc['proposed_text'])
+                        tstate = self.store.get_proactive_thread(tkey)
+                        if tstate and tstate.get('muted_until') and now_dt < policy.to_shanghai(tstate['muted_until']):
                             continue
-                        if cfg_now['memory_mode'] == 'auto' and probe['outcome'] == 'new' and mc['confidence'] >= 0.85:
-                            inserted = self.store.insert_proactive_memory(
-                                source_message_id=mc['source_message_id'],
-                                text=mc['fact_text'],
-                                topic=mc['topic'],
+                        if hc['hygiene_type'] == 'strip_question_noise':
+                            title = f"建议清理记忆问句：{hc['proposed_text'][:30]}"
+                            result_text = (
+                                f"发现旧记忆「{hc['expected_text'][:48]}」混入了问句（原出处：「{hc['source_excerpt'][:48]}」），"
+                                f"建议修订为仅保留陈述「{hc['proposed_text'][:48]}」"
+                                f"（发 /proactive confirm {{id}} 确认修订，或 /proactive dismiss {{id}} 忽略）。"
                             )
-                            if inserted is not None:
-                                act = self.store.create_proactive_action(
-                                    topic_key=mc['topic_key'],
-                                    kind='remember_auto',
-                                    tier='L1',
-                                    status='ready',
-                                    title=f"已顺手记住：{mc['fact_text'][:36]}",
-                                    result_text=f"顺手帮你记下了一条偏好：「{mc['fact_text']}」（发 /proactive undo {{id}} 可撤销）。",
-                                    dedupe_key=dedupe_key,
-                                    evidence_ids=mc['evidence_ids'],
-                                    source_channel=mc['channel'],
-                                    payload={'fact_text': mc['fact_text'], 'topic': mc['topic'], 'memory_id': inserted['id']},
-                                    expires_at=_utc_iso(now_dt + timedelta(hours=ACTION_EXPIRY_HOURS)),
-                                    memory_context_version=self.store.memory_context_version(),
-                                    now_iso=now_iso,
-                                )
-                                self.store.record_proactive_memory_effect(
-                                    action_id=act['id'],
-                                    memory_id=inserted['id'],
-                                    memory_text=inserted['text'],
-                                    memory_updated_at=inserted['updated_at'],
-                                    now_iso=now_iso,
-                                )
-                                created_actions.append(act)
-                                decision_reason = 'ok_memory_auto'
                         else:
-                            # Either memory_mode == 'confirm' OR conflicting slot -> draft only, NEVER silently overwrite!
-                            conflict_hint = '（与已有记忆有差异，先向你确认）' if probe['outcome'] == 'conflict' else ''
-                            act = self.store.create_proactive_action(
-                                topic_key=mc['topic_key'],
-                                kind='remember_draft',
-                                tier='L1',
-                                status='ready',
-                                title=f"建议记住：{mc['fact_text'][:36]}",
-                                result_text=f"留意到你提到「{mc['fact_text']}」{conflict_hint}，要我记入长期记忆吗？（发 /proactive confirm {{id}} 确认，或 /proactive dismiss {{id}} 忽略）",
-                                dedupe_key=dedupe_key,
-                                evidence_ids=mc['evidence_ids'],
-                                source_channel=mc['channel'],
-                                payload={
-                                    'fact_text': mc['fact_text'],
-                                    'topic': mc['topic'],
-                                    'conflict': probe['outcome'] == 'conflict',
-                                    'source_message_id': mc['source_message_id'],
-                                },
-                                expires_at=_utc_iso(now_dt + timedelta(hours=ACTION_EXPIRY_HOURS)),
-                                memory_context_version=mem_ver_now,
-                                now_iso=now_iso,
+                            title = f"建议合并重叠记忆：{hc['expected_text'][:28]}"
+                            result_text = (
+                                f"发现两条重叠的职业/项目记忆：「{hc['expected_text'][:42]}」（原出处：「{hc['source_excerpt'][:42]}」）"
+                                f"与较完整的「{hc['proposed_text'][:48]}」，是否归档旧短条并保留后者？"
+                                f"（发 /proactive confirm {{id}} 确认，或 /proactive dismiss {{id}} 忽略）。"
                             )
-                            created_actions.append(act)
-                            decision_reason = 'ok_memory_draft'
+                        ev_ids = [e for e in (hc.get('source_message_id'), hc.get('overlap_source_message_id')) if e]
+                        act = self.store.create_proactive_action(
+                            topic_key=tkey,
+                            kind='memory_hygiene',
+                            tier='L1',
+                            status='ready',
+                            title=title,
+                            result_text=result_text,
+                            dedupe_key=dedupe_key,
+                            evidence_ids=ev_ids,
+                            source_channel='proactive',
+                            payload={
+                                'hygiene_type': hc['hygiene_type'],
+                                'target_memory_id': hc['target_memory_id'],
+                                'overlap_memory_id': hc.get('overlap_memory_id') or '',
+                                'expected_text': hc['expected_text'],
+                                'expected_updated_at': hc['expected_updated_at'],
+                                'expected_overlap_text': hc.get('expected_overlap_text') or '',
+                                'expected_overlap_updated_at': hc.get('expected_overlap_updated_at') or '',
+                                'proposed_text': hc['proposed_text'],
+                                'proposed_topic': hc['proposed_topic'],
+                                'source_message_id': hc.get('source_message_id') or '',
+                                'source_excerpt': hc.get('source_excerpt') or '',
+                            },
+                            expires_at=_utc_iso(now_dt + timedelta(hours=BRIEF_EXPIRY_HOURS)),
+                            memory_context_version=self.store.memory_context_version(),
+                            now_iso=now_iso,
+                        )
+                        created_actions.append(act)
+                        if decision_reason == 'no_candidates':
+                            decision_reason = 'ok_memory_hygiene'
+                        break
 
                 # B) Process Public Research Results (L0 brief + policy-gated L1/L2)
                 for cand, res in researched:

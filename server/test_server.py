@@ -61,16 +61,16 @@ class ServerTests(unittest.TestCase):
         with response:
             return response.status, json.loads(response.read())
 
-    def chat(self, text, mid='m1', item_id=None):
+    def chat(self, text, mid='m1', item_id=None, *, token=None):
         body = {'message_id': mid, 'text': text}
         if item_id:
             body['item_id'] = item_id
-        return self.req('POST', '/api/chat', body, self.token)
+        return self.req('POST', '/api/chat', body, token or self.token)
 
-    def model_chat(self, text, plan, mid='m1', item_id=None):
+    def model_chat(self, text, plan, mid='m1', item_id=None, *, token=None):
         self.app.agent.mode = 'model'
         with mock.patch.object(self.app.agent, '_request_model', return_value=plan) as m:
-            status, result = self.chat(text, mid=mid, item_id=item_id)
+            status, result = self.chat(text, mid=mid, item_id=item_id, token=token)
             return status, result, m
 
     def create(self):
@@ -183,7 +183,7 @@ class ServerTests(unittest.TestCase):
                     {'op': 'add_memory', 'text': '我喜欢先看结论', 'topic': 'response_style', 'kind': 'explicit'},
                 ],
             },
-            mid='p1',
+            mid='p1', token=self.admin,
         )
         self.assertEqual(status, 200, res)
         self.assertEqual(len(res['items']), 1)
@@ -290,7 +290,7 @@ class ServerTests(unittest.TestCase):
                 'reply': '已记住。',
                 'actions': [{'op': 'add_memory', 'text': '我喜欢简短、直接的建议', 'topic': 'response_style', 'kind': 'explicit'}],
             },
-            mid='md1',
+            mid='md1', token=self.admin,
         )
         memories = self.req('GET', '/api/memories', token=self.token)[1]['memories']
         self.assertEqual(len(memories), 1)

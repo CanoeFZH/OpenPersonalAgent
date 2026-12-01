@@ -1360,7 +1360,7 @@ class Application:
         topic = payload.get('topic')
         if topic is not None and (not isinstance(topic, str) or topic not in personal.VALID_TOPICS):
             raise ValueError('记忆分类不支持')
-        if personal.SECRET.search(text):
+        if personal.contains_secret(text):
             raise ValueError('请避免把密码、密钥或敏感号码保存为长期记忆')
         with self.store.transaction():
             raw, _ = self.store.ingest('dashboard', uid(), '用户在记忆页添加：' + text)

@@ -139,7 +139,10 @@ class GeminiAPIClient:
             data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
         req = urllib.request.Request(origin + route, data=data, headers=headers, method=method)
         try:
-            with self.client.open(req, timeout=max(3.0, float(timeout))) as resp:
+            seconds = float(timeout)
+            if seconds <= 0:
+                raise GeminiAPIClientError('Gemini API 请求时间已用尽。', kind='provider_timeout')
+            with self.client.open(req, timeout=seconds) as resp:
                 raw = resp.read(MAX_RESPONSE_BYTES + 1)
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise GeminiAPIClientError('Gemini API 响应超出大小限制。', stage='worker', kind='bad_json')

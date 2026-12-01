@@ -348,6 +348,16 @@ class Harnesses:
         headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}
         if extra_headers:
             headers.update(extra_headers)
+        if route == '/v1/run' and timeout is not None:
+            try:
+                timeout = float(timeout)
+                if timeout <= 0:
+                    raise HarnessError('Harness 请求时间已用尽。', stage='worker', kind='worker_timeout')
+                cap = 60 if headers.get('X-Personal-Agent-Priority') == 'background' else 100
+                whole = int(timeout)
+                headers['X-Personal-Agent-Timeout'] = str(min(whole or timeout, cap))
+            except (TypeError, ValueError, OverflowError):
+                timeout = None
         effective_timeout = timeout if timeout is not None else (110 if body is not None else 8)
         try:
             is_antigravity = TARGETS.get(target, (None,))[0] == 'antigravity'
@@ -462,12 +472,6 @@ class Harnesses:
         extra_headers = {}
         if priority in ('interactive', 'background'):
             extra_headers['X-Personal-Agent-Priority'] = priority
-        if timeout is not None and priority == 'background':
-            try:
-                timeout = float(timeout)
-                extra_headers['X-Personal-Agent-Timeout'] = str(max(2, min(int(timeout), 60)))
-            except (TypeError, ValueError, OverflowError):
-                timeout = None
         if no_fallback:
             extra_headers['X-Personal-Agent-No-Fallback'] = '1'
         if extra_headers:

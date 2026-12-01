@@ -115,6 +115,19 @@ class MemoryRepository:
         self.db.execute("""INSERT OR REPLACE INTO memory_exclusions VALUES
             (?,(SELECT COALESCE(MAX(rowid),0) FROM messages))""", (slot,))
 
+    @staticmethod
+    def _next_memory_revision(previous):
+        """Keep updated_at distinct across edits even with a seconds-resolution clock."""
+        stamp = now_iso()
+        if previous:
+            try:
+                before = proactive_policy.to_shanghai(previous)
+            except (TypeError, ValueError, OverflowError):
+                return stamp
+            if proactive_policy.to_shanghai(stamp) <= before:
+                return (before + timedelta(microseconds=1)).astimezone(timezone.utc).isoformat()
+        return stamp
+
     def _record_memory_version(self, row, valid_until, reason='superseded'):
         self.db.execute(
             """INSERT INTO memory_versions(id,memory_id,slot,topic,text,source_message_id,valid_from,valid_until,reason)
@@ -134,6 +147,8 @@ class MemoryRepository:
 
     def add_memory(self, source_message_id, text, kind='explicit', topic=None, historical=False):
         text = string(text, 'memory', 2000)
+        if personal.contains_secret(text):
+            return None
         fact = personal.make_fact(text, topic or 'other')
         with self.transaction():
             self._source(source_message_id)
@@ -169,7 +184,7 @@ class MemoryRepository:
                         return None
                 if personal.normalized(existing['text']) == personal.normalized(text):
                     return None if historical else self._memory_row(existing)
-                stamp = now_iso()
+                stamp = self._next_memory_revision(existing['updated_at'])
                 self._record_memory_version(existing, stamp, reason='consolidated' if consolidated else 'superseded')
                 self._reset_conversation_context()
                 self._exclude_past(existing['slot'])
@@ -202,7 +217,7 @@ class MemoryRepository:
         text = string(text, 'text', 1000)
         if not isinstance(topic, str) or topic not in personal.VALID_TOPICS:
             raise ValueError('记忆分类不支持')
-        if personal.SECRET.search(text):
+        if personal.contains_secret(text):
             raise ValueError('拒绝将密码、密钥或敏感号码写入长期记忆')
         fact = personal.make_fact(text, topic)
         with self.transaction():
@@ -230,11 +245,13 @@ class MemoryRepository:
                                 (-1 if limit is None else limit,))
             return [self._memory_row(r) for r in rows]
 
-    def update_memory(self, memory_id, text, topic=None):
+    def update_memory(self, memory_id, text, topic=None, *, require_enabled=False):
         text = string(text, 'memory', 2000)
-        if personal.SECRET.search(text):
+        if personal.contains_secret(text):
             raise ValueError('凭据和个人号码不适合保存为长期记忆')
         with self.transaction():
+            if require_enabled and not self._memory_enabled(self.db):
+                raise ValueError('长期记忆当前已暂停')
             old = self.db.execute('SELECT * FROM memories WHERE id=?', (memory_id,)).fetchone()
             if not old:
                 raise KeyError('记忆不存在')
@@ -243,7 +260,7 @@ class MemoryRepository:
                                     (memory_id, text, fact.slot)).fetchone()
             if clash:
                 raise ValueError('记忆中已有同一项内容，请编辑对应条目')
-            stamp = now_iso()
+            stamp = self._next_memory_revision(old['updated_at'])
             if personal.normalized(old['text']) != personal.normalized(text):
                 self._record_memory_version(old, stamp, reason='edited')
             self._exclude_past(old['slot'])
@@ -556,7 +573,8 @@ class MemoryRepository:
             self.db.execute(
                 """UPDATE proactive_actions
                    SET status='invalidated', updated_at=?
-                   WHERE status IN ('ready', 'pending_delivery') OR (status='surfaced' AND kind='remember_draft')""",
+                   WHERE status IN ('ready', 'pending_delivery')
+                      OR (status='surfaced' AND kind IN ('remember_draft', 'memory_hygiene'))""",
                 (when,),
             )
             self._cancel_memory_deliveries(reason, when)
@@ -565,7 +583,8 @@ class MemoryRepository:
         terms = set(personal.extract_forgotten_terms(forgotten_text or '', 'other')) if forgotten_text else set()
         rows = self.db.execute(
             """SELECT id, title, result_text, payload_json FROM proactive_actions
-               WHERE status IN ('ready', 'pending_delivery') OR (status='surfaced' AND kind='remember_draft')"""
+               WHERE status IN ('ready', 'pending_delivery')
+                  OR (status='surfaced' AND kind IN ('remember_draft', 'memory_hygiene'))"""
         ).fetchall()
         for r in rows:
             blob = f"{r['title']} {r['result_text']} {r['payload_json']}".casefold()
@@ -608,7 +627,7 @@ class MemoryRepository:
             self._bump_memory_context_version()
             rows = self.db.execute(
                 """SELECT id, evidence_json FROM proactive_actions WHERE status IN ('ready', 'pending_delivery')
-                   OR (status='surfaced' AND kind='remember_draft')"""
+                   OR (status='surfaced' AND kind IN ('remember_draft', 'memory_hygiene'))"""
             ).fetchall()
             when = now_iso()
             for r in rows:
@@ -616,91 +635,294 @@ class MemoryRepository:
                     self.db.execute("UPDATE proactive_actions SET status='invalidated', updated_at=? WHERE id=?", (when, r['id']))
                     self._cancel_memory_deliveries('turn_excluded', when, r['id'])
 
-    def is_memory_excluded_or_forgotten(self, text, topic, source_message_id):
+    def _is_memory_excluded_or_forgotten_conn(
+        self, conn, text, topic, source_message_id, *,
+        require_verified_provenance=False, require_completed_source=False,
+    ):
         fact = personal.make_fact(text, topic or 'other')
-        with self.read_connection() as conn:
-            if not self.memory_enabled():
+        if not self._memory_enabled(conn):
+            return True
+        if personal.contains_secret(text):
+            return True
+        msg_row = conn.execute(
+            """SELECT m.rowid, m.channel, m.text AS source_text, m.result AS source_result,
+                      p.channel AS prov_channel, p.verified_owner, p.is_synthetic, p.is_standalone, p.memory_eligible
+               FROM messages m
+               LEFT JOIN message_provenance p ON p.message_id=m.id WHERE m.id=?""",
+            (source_message_id,),
+        ).fetchone()
+        if msg_row is None or msg_row['memory_eligible'] == 0:
+            return True
+        if require_verified_provenance:
+            if (msg_row['prov_channel'] != msg_row['channel'] or msg_row['verified_owner'] != 1
+                    or msg_row['is_synthetic'] != 0 or msg_row['is_standalone'] != 1
+                    or msg_row['memory_eligible'] != 1):
                 return True
-            msg_row = conn.execute(
-                """SELECT m.rowid, p.memory_eligible FROM messages m
-                   LEFT JOIN message_provenance p ON p.message_id=m.id WHERE m.id=?""",
-                (source_message_id,),
-            ).fetchone()
-            if msg_row is None or msg_row['memory_eligible'] == 0:
+            if not personal.direct_channel(msg_row['channel']):
                 return True
-            mrow = msg_row[0]
-            cleared = conn.execute("SELECT value FROM meta WHERE key='memory_cleared_floor'").fetchone()
-            if cleared and str(cleared[0]).isdigit() and mrow <= int(cleared[0]):
+            if not personal.verify_memory_fact_grounded_in_owner_text(text, msg_row['source_text'], topic=fact.topic):
                 return True
+        if require_completed_source or (require_verified_provenance and msg_row['source_result'] is not None):
+            raw_res = msg_row['source_result']
+            if not raw_res:
+                return True
+            try:
+                res_obj = json.loads(raw_res)
+            except ValueError:
+                return True
+            if not isinstance(res_obj, dict) or not res_obj or res_obj.get('control_turn'):
+                return True
+        mrow = msg_row[0]
+        cleared = conn.execute("SELECT value FROM meta WHERE key='memory_cleared_floor'").fetchone()
+        if cleared and str(cleared[0]).isdigit() and mrow <= int(cleared[0]):
+            return True
+        if conn.execute(
+            'SELECT 1 FROM memory_exclusions WHERE slot=? AND through_rowid >= ?',
+            (fact.slot, mrow),
+        ).fetchone():
+            return True
+        if conn.execute(
+            'SELECT 1 FROM memory_forgotten_terms WHERE source_message_id=? AND through_rowid >= ?',
+            (source_message_id, mrow),
+        ).fetchone():
+            return True
+        terms = personal.extract_forgotten_terms(text, fact.topic)
+        for term in terms:
             if conn.execute(
-                'SELECT 1 FROM memory_exclusions WHERE slot=? AND through_rowid >= ?',
-                (fact.slot, mrow),
+                'SELECT 1 FROM memory_forgotten_terms WHERE term=? AND through_rowid >= ?',
+                (term, mrow),
             ).fetchone():
                 return True
-            if conn.execute(
-                'SELECT 1 FROM memory_forgotten_terms WHERE source_message_id=? AND through_rowid >= ?',
-                (source_message_id, mrow),
-            ).fetchone():
-                return True
-            terms = personal.extract_forgotten_terms(text, fact.topic)
-            for term in terms:
-                if conn.execute(
-                    'SELECT 1 FROM memory_forgotten_terms WHERE term=? AND through_rowid >= ?',
-                    (term, mrow),
-                ).fetchone():
-                    return True
-            return False
+        return False
 
-    def classify_proactive_memory_candidate(self, text, topic):
+    def is_memory_excluded_or_forgotten(self, text, topic, source_message_id, *,
+                                        require_verified_provenance=False, require_completed_source=False):
+        with self.read_connection() as conn:
+            return self._is_memory_excluded_or_forgotten_conn(
+                conn, text, topic, source_message_id,
+                require_verified_provenance=require_verified_provenance,
+                require_completed_source=require_completed_source,
+            )
+
+    def classify_proactive_memory_candidate(self, text, topic, *, source_message_id=''):
         """Classify candidate as 'new', 'duplicate', or 'conflict' WITHOUT mutating memories."""
         fact = personal.make_fact(text, topic or 'other')
         with self.read_connection() as conn:
-            return self._classify_memory_candidate(conn, fact)
+            return self._classify_memory_candidate(conn, fact, source_message_id=source_message_id)
 
     @staticmethod
-    def _classify_memory_candidate(conn, fact):
+    def _classify_memory_candidate(conn, fact, *, source_message_id=''):
         norm_new = personal.normalized(fact.text)
         exact = conn.execute(
-            "SELECT id, text FROM memories WHERE superseded='0' AND (slot=? OR text=?) LIMIT 1",
+            "SELECT id, text, source_message_id FROM memories WHERE superseded='0' AND (slot=? OR text=?) LIMIT 1",
             (fact.slot, fact.text),
         ).fetchone()
         if exact is not None:
             if personal.normalized(exact['text']) == norm_new:
                 return {'outcome': 'duplicate', 'existing_id': exact['id']}
             return {'outcome': 'conflict', 'existing_id': exact['id']}
-        candidates = conn.execute("SELECT id, text FROM memories WHERE superseded='0' AND topic=?", (fact.topic,))
+        if fact.topic in ('diet', 'preference'):
+            candidates = conn.execute(
+                "SELECT id, text, topic, source_message_id FROM memories WHERE superseded='0' AND topic IN ('diet', 'preference')"
+            ).fetchall()
+        else:
+            candidates = conn.execute(
+                "SELECT id, text, topic, source_message_id FROM memories WHERE superseded='0' AND topic=?",
+                (fact.topic,),
+            ).fetchall()
+        # 1) Opposite polarity about the same target object MUST be classified as conflict (never duplicate or new).
         for cand in candidates:
-            if norm_new in personal.normalized(cand['text']):
+            if personal.is_polarity_conflict(cand['text'], fact.text, fact.topic):
+                return {'outcome': 'conflict', 'existing_id': cand['id']}
+        # 2) Same-polarity duplicate check (strictly guarding negation prefix before substring containment).
+        new_neg = bool(personal._NEGATION_RE.search(norm_new))
+        for cand in candidates:
+            norm_old = personal.normalized(cand['text'])
+            if norm_old == norm_new:
                 return {'outcome': 'duplicate', 'existing_id': cand['id']}
-            if personal.is_near_duplicate(cand['text'], fact.text, fact.topic):
+            if new_neg == bool(personal._NEGATION_RE.search(norm_old)):
+                idx = norm_old.find(norm_new)
+                if idx != -1 and (idx == 0 or norm_old[idx - 1] not in personal._NEGATION_PREFIX_CHARS):
+                    return {'outcome': 'duplicate', 'existing_id': cand['id']}
+                if source_message_id and cand['source_message_id'] == source_message_id:
+                    idx_rev = norm_new.find(norm_old)
+                    if idx_rev != -1 and (idx_rev == 0 or norm_new[idx_rev - 1] not in personal._NEGATION_PREFIX_CHARS):
+                        return {'outcome': 'duplicate', 'existing_id': cand['id']}
+                    if personal.is_near_duplicate(cand['text'], fact.text, fact.topic):
+                        return {'outcome': 'duplicate', 'existing_id': cand['id']}
+        # 3) Same-topic near-duplicate elaboration -> conflict draft (never silently overwrite).
+        for cand in candidates:
+            if cand['topic'] == fact.topic and personal.is_near_duplicate(cand['text'], fact.text, fact.topic):
                 return {'outcome': 'conflict', 'existing_id': cand['id']}
         return {'outcome': 'new', 'existing_id': None}
 
-    def insert_proactive_memory(self, *, source_message_id, text, topic):
-        """Insert-only automatic memory capture (never overwrites existing/conflicting rows)."""
+    @staticmethod
+    def proactive_memory_dedupe_key(topic, text):
+        joined = '|'.join((str(topic or 'other').strip().casefold(), personal.normalized(str(text or '')).casefold()))
+        return 'mem:' + hashlib.sha256(joined.encode('utf-8')).hexdigest()[:20]
+
+    def insert_proactive_memory(self, *, source_message_id, text, topic, require_completed_source=False):
+        """Legacy insert-only entry point, sharing the current capture and undo transaction."""
         clean_text = string(text, 'memory', 2000)
-        if personal.SECRET.search(clean_text):
-            return None
         fact = personal.make_fact(clean_text, topic or 'other')
         with self.transaction():
-            if not self.memory_enabled():
+            probe = self._classify_memory_candidate(self.db, fact, source_message_id=source_message_id)
+            if probe['outcome'] != 'new' or self.proactive_config()['memory_mode'] != 'auto':
                 return None
-            if self.is_memory_excluded_or_forgotten(clean_text, fact.topic, source_message_id):
-                return None
-            probe = self.classify_proactive_memory_candidate(clean_text, fact.topic)
-            if probe['outcome'] != 'new':
-                return None
-            self._source(source_message_id)
-            memory_id, stamp = uid(), now_iso()
-            imp = personal.compute_importance(clean_text, fact.topic, 'learned')
-            tags_json = json.dumps(personal.extract_keywords(clean_text, fact.topic), ensure_ascii=False)
-            self.db.execute(
-                """INSERT INTO memories(id,text,source_message_id,created_at,kind,topic,slot,updated_at,importance,tags)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                (memory_id, clean_text, source_message_id, stamp, 'proactive_inferred', fact.topic, fact.slot, stamp, imp, tags_json),
+            rec = self.record_auto_memory_with_action(
+                source_message_id=source_message_id, text=clean_text, topic=fact.topic,
+                require_completed_source=require_completed_source,
             )
-            self._bump_memory_context_version()
-            return self._memory_row(self.db.execute('SELECT * FROM memories WHERE id=?', (memory_id,)).fetchone())
+            return rec.get('memory')
+
+    def record_auto_memory_with_action(
+        self, *, source_message_id, text, topic, channel='', topic_key='',
+        confidence=0.88, evidence_ids=None, memory_mode=None,
+        require_completed_source=False, now_iso=None, action_expiry_hours=36,
+        respect_muted_topic=True, initial_status='ready', memory_kind='proactive_inferred',
+        verified_explicit_request=False,
+    ):
+        """Atomically classify, guard, and commit an undoable auto-memory OR confirmable draft in ONE transaction."""
+        clean_text = string(text, 'memory', 2000)
+        if personal.contains_secret(clean_text):
+            return {'status': 'rejected_secret'}
+        fact = personal.make_fact(clean_text, topic or 'other')
+        when = now_iso or current_now_iso()
+        now_dt = proactive_policy.to_shanghai(when)
+        exp_iso = (now_dt + timedelta(hours=int(action_expiry_hours))).astimezone(timezone.utc).isoformat(timespec='seconds')
+        tkey = topic_key or proactive_policy.canonical_topic_key(clean_text)
+        ev_ids = list(dict.fromkeys([str(e) for e in (evidence_ids or [source_message_id]) if e]))
+        dedupe_key = self.proactive_memory_dedupe_key(fact.topic, clean_text)
+
+        with self.transaction():
+            if not self._memory_enabled(self.db):
+                return {'status': 'paused'}
+            cfg = self.proactive_config()
+            if self._is_memory_excluded_or_forgotten_conn(
+                self.db, clean_text, fact.topic, source_message_id,
+                require_verified_provenance=True,
+                require_completed_source=require_completed_source,
+            ):
+                return {'status': 'excluded'}
+            explicit = False
+            if verified_explicit_request is True and not require_completed_source:
+                source = self.db.execute('SELECT text, result FROM messages WHERE id=?', (source_message_id,)).fetchone()
+                explicit = source['result'] is None and personal.has_explicit_remember_intent(
+                    source['text'], fact_text=clean_text, topic=fact.topic,
+                )
+            if cfg['level'] == 'off' and not explicit:
+                return {'status': 'level_off'}
+            if respect_muted_topic:
+                tstate = self.get_proactive_thread(tkey)
+                if tstate and tstate.get('muted_until') and now_dt < proactive_policy.to_shanghai(tstate['muted_until']):
+                    return {'status': 'muted'}
+            existing_act = self.db.execute(
+                'SELECT * FROM proactive_actions WHERE dedupe_key=?', (dedupe_key,)
+            ).fetchone()
+            probe = self._classify_memory_candidate(self.db, fact, source_message_id=source_message_id)
+            if existing_act is not None:
+                prior = self._proactive_action_row(existing_act)
+                if not explicit or probe['outcome'] != 'new' or source_message_id in prior['evidence_ids']:
+                    return {'status': 'deduped', 'action': prior}
+                # A new owner command can reaffirm an undone fact or accept a previously suggested fact.
+                # Keep the original action and its undo receipt. Retries of this turn share the new key.
+                dedupe_key += ':explicit:' + source_message_id
+                replay = self.db.execute('SELECT * FROM proactive_actions WHERE dedupe_key=?', (dedupe_key,)).fetchone()
+                if replay is not None:
+                    return {'status': 'deduped', 'action': self._proactive_action_row(replay)}
+                if prior['kind'] == 'remember_draft' and prior['status'] in ('ready', 'surfaced', 'pending_delivery'):
+                    self.db.execute("UPDATE proactive_actions SET status='invalidated', updated_at=? WHERE id=?",
+                                    (when, prior['id']))
+                    self._cancel_memory_deliveries('explicitly_remembered', when, prior['id'])
+            if probe['outcome'] == 'duplicate':
+                return {'status': 'duplicate', 'existing_id': probe['existing_id']}
+            eff_mode = 'confirm' if memory_mode == 'confirm' else cfg['memory_mode']
+            mem_ver_now = self.memory_context_version()
+            if probe['outcome'] == 'new' and (explicit or (eff_mode == 'auto' and float(confidence) >= 0.85)):
+                self._source(source_message_id)
+                memory_id, stamp = uid(), current_now_iso()
+                imp = personal.compute_importance(clean_text, fact.topic, 'learned')
+                tags_json = json.dumps(personal.extract_keywords(clean_text, fact.topic), ensure_ascii=False)
+                clean_kind = memory_kind if memory_kind in ('proactive_inferred', 'learned', 'explicit') else 'proactive_inferred'
+                self.db.execute(
+                    """INSERT INTO memories(id,text,source_message_id,created_at,kind,topic,slot,updated_at,importance,tags)
+                       VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    (memory_id, clean_text, source_message_id, stamp, clean_kind, fact.topic, fact.slot, stamp, imp, tags_json),
+                )
+                self._bump_memory_context_version()
+                inserted = self._memory_row(self.db.execute('SELECT * FROM memories WHERE id=?', (memory_id,)).fetchone())
+                act = self.create_proactive_action(
+                    topic_key=tkey,
+                    kind='remember_auto',
+                    tier='L1',
+                    status=initial_status,
+                    title=f'已顺手记住：{clean_text[:36]}',
+                    result_text=f'顺手帮你记下了一条偏好：「{clean_text}」（发 /proactive undo {{id}} 可撤销）。',
+                    dedupe_key=dedupe_key,
+                    evidence_ids=ev_ids,
+                    source_channel=channel,
+                    payload={
+                        'fact_text': clean_text,
+                        'topic': fact.topic,
+                        'memory_id': inserted['id'],
+                        'source_message_id': source_message_id,
+                    },
+                    expires_at=exp_iso,
+                    memory_context_version=self.memory_context_version(),
+                    now_iso=when,
+                )
+                if initial_status == 'surfaced':
+                    self.db.execute(
+                        'UPDATE proactive_actions SET surfaced_at=? WHERE id=? AND surfaced_at IS NULL',
+                        (when, act['id']),
+                    )
+                    act = self.get_proactive_action(act['id'])
+                self.record_proactive_memory_effect(
+                    action_id=act['id'],
+                    memory_id=inserted['id'],
+                    memory_text=inserted['text'],
+                    memory_updated_at=inserted['updated_at'],
+                    now_iso=when,
+                )
+                return {'status': 'auto_inserted', 'memory': inserted, 'action': act}
+            conflict_hint = '（与已有记忆有差异，先向你确认）' if probe['outcome'] == 'conflict' else ''
+            expected_revision = None
+            if probe['outcome'] == 'conflict':
+                expected_revision = self.db.execute(
+                    'SELECT updated_at FROM memories WHERE id=?', (probe['existing_id'],),
+                ).fetchone()[0]
+            act = self.create_proactive_action(
+                topic_key=tkey,
+                kind='remember_draft',
+                tier='L1',
+                status=initial_status,
+                title=f'建议记住：{clean_text[:36]}',
+                result_text=(
+                    f'留意到你提到「{clean_text}」{conflict_hint}，要我记入长期记忆吗？'
+                    f'（发 /proactive confirm {{id}} 确认，或 /proactive dismiss {{id}} 忽略）'
+                ),
+                dedupe_key=dedupe_key,
+                evidence_ids=ev_ids,
+                source_channel=channel,
+                payload={
+                    'fact_text': clean_text,
+                    'topic': fact.topic,
+                    'conflict': probe['outcome'] == 'conflict',
+                    'existing_memory_id': probe.get('existing_id'),
+                    'existing_memory_updated_at': expected_revision,
+                    'source_message_id': source_message_id,
+                },
+                expires_at=exp_iso,
+                memory_context_version=mem_ver_now,
+                now_iso=when,
+            )
+            if initial_status == 'surfaced':
+                self.db.execute(
+                    'UPDATE proactive_actions SET surfaced_at=? WHERE id=? AND surfaced_at IS NULL',
+                    (when, act['id']),
+                )
+                act = self.get_proactive_action(act['id'])
+            return {'status': 'draft_created', 'action': act, 'conflict': probe['outcome'] == 'conflict'}
 
     def record_proactive_memory_effect(self, *, action_id, memory_id, memory_text, memory_updated_at, now_iso):
         with self.transaction():

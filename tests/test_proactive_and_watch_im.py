@@ -687,16 +687,18 @@ class TestProactiveAndWatchIM(unittest.TestCase):
         # Undo idempotency via legacy /api/proactive/undo & SDK /api/v1/im/proactive/actions/:id/undo
         now_utc = self.now_dt.astimezone(timezone.utc).isoformat(timespec='seconds')
         raw_m, _ = self.app.store.ingest('debug', 'm-undo-1', '我习惯用中文回复')
-        mem = self.app.store.insert_proactive_memory(source_message_id=raw_m['id'], text='习惯用中文回复', topic='preference')
-        act_m = self.app.store.create_proactive_action(
-            topic_key='topic:pref', kind='remember_auto', tier='L1', status='ready',
-            title='偏好记忆', result_text='已记住', dedupe_key='dk-undo-m1',
-            evidence_ids=[raw_m['id']], payload={'memory_id': mem['id']}, now_iso=now_utc,
+        self.assertIsNone(
+            self.app.store.insert_proactive_memory(source_message_id=raw_m['id'], text='习惯用中文回复', topic='preference'),
         )
-        self.app.store.record_proactive_memory_effect(
-            action_id=act_m['id'], memory_id=mem['id'], memory_text=mem['text'],
-            memory_updated_at=mem['updated_at'], now_iso=now_utc,
+        self.app.store.record_message_provenance(
+            raw_m['id'], 'debug', verified_owner=True, is_standalone=True, memory_eligible=True, is_synthetic=False,
         )
+        rec = self.app.store.record_auto_memory_with_action(
+            source_message_id=raw_m['id'], text='习惯用中文回复', topic='preference',
+            topic_key='topic:pref', evidence_ids=[raw_m['id']], now_iso=now_utc,
+        )
+        self.assertEqual(rec['status'], 'auto_inserted')
+        act_m = rec['action']
         st_u1, u1 = _http_json(
             self.base_url, 'POST', '/api/proactive/undo', {'action_id': act_m['id'], 'idempotency_key': 'idem-u1'}, self.admin,
         )

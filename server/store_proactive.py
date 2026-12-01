@@ -70,9 +70,12 @@ class ProactiveRepository:
         level = rows.get('proactive_level', 'balanced')
         if level not in proactive_commands.PROACTIVE_LEVELS:
             level = 'balanced'
-        mem_mode = rows.get('proactive_memory_mode', 'confirm')
-        if mem_mode not in proactive_commands.PROACTIVE_MEMORY_MODES:
-            mem_mode = 'confirm'
+        if 'proactive_memory_mode' not in rows:
+            mem_mode = 'auto'
+        else:
+            mem_mode = rows.get('proactive_memory_mode')
+            if mem_mode not in proactive_commands.PROACTIVE_MEMORY_MODES:
+                mem_mode = 'confirm'
         raw_max = rows.get('proactive_max_l2_per_day')
         if raw_max is None:
             max_l2 = proactive_commands.DEFAULT_MAX_L2_PER_DAY
@@ -245,7 +248,7 @@ class ProactiveRepository:
                         res_obj = json.loads(r['result'])
                     except ValueError:
                         res_obj = {}
-                if res_obj.get('control_turn'):
+                if not isinstance(res_obj, dict) or res_obj.get('control_turn') or personal.contains_secret(r['text']):
                     continue
                 is_synth = bool(r['is_synthetic']) or r['channel'] in ('inbox', 'dashboard')
                 verified = bool(r['verified_owner']) and not is_synth
@@ -258,6 +261,44 @@ class ProactiveRepository:
                     'is_synthetic': is_synth,
                     'memory_eligible': True,
                 })
+
+            # Keep 80 eligible turns. Control receipts and secrets must not consume this quota.
+            mem_msg_rows = conn.execute(
+                """SELECT m.rowid AS source_order, m.id, m.channel, m.text, m.created_at, m.result
+                   FROM messages m
+                   INNER JOIN message_provenance p ON p.message_id=m.id
+                   WHERE m.rowid>:floor
+                     AND m.created_at >= :recent
+                     AND m.result IS NOT NULL AND m.result != ''
+                     AND p.channel=m.channel AND (m.channel='debug' OR m.channel GLOB 'wechat:*')
+                     AND p.verified_owner=1 AND p.is_synthetic=0 AND p.is_standalone=1 AND p.memory_eligible=1
+                     AND NOT EXISTS (SELECT 1 FROM memory_forgotten_terms f
+                                     WHERE f.source_message_id=m.id AND f.through_rowid>=m.rowid)
+                   ORDER BY m.created_at DESC, source_order DESC""",
+                bounds,
+            )
+            memory_messages = []
+            for r in mem_msg_rows:
+                try:
+                    res_obj = json.loads(r['result'])
+                except ValueError:
+                    continue
+                if not isinstance(res_obj, dict) or not res_obj or res_obj.get('control_turn'):
+                    continue
+                full_text = r['text'] or ''
+                if personal.contains_secret(full_text):
+                    continue
+                memory_messages.append({
+                    'id': r['id'],
+                    'channel': r['channel'],
+                    'text': full_text,
+                    'created_at': r['created_at'],
+                    'verified_owner': True,
+                    'is_synthetic': False,
+                    'memory_eligible': True,
+                })
+                if len(memory_messages) == 80:
+                    break
 
             # 2) Open/waiting items with source provenance & pending reminder check
             item_rows = conn.execute(
@@ -315,10 +356,27 @@ class ProactiveRepository:
             ).fetchall()
             moa_jobs = [dict(r) for r in moa_rows]
 
-            # 5) Active memories (titles/topics only for local context)
-            memories = [dict(r) for r in conn.execute(
-                "SELECT id, text, source_message_id FROM memories WHERE superseded='0' ORDER BY updated_at DESC LIMIT 40"
-            )] if self.memory_enabled() else []
+            # 5) Active memories (titles/topics/timestamps for local context and confirmable hygiene review)
+            memories = []
+            memory_source_texts = {}
+            if self._memory_enabled(conn):
+                for row in conn.execute(
+                    """SELECT a.id, a.text, a.topic, a.updated_at, a.source_message_id, a.superseded,
+                              m.text AS source_text FROM memories a
+                       JOIN messages m ON m.id=a.source_message_id
+                       LEFT JOIN message_provenance p ON p.message_id=m.id
+                       WHERE a.superseded='0' AND (m.channel GLOB 'wechat:*' OR m.channel='debug')
+                         AND (p.message_id IS NULL OR
+                             (p.memory_eligible=1 AND p.verified_owner=1 AND p.is_synthetic=0
+                              AND p.is_standalone=1 AND p.channel=m.channel))
+                       ORDER BY a.updated_at DESC, a.rowid DESC LIMIT 60"""
+                ):
+                    mem = dict(row)
+                    source = mem.pop('source_text')
+                    if personal.contains_secret(source) or personal.contains_secret(mem['text']):
+                        continue
+                    memories.append(mem)
+                    memory_source_texts[mem['source_message_id']] = source
 
             # 6) Recent feedback notes (NEVER read feedback_snapshots!)
             fb_rows = conn.execute(
@@ -331,11 +389,13 @@ class ProactiveRepository:
 
             return {
                 'messages': messages,
+                'memory_messages': memory_messages,
                 'items': items,
                 'stuck_tasks': stuck_tasks,
                 'inbox_entries': inbox_entries,
                 'moa_jobs': moa_jobs,
                 'memories': memories,
+                'memory_source_texts': memory_source_texts,
                 'feedback': feedback,
             }
 
@@ -596,6 +656,24 @@ class ProactiveRepository:
             ).fetchall()
             return [self._proactive_action_row(r) for r in rows]
 
+    def _remember_draft_target_current(self, conn, act, probe):
+        """Confirmation authorizes the proposed insert or update of one specific revision."""
+        if probe['outcome'] == 'duplicate':
+            return True
+        payload = act['payload']
+        if probe['outcome'] == 'new':
+            return not payload.get('conflict')
+        if not payload.get('conflict'):
+            return False
+        existing_id = payload.get('existing_memory_id')
+        if existing_id and existing_id != probe['existing_id']:
+            return False
+        if 'existing_memory_updated_at' not in payload:
+            # Older conflict drafts have only a snapshot-wide revision.
+            return act['memory_context_version'] == self.memory_context_version()
+        row = conn.execute('SELECT updated_at FROM memories WHERE id=?', (probe['existing_id'],)).fetchone()
+        return bool(existing_id and row is not None and row['updated_at'] == payload['existing_memory_updated_at'])
+
     def confirm_proactive_action(self, action_id, *, now_iso=None):
         key = proactive_commands.normalize_action_id(action_id)
         if not key:
@@ -620,28 +698,77 @@ class ProactiveRepository:
                 src_mid = str(payload.get('source_message_id') or (act['evidence_ids'][0] if act['evidence_ids'] else ''))
                 if not fact_text or not src_mid:
                     raise ValueError('记忆草稿缺少必要来源，无法写入')
+                if personal.contains_secret(fact_text):
+                    raise ValueError('凭据和个人号码不适合保存为长期记忆')
                 if not self.memory_enabled():
                     raise ValueError('长期记忆当前已暂停，请先开启记忆后再确认写入')
-                if self.is_memory_excluded_or_forgotten(fact_text, topic, src_mid):
+                if self.is_memory_excluded_or_forgotten(fact_text, topic, src_mid, require_verified_provenance=True,
+                                                        require_completed_source=True):
                     raise ValueError('这条草稿的来源已被排除，无法写入长期记忆。')
-                outcome = self.classify_proactive_memory_candidate(fact_text, topic)['outcome']
+                probe = self.classify_proactive_memory_candidate(fact_text, topic, source_message_id=src_mid)
+                if not self._remember_draft_target_current(self.db, act, probe):
+                    raise ValueError('草稿涉及的记忆已变化，无法按原建议写入。')
+                outcome = probe['outcome']
                 if outcome == 'duplicate':
                     msg = f'长期记忆中已包含这项内容，已关闭草稿 {key}。'
+                elif outcome == 'new':
+                    mem = self._insert_memory_row(src_mid, personal.make_fact(fact_text, topic), 'explicit')
+                    # Older confirmed drafts also recorded effects for pre-existing rows.
+                    # Persist insert provenance so undo can distinguish them safely.
+                    payload['memory_id'] = mem['id']
+                    self.db.execute('UPDATE proactive_actions SET payload_json=? WHERE id=?',
+                                    (json.dumps(payload, ensure_ascii=False), key))
+                    self.record_proactive_memory_effect(
+                        action_id=key, memory_id=mem['id'], memory_text=mem['text'],
+                        memory_updated_at=mem['updated_at'], now_iso=when,
+                    )
+                    msg = f'已新增长期记忆：「{mem["text"]}」。可发送 /proactive undo {key} 撤销。'
                 else:
-                    mem = self.add_memory(src_mid, fact_text, kind='explicit', topic=topic)
-                    if outcome == 'new':
-                        # Older confirmed drafts also recorded effects for pre-existing rows.
-                        # Persist insert provenance so undo can distinguish them safely.
-                        payload['memory_id'] = mem['id']
-                        self.db.execute('UPDATE proactive_actions SET payload_json=? WHERE id=?',
-                                        (json.dumps(payload, ensure_ascii=False), key))
-                        self.record_proactive_memory_effect(
-                            action_id=key, memory_id=mem['id'], memory_text=mem['text'],
-                            memory_updated_at=mem['updated_at'], now_iso=when,
-                        )
-                        msg = f'已新增长期记忆：「{mem["text"]}」。可发送 /proactive undo {key} 撤销。'
-                    else:
-                        msg = f'已确认更新既有记忆：「{mem["text"]}」。旧内容已保存在版本历史中。'
+                    mem = self.update_memory(probe['existing_id'], fact_text, topic=topic, require_enabled=True)
+                    msg = f'已确认更新既有记忆：「{mem["text"]}」。旧内容已保存在版本历史中。'
+            elif act['kind'] == 'memory_hygiene':
+                if not self.memory_enabled():
+                    raise ValueError('长期记忆当前已暂停，请先开启记忆后再确认整理。')
+                hygiene_type = str(payload.get('hygiene_type') or '')
+                target_id = str(payload.get('target_memory_id') or '').strip()
+                expected_text = str(payload.get('expected_text') or '')
+                expected_updated = str(payload.get('expected_updated_at') or '')
+                proposed_text = str(payload.get('proposed_text') or '').strip()
+                proposed_topic = payload.get('proposed_topic')
+                if not target_id or not proposed_text:
+                    raise ValueError('记忆整理草稿缺少目标或修订内容，无法确认。')
+                if personal.contains_secret(proposed_text):
+                    raise ValueError('修订内容包含敏感凭据或号码，已拒绝写入。')
+                target_row = self.db.execute(
+                    "SELECT * FROM memories WHERE id=? AND superseded='0'", (target_id,)
+                ).fetchone()
+                if (target_row is None or target_row['text'] != expected_text
+                        or (target_row['updated_at'] or '') != expected_updated):
+                    raise ValueError('目标记忆已被修改或删除，该整理草稿已失效。')
+                if hygiene_type == 'strip_question_noise':
+                    mem = self.update_memory(target_id, proposed_text, topic=proposed_topic, require_enabled=True)
+                    msg = f'已按确认修订长期记忆：「{mem["text"]}」（原内容已保存在版本历史中）。'
+                elif hygiene_type == 'overlap_review':
+                    overlap_id = str(payload.get('overlap_memory_id') or '').strip()
+                    exp_ov_text = str(payload.get('expected_overlap_text') or '')
+                    exp_ov_upd = str(payload.get('expected_overlap_updated_at') or '')
+                    overlap_row = self.db.execute(
+                        "SELECT * FROM memories WHERE id=? AND superseded='0'", (overlap_id,)
+                    ).fetchone() if overlap_id else None
+                    if (overlap_row is None
+                            or (exp_ov_text and overlap_row['text'] != exp_ov_text)
+                            or (exp_ov_upd and (overlap_row['updated_at'] or '') != exp_ov_upd)):
+                        raise ValueError('关联保留记忆已发生变化，该整理草稿已失效。')
+                    revision = self._next_memory_revision(target_row['updated_at'])
+                    self._record_memory_version(target_row, revision, reason='consolidated')
+                    self.db.execute(
+                        "UPDATE memories SET superseded='1', updated_at=? WHERE id=?",
+                        (revision, target_id),
+                    )
+                    self._reset_conversation_context()
+                    msg = f'已按确认归档重叠旧条目并保留：「{overlap_row["text"][:60]}」（旧条目已保存在版本历史中）。'
+                else:
+                    raise ValueError('不支持的记忆整理类型。')
             elif act['kind'] == 'followup_draft':
                 if self._followup_sibling_already_handled(act):
                     raise ValueError('同组跟进草稿已经顺提或处理过了。')
@@ -1132,13 +1259,36 @@ class ProactiveRepository:
                 return self.memory_enabled() and conn.execute(
                     """SELECT 1 FROM proactive_memory_effects e JOIN memories m ON m.id=e.memory_id
                        WHERE e.action_id=? AND e.memory_id=? AND e.undone=0 AND m.superseded='0'
-                         AND m.text=e.memory_text AND m.updated_at=e.memory_updated_at AND m.kind='proactive_inferred'""",
+                         AND m.text=e.memory_text AND m.updated_at=e.memory_updated_at
+                         AND m.kind IN ('proactive_inferred', 'learned')""",
                     (act['id'], payload.get('memory_id')),
                 ).fetchone() is not None
             if act['kind'] == 'remember_draft':
-                return not self.is_memory_excluded_or_forgotten(
-                    payload.get('fact_text', ''), payload.get('topic'), payload.get('source_message_id'),
-                )
+                fact = personal.make_fact(payload.get('fact_text', ''), payload.get('topic'))
+                source_id = payload.get('source_message_id')
+                if self._is_memory_excluded_or_forgotten_conn(
+                    conn, fact.text, fact.topic, source_id, require_verified_provenance=True,
+                    require_completed_source=True,
+                ):
+                    return False
+                probe = self._classify_memory_candidate(conn, fact, source_message_id=source_id)
+                return self._remember_draft_target_current(conn, act, probe)
+            if act['kind'] == 'memory_hygiene':
+                if not self.memory_enabled():
+                    return False
+                tid = str(payload.get('target_memory_id') or '').strip()
+                trow = conn.execute("SELECT text, updated_at FROM memories WHERE id=? AND superseded='0'", (tid,)).fetchone() if tid else None
+                if (trow is None or trow['text'] != str(payload.get('expected_text') or '')
+                        or (trow['updated_at'] or '') != str(payload.get('expected_updated_at') or '')):
+                    return False
+                if payload.get('hygiene_type') == 'overlap_review':
+                    oid = str(payload.get('overlap_memory_id') or '').strip()
+                    orow = conn.execute("SELECT text, updated_at FROM memories WHERE id=? AND superseded='0'", (oid,)).fetchone() if oid else None
+                    if (orow is None
+                            or (payload.get('expected_overlap_text') and orow['text'] != payload.get('expected_overlap_text'))
+                            or (payload.get('expected_overlap_updated_at') and (orow['updated_at'] or '') != payload.get('expected_overlap_updated_at'))):
+                        return False
+                return True
             return True
 
     @staticmethod
