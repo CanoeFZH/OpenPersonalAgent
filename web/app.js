@@ -78,7 +78,35 @@ $('#close-detail').onclick=()=>$('#detail-dialog').close();
 document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>setView(b.dataset.view));$('#search').oninput=render;$('#filter').onchange=render;
 $('#pair-form').onsubmit=async e=>{e.preventDefault();showError('');try{const result=await api('/api/pair',{method:'POST',body:JSON.stringify({code:$('#pair-code').value.trim()})});token=result.token;localStorage.setItem('personal-agent-device-token',token);$('#pair-code').value='';await refresh(true);}catch(err){showError(err.message);}};
 $('#disconnect').onclick=()=>{token='';localStorage.removeItem('personal-agent-device-token');messages=[];data={items:[],memories:[],deliveries:[],connection:{}};$('#detail-dialog').close();if(typeof resetInbox==='function')resetInbox();showPair();};
-$('#chat-form').onsubmit=async e=>{e.preventDefault();if(busy)return;const text=$('#chat-input').value.trim();if(!text)return;busy=true;$('#send').disabled=true;showError('');messages.push({role:'user',text});renderMessages();$('#chat-input').value='';try{await api('/api/chat',{method:'POST',body:JSON.stringify({text,message_id:crypto.randomUUID()})});await refresh(true);}catch(err){showError(err.message);try{await refresh(true);}catch(_){} }finally{busy=false;$('#send').disabled=false;}};
+$('#chat-form').onsubmit=async event=>{
+  event.preventDefault();
+  const input=$('#chat-input');
+  const text=input.value;
+  if(busy || !text.trim())return;
+  const sessionToken=token;
+  busy=true;
+  $('#send').disabled=true;
+  showError('');
+  messages.push({role:'user',text});
+  renderMessages();
+  input.value='';
+  try{
+    const result=await api('/api/chat',{method:'POST',body:JSON.stringify({text,message_id:crypto.randomUUID()})});
+    if(token!==sessionToken)return;
+    if(result.history_visible===false){
+      messages.push({role:'assistant',text:result.reply});
+      renderMessages();
+    }else{
+      await refresh(true);
+    }
+  }catch(error){
+    showError(error.message);
+    try{await refresh(true);}catch(_){}
+  }finally{
+    busy=false;
+    $('#send').disabled=false;
+  }
+};
 $('#chat-input').onkeydown=e=>{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey)){$('#chat-form').requestSubmit();}};
 async function loadModel(){try{const m=await api('/api/settings/model');if(m.base_url)$('#model-base').value=m.base_url;if(m.model)$('#model-name').value=m.model;$('#model-result').textContent=m.verified?'连接测试已通过。':m.configured?'已有配置，可以重新测试连接。':'还没有配置模型。';}catch(e){showError(e.message);}}
 $('#model-form').onsubmit=async e=>{e.preventDefault();showError('');$('#model-submit').disabled=true;$('#model-result').textContent='正在保存并测试连接……';try{const body={base_url:$('#model-base').value.trim(),model:$('#model-name').value.trim()};if($('#model-key').value.trim())body.api_key=$('#model-key').value.trim();await api('/api/settings/model',{method:'POST',body:JSON.stringify(body)});$('#model-key').value='';await api('/api/settings/model/test',{method:'POST',body:'{}'});$('#model-result').textContent='连接测试通过。现在可以回到对话页，让助手理解你的事情。';await refresh();}catch(e){$('#model-result').textContent='连接尚未确认成功。'+e.message;}finally{$('#model-submit').disabled=false;}};

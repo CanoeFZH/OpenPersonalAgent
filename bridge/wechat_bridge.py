@@ -36,10 +36,12 @@ else:
     from wechat_files import FileCache, FileDownloader, FileError, MAX_FILE_BYTES, MAX_VIDEO_BYTES, filename
 
 try:
+    from server.help_commands import is_recovery_help_command, normalize_chat_text
     from server.memory import SECRET as MEMORY_SECRET
     from server.telemetry import MetricsRegistry, parse_retry_after, sanitize_label
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from server.help_commands import is_recovery_help_command, normalize_chat_text
     from server.memory import SECRET as MEMORY_SECRET
     from server.telemetry import MetricsRegistry, parse_retry_after, sanitize_label
 
@@ -66,45 +68,27 @@ RECOVERY_COMMAND_RE = re.compile(
 )
 
 
-def _has_untrusted_markers(*parts, _depth=0):
-    if _depth > 4:
-        return False
-    for part in parts:
+def _has_envelope_marker(envelope, *, exclude_ref=False):
+    pattern = NON_REF_UNTRUSTED_RE if exclude_ref else UNTRUSTED_ENVELOPE_RE
+    pending = [envelope]
+    while pending:
+        part = pending.pop()
         if isinstance(part, dict):
             for field, value in part.items():
-                if value and isinstance(field, str) and UNTRUSTED_ENVELOPE_RE.search(field):
-                    return True
-                if isinstance(value, (dict, list)) and _has_untrusted_markers(value, _depth=_depth + 1):
-                    return True
-        elif isinstance(part, list):
-            for item in part:
-                if isinstance(item, (dict, list)) and _has_untrusted_markers(item, _depth=_depth + 1):
-                    return True
-    return False
-
-
-def _has_non_ref_untrusted_markers(*parts, _depth=0):
-    if _depth > 4:
-        return False
-    for part in parts:
-        if isinstance(part, dict):
-            for field, value in part.items():
-                if value and isinstance(field, str) and NON_REF_UNTRUSTED_RE.search(field):
-                    return True
-                if field == "ref_msg":
+                if exclude_ref and field == "ref_msg":
                     continue
-                if isinstance(value, (dict, list)) and _has_non_ref_untrusted_markers(value, _depth=_depth + 1):
+                if value and isinstance(field, str) and pattern.search(field):
                     return True
+                if isinstance(value, (dict, list)):
+                    pending.append(value)
         elif isinstance(part, list):
-            for item in part:
-                if isinstance(item, (dict, list)) and _has_non_ref_untrusted_markers(item, _depth=_depth + 1):
-                    return True
+            pending.extend(item for item in part if isinstance(item, (dict, list)))
     return False
 
 
 def _extract_verified_ref_id(msg, item):
     """Extract a quoted message ID ONLY from a direct ref_msg envelope without forward/revoke markers."""
-    if _has_non_ref_untrusted_markers(msg, item):
+    if _has_envelope_marker(msg, exclude_ref=True):
         return None
     ref = msg.get("ref_msg") if isinstance(msg, dict) else None
     if not isinstance(ref, dict) and isinstance(item, dict):
@@ -136,7 +120,10 @@ def is_recovery_command(record):
     if not isinstance(record, dict) or record.get("standalone_text") is not True:
         return False
     text = record.get("text")
-    return isinstance(text, str) and bool(RECOVERY_COMMAND_RE.fullmatch(text.strip()))
+    return isinstance(text, str) and (
+        bool(RECOVERY_COMMAND_RE.fullmatch(text.strip()))
+        or is_recovery_help_command(text)
+    )
 
 
 class BridgeError(Exception):
@@ -838,7 +825,6 @@ class Bridge:
             if not isinstance(items, list):
                 raise BridgeError("微信消息内容格式无效，未推进游标")
             texts = []
-            text_items_clean = True
             files = []
             media = []
             notices = []
@@ -851,13 +837,11 @@ class Bridge:
                 and isinstance(items[0], dict)
                 and items[0].get("type") == 3
                 and isinstance(items[0].get("voice_item"), dict)
-                and not _has_untrusted_markers(msg, items[0], items[0]["voice_item"])
+                and not _has_envelope_marker(msg)
             )
             for index, item in enumerate(items):
                 item_type = item.get("type") if isinstance(item, dict) else None
                 if item_type == 1 and isinstance(item.get("text_item"), dict) and isinstance(item["text_item"].get("text"), str):
-                    if _has_untrusted_markers(item, item["text_item"]):
-                        text_items_clean = False
                     texts.append(item["text_item"]["text"])
                     continue
                 if item_type not in (2, 3, 4, 5):
@@ -947,7 +931,7 @@ class Bridge:
                         notices.append(VIDEO_NOTICE)
                 else:
                     notices.append(VIDEO_NOTICE)
-            text = "\n".join(texts).strip()
+            text = normalize_chat_text("\n".join(texts))
             now = self.clock()
             token = msg.get("context_token")
             created = msg.get("create_time_ms")
@@ -963,7 +947,7 @@ class Bridge:
             if len(items) == 1 and texts and not standalone_voice:
                 # A quote or forwarded attachment can also contain a text item.
                 # Only an unadorned owner text may change routing for future turns.
-                record["standalone_text"] = not _has_untrusted_markers(msg, items[0], items[0]["text_item"])
+                record["standalone_text"] = not _has_envelope_marker(msg)
                 if not record["standalone_text"]:
                     ref_id = _extract_verified_ref_id(msg, items[0])
                     sent_map = next_state.get("sent_assistant_ids")
@@ -975,7 +959,7 @@ class Bridge:
                             record["case_quote_verified"] = True
             elif texts and (files or media) and not standalone_voice:
                 # Provenance proof for mixed attachment + owner caption without forging standalone_text.
-                record["caption_trusted"] = bool(not _has_untrusted_markers(msg) and text_items_clean)
+                record["caption_trusted"] = not _has_envelope_marker(msg)
             if standalone_voice:
                 record["input_modality"] = input_modality
                 record["standalone_voice"] = True

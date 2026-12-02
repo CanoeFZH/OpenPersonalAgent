@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 from . import feature_commands
 from . import harnesses
+from . import help_commands
 from . import memory as personal
 from . import moa_commands
 from . import proactive_commands
@@ -28,6 +29,7 @@ from . import watch_commands
 from . import web_access
 from .gemini_api_client import GeminiAPIClientError
 from .store import iso, string, strings
+from .store_base import chat_text
 
 ZONE = ZoneInfo('Asia/Shanghai')
 WEEKDAYS_ZH = ('周一', '周二', '周三', '周四', '周五', '周六', '周日')
@@ -127,8 +129,10 @@ def public_item(item):
     }
 
 
-def _public_chat_result(stored, *, replayed=False):
+def _public_chat_result(stored, *, replayed=False, channel=None):
     out = {k: v for k, v in stored.items() if k not in _INTERNAL_RESULT_FIELDS}
+    if channel == 'debug' and stored.get('control_turn') == 'help':
+        out['history_visible'] = False
     out['replayed'] = replayed
     return out
 
@@ -396,7 +400,8 @@ class Agent:
         with self._inflight_lock:
             entry = self._inflight.get(key)
             if entry is None:
-                entry = [threading.Lock(), 0]
+                # Inbound IM gateways hold the same guard across owner binding and chat dispatch.
+                entry = [threading.RLock(), 0]
                 self._inflight[key] = entry
             entry[1] += 1
         t0 = time.monotonic()
@@ -2555,6 +2560,48 @@ class Agent:
             'actions': [],
         }
 
+    def commit_help_turn(self, *, channel, message_id, text, spec, allowed,
+                         verified_owner, is_standalone, modality='text', mode_snapshot=None):
+        """Commit the receipt and its non-conversational provenance together."""
+        if mode_snapshot is None:
+            mode_snapshot = self.mode
+        t_commit = time.monotonic()
+        with self.store.transaction():
+            raw, duplicate = self.store.ingest(channel, message_id, text)
+            if duplicate and raw['result']:
+                if self.metrics is not None:
+                    self.metrics.inc('pa_agent_replays_total')
+                return _public_chat_result(raw['result'], replayed=True, channel=channel)
+            if duplicate:
+                allowed = False
+            now_utc = self.utc_now_iso()
+            self.store.record_message_provenance(
+                raw['id'], channel,
+                verified_owner=bool(verified_owner and allowed),
+                modality=modality,
+                is_standalone=bool(is_standalone and allowed),
+                is_synthetic=False,
+                memory_eligible=False,
+                created_at=now_utc,
+            )
+            if not allowed:
+                reply = help_commands.UNAUTHORIZED_HELP_REPLY
+            else:
+                reply = help_commands.format_help_reply(
+                    spec,
+                    tenant_mode=bool(self.tenant_mode),
+                    has_harnesses=bool(self.harnesses),
+                )
+            result = {
+                'reply': reply, 'mode': mode_snapshot, 'items': [], 'replayed': False,
+                'control_turn': 'help', 'modality': modality,
+            }
+            self.store.mark_memory_turn(raw['id'], conversational=0)
+            self.store.finish(raw['id'], result)
+        if self.metrics is not None:
+            self.metrics.observe('pa_agent_stage_duration_seconds', time.monotonic() - t_commit, {'stage': 'commit'})
+        return _public_chat_result(result, channel=channel)
+
     def _commit_control_turn(self, raw, reply, *, modality='text', control_turn='tenant_denied'):
         mode_snapshot = self.mode
         with self.store.transaction():
@@ -2890,9 +2937,6 @@ class Agent:
                     '· /moa config 引擎 自动 / agy / codex / deepseek\n'
                     '· /moa config 模式 子代理 / 工作流 / 蜂群'
                 )
-            elif (not allow_run and channel == 'debug'
-                  and (action == 'undo' or (action == 'config_set' and arg[0] in ('proactive_memory_mode', 'proactive_level')))):
-                reply = '权限不足：记忆操作仅允许管理员或已绑定微信主人确认。'
             elif action == 'config_set':
                 key_name, val = arg
                 if key_name == 'moa_enabled':
@@ -3419,7 +3463,8 @@ class Agent:
     def chat(self, text, message_id, channel='debug', item_id=None, standalone_text=False,
              input_modality='text', standalone_voice=False, case_quote_verified=False,
              pending_file_import=False, allow_proactive_run=False):
-        text = string(text, 'text', 12000)
+        text = chat_text(text)
+        message_id = string(message_id, 'message_id', 200)
         if input_modality not in ('text', 'voice'):
             raise ValueError('input_modality 仅支持 text 或 voice')
         modality = input_modality
@@ -3454,6 +3499,19 @@ class Agent:
                         (is_im_channel and standalone_allowed and not pending_file_import)
                         or (channel == 'debug' and allow_proactive_run)
                     )
+                    slash_help = help_commands.parse_help_command(text) if direct else None
+                    if slash_help is not None:
+                        help_allowed = bool(standalone_allowed and modality == 'text' and item_id is None)
+                        return self.commit_help_turn(
+                            channel=channel,
+                            message_id=message_id,
+                            text=text,
+                            spec=slash_help,
+                            allowed=help_allowed,
+                            verified_owner=verified_owner,
+                            is_standalone=standalone_allowed,
+                            modality=modality,
+                        )
                     now_utc = self.utc_now_iso()
                     turn_excluded = bool(personal._TURN_MEM_EXCLUDE_RE.search(text))
                     with self.store.transaction():

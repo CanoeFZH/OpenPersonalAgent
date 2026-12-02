@@ -16,9 +16,11 @@ import time
 import urllib.parse
 from datetime import datetime
 
+from . import help_commands
 from .agent import _public_chat_result
 from .net_security import PinnedHTTPSConnection, pin_validated_target, validate_wire_url
 from .store import now_iso, string
+from .store_base import chat_text
 from .web_access import WebError, public_ip
 
 CONNECTOR_ID_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,47}$')
@@ -308,7 +310,7 @@ class IMGateway:
         platform = validate_platform(payload.get('platform') or cid)
         sender = string(payload.get('sender_id'), 'sender_id', 200)
         message_id = string(payload.get('message_id'), 'message_id', 200)
-        text = string(payload.get('text'), 'text', 12000)
+        text = chat_text(payload.get('text'))
         modality = payload.get('modality', 'text')
         if modality not in ('text', 'voice'):
             raise ValueError('modality 仅支持 text 或 voice')
@@ -326,87 +328,113 @@ class IMGateway:
         channel = channel_for(cid, sender)
 
         is_automation = False
-        with self.store.transaction():
-            conn = self.store.get_im_connector(cid, required=False)
-            if conn is None:
-                init_meta = {'connector_kind': 'automation'} if platform in AUTOMATION_PLATFORMS else {}
-                conn = self.store.register_im_connector(
-                    cid,
-                    platform=platform,
-                    display_name=platform.upper(),
-                    capabilities=list(DEFAULT_CAPABILITIES),
-                    metadata=init_meta,
-                )
-            if is_automation_connector(conn) or platform in AUTOMATION_PLATFORMS:
-                is_automation = True
-            else:
-                previous = conn.get('bound_sender_id') or (self.app.meta_get('wechat_sender') if cid == 'wechat' else '')
-                if previous and previous != sender:
-                    raise PermissionError(f'连接器 {cid} 已绑定其他主人身份，拒绝外部消息')
-                if (modality == 'voice' or not direct_msg or quoted_assistant or pending_file_import) and previous != sender:
-                    raw, duplicate = self.store.ingest(channel, message_id, text)
-                    if duplicate and raw['result']:
-                        out = _public_chat_result(raw['result'], replayed=True)
+        spec = help_commands.parse_help_command(text)
+        with self.app.agent._message_guard((channel, message_id)):
+            with self.store.transaction():
+                conn = self.store.get_im_connector(cid, required=False)
+                if conn is None:
+                    init_meta = {'connector_kind': 'automation'} if platform in AUTOMATION_PLATFORMS else {}
+                    conn = self.store.register_im_connector(
+                        cid,
+                        platform=platform,
+                        display_name=platform.upper(),
+                        capabilities=list(DEFAULT_CAPABILITIES),
+                        metadata=init_meta,
+                    )
+                if is_automation_connector(conn) or platform in AUTOMATION_PLATFORMS:
+                    is_automation = True
+                else:
+                    previous = conn.get('bound_sender_id') or (self.app.meta_get('wechat_sender') if cid == 'wechat' else '')
+                    if previous and previous != sender:
+                        raise PermissionError(f'连接器 {cid} 已绑定其他主人身份，拒绝外部消息')
+                    prior = self.store.db.execute(
+                        'SELECT text, result FROM messages WHERE channel=? AND external_id=?',
+                        (channel, message_id),
+                    ).fetchone()
+                    if prior is not None:
+                        if prior['text'] != text:
+                            raise ValueError('相同 message_id 不能用于不同内容')
+                        if prior['result'] is not None:
+                            if self.app.agent.metrics is not None:
+                                self.app.agent.metrics.inc('pa_agent_replays_total')
+                            out = _public_chat_result(json.loads(prior['result']), replayed=True)
+                            out['connector_id'] = cid
+                            return out
+                    bound_before = (previous == sender)
+                    standalone_text = direct_msg and modality == 'text' and not quoted_assistant
+                    if spec is not None:
+                        allowed = bound_before and standalone_text
+                        result = self.app.agent.commit_help_turn(
+                            channel=channel, message_id=message_id, text=text, spec=spec,
+                            allowed=allowed, verified_owner=allowed, is_standalone=standalone_text,
+                            modality=modality, mode_snapshot=mode_snapshot,
+                        )
+                        if prior is not None or (not bound_before and (not standalone_text or pending_file_import)):
+                            result['connector_id'] = cid
+                            return result
+                    elif (modality == 'voice' or not direct_msg or quoted_assistant or pending_file_import) and not bound_before:
+                        raw, _ = self.store.ingest(channel, message_id, text)
+                        bind_hint = (
+                            '首次绑定请先发送一条独立文字消息（例如“你好”），绑定完成后即可直接发语音交流。'
+                            if modality == 'voice'
+                            else '首次绑定请发送一条直接私聊文字消息，转发或回复消息不能建立主人身份绑定。'
+                        )
+                        result = {
+                            'reply': bind_hint,
+                            'mode': mode_snapshot, 'items': [], 'replayed': False,
+                            'control_turn': 'bind_required', 'modality': modality,
+                        }
+                        self.store.mark_memory_turn(raw['id'])
+                        self.store.finish(raw['id'], result)
+                        out = _public_chat_result(result)
                         out['connector_id'] = cid
                         return out
-                    bind_hint = (
-                        '首次绑定请先发送一条独立文字消息（例如“你好”），绑定完成后即可直接发语音交流。'
-                        if modality == 'voice'
-                        else '首次绑定请发送一条直接私聊文字消息，转发或回复消息不能建立主人身份绑定。'
-                    )
-                    result = {
-                        'reply': bind_hint,
-                        'mode': mode_snapshot, 'items': [], 'replayed': False,
-                        'control_turn': 'bind_required', 'modality': modality,
-                    }
-                    self.store.mark_memory_turn(raw['id'])
-                    self.store.finish(raw['id'], result)
-                    out = _public_chat_result(result)
-                    out['connector_id'] = cid
-                    return out
-                self.store.bind_im_connector_sender(cid, sender, touch_message=True)
-                if cid == 'wechat':
-                    self.app.meta_set('wechat_sender', sender)
-                    self.app.meta_set('wechat_last_message_at', now_iso())
-                if not previous:
-                    # Persist the first turn with its binding so a restart before chat
-                    # cannot reinterpret this message as one from an established owner.
-                    self.store.ingest(channel, message_id, text)
+                    self.store.bind_im_connector_sender(cid, sender, touch_message=True)
+                    if cid == 'wechat':
+                        if not bound_before:
+                            self.app.meta_set('wechat_sender', sender)
+                        self.app.meta_set('wechat_last_message_at', now_iso())
+                    if spec is not None:
+                        result['connector_id'] = cid
+                        return result
+                    if not previous:
+                        # Persist the first turn with its binding so a restart before chat
+                        # cannot reinterpret this message as one from an established owner.
+                        self.store.ingest(channel, message_id, text)
 
-        if is_automation:
-            # Automation connectors NEVER bind human owner identity, NEVER affect primary routing,
-            # and run strictly under the isolated external chat policy (outside any DB transaction).
-            ext_res = self.app.agent.external_chat(
-                [{'role': 'user', 'content': text}],
-                target=getattr(self.app, 'mcp_policy', None).external_model_target
-                if getattr(self.app, 'mcp_policy', None) is not None else 'default',
-            )
-            return {
-                'reply': ext_res['reply'],
-                'mode': ext_res['mode'],
-                'items': [],
-                'replayed': False,
-                'connector_id': cid,
-            }
+            if not is_automation:
+                standalone_ok = (
+                    direct_msg and modality == 'text' and bound_before
+                    and not quoted_assistant and not pending_file_import
+                )
+                res = self.app.agent.chat(
+                    text,
+                    message_id,
+                    channel=channel,
+                    standalone_text=standalone_ok,
+                    input_modality=modality,
+                    standalone_voice=(direct_msg and modality == 'voice' and bound_before and not quoted_assistant),
+                    case_quote_verified=(quoted_assistant and modality == 'text' and bound_before),
+                    pending_file_import=(pending_file_import and bound_before),
+                    allow_proactive_run=standalone_ok,
+                )
+                res['connector_id'] = cid
+                return res
 
-        bound_before = (previous == sender)
-        standalone_ok = (
-            direct_msg and modality == 'text' and bound_before
-            and not quoted_assistant and not pending_file_import
+        # Automation connectors NEVER bind human owner identity, NEVER affect primary routing,
+        # and run strictly under the isolated external chat policy (outside any DB transaction).
+        ext_res = self.app.agent.external_chat(
+            [{'role': 'user', 'content': text}],
+            target=getattr(self.app, 'mcp_policy', None).external_model_target
+            if getattr(self.app, 'mcp_policy', None) is not None else 'default',
         )
-        res = self.app.agent.chat(
-            text,
-            message_id,
-            channel=channel,
-            standalone_text=standalone_ok,
-            input_modality=modality,
-            standalone_voice=(direct_msg and modality == 'voice' and bound_before and not quoted_assistant),
-            case_quote_verified=(quoted_assistant and modality == 'text' and bound_before),
-            pending_file_import=(pending_file_import and bound_before),
-            allow_proactive_run=standalone_ok,
-        )
-        res['connector_id'] = cid
-        return res
+        return {
+            'reply': ext_res['reply'],
+            'mode': ext_res['mode'],
+            'items': [],
+            'replayed': False,
+            'connector_id': cid,
+        }
 
     def analyze_media(self, payload):
         """Channel-agnostic multimodal analysis / voice ASR for POST /api/v1/im/media."""

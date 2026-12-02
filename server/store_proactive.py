@@ -24,6 +24,7 @@ from .store_base import (
     TURN_MODALITIES,
     UNSET,
     _FOLLOWUP_ANCHOR,
+    _MESSAGE_CONTROL_KIND,
     _STUCK_TASK,
     _STUCK_TASK_AGE,
     _blocking_followup_sql,
@@ -236,7 +237,8 @@ class ProactiveRepository:
 
             # 1) Recent messages joined with provenance (excluding synthetic & memory-cleared turns for memory capture)
             msg_rows = conn.execute(
-                sources + """SELECT * FROM sources WHERE created_at >= :recent
+                sources + f"""SELECT * FROM sources WHERE created_at >= :recent
+                             AND COALESCE(({_MESSAGE_CONTROL_KIND}), '') NOT IN ('help', 'bind_required')
                              ORDER BY created_at DESC, source_order DESC LIMIT 80""",
                 bounds,
             ).fetchall()

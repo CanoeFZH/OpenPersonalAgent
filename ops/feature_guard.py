@@ -50,6 +50,9 @@ FORBIDDEN_EXACT_FILES = frozenset({
     'tests/test_web_and_memory_hardening.py',
     'tests/test_memory_atomic_boundaries.py',
     'tests/test_owner_memory_boundaries.py',
+    'tests/test_help_commands.py',
+    'tests/test_help_http.py',
+    'tests/test_help_envelopes.py',
 })
 
 FORBIDDEN_PREFIXES = (

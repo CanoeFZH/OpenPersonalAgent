@@ -16,7 +16,7 @@ import urllib.parse
 import uuid
 from zoneinfo import ZoneInfo
 
-from . import proactive_policy
+from . import help_commands, proactive_policy
 
 UNSET = object()
 STATUSES = {'open', 'waiting', 'paused', 'done'}
@@ -27,6 +27,11 @@ TURN_MODALITIES = {'text', 'voice', 'image', 'file'}
 LOCAL_ZONE = ZoneInfo('Asia/Shanghai')
 MAX_READ_POOL = 8
 _CLOSE_TIMEOUT = 10.0
+
+# Store.finish writes JSON keys verbatim. Parse only candidate control receipts,
+# and tolerate unfinished or malformed historical result values.
+_MESSAGE_CONTROL_KIND = """CASE WHEN instr(result, '"control_turn"') AND json_valid(result)
+    THEN json_extract(result, '$.control_turn') END"""
 
 # Shared by candidate selection and the final check inside the write transaction.
 _STUCK_TASK_AGE = timedelta(hours=72)
@@ -149,6 +154,19 @@ def string(value, name, limit=4000, empty=False):
     return value.strip()
 
 
+def chat_text(value):
+    """Validate the original message before normalizing its command delimiters."""
+    string(value, 'text', 12000)
+    return help_commands.normalize_chat_text(value)
+
+
+def _register_query_functions(conn):
+    conn.create_function('proactive_topic_key', 1, proactive_policy.canonical_topic_key, deterministic=True)
+    conn.create_function('proactive_after', 2, _proactive_after, deterministic=True)
+    conn.create_function('is_help_text', 1, lambda text: help_commands.parse_help_command(text) is not None,
+                         deterministic=True)
+
+
 def clean_optional_string(value, name, limit=4000):
     if value is None:
         return ''
@@ -222,8 +240,7 @@ class StoreBase:
             factory=_TrackedConnection,
         )
         self.db.row_factory = sqlite3.Row
-        self.db.create_function('proactive_topic_key', 1, proactive_policy.canonical_topic_key, deterministic=True)
-        self.db.create_function('proactive_after', 2, _proactive_after, deterministic=True)
+        _register_query_functions(self.db)
         self.db.execute('PRAGMA foreign_keys=ON')
         self.db.execute('PRAGMA busy_timeout=5000')
         try:
@@ -289,8 +306,7 @@ class StoreBase:
             isolation_level=None,
         )
         conn.row_factory = sqlite3.Row
-        conn.create_function('proactive_topic_key', 1, proactive_policy.canonical_topic_key, deterministic=True)
-        conn.create_function('proactive_after', 2, _proactive_after, deterministic=True)
+        _register_query_functions(conn)
         conn.execute('PRAGMA query_only=ON')
         conn.execute('PRAGMA foreign_keys=ON')
         conn.execute('PRAGMA busy_timeout=5000')

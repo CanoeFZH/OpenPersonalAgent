@@ -23,9 +23,11 @@ from .store_base import (
     TURN_MODALITIES,
     UNSET,
     _FOLLOWUP_ANCHOR,
+    _MESSAGE_CONTROL_KIND,
     _STUCK_TASK,
     _STUCK_TASK_AGE,
     _blocking_followup_sql,
+    chat_text,
     clean_optional_string,
     compute_next_routine_run,
     current_now_iso as now_iso,
@@ -40,7 +42,7 @@ class ItemsRepository:
     def ingest(self, channel, message_id, text):
         channel = string(channel, 'channel', 160)
         message_id = string(message_id, 'message_id', 200)
-        text = string(text, 'text', 12000)
+        text = chat_text(text)
         with self.transaction():
             existing = self.db.execute('SELECT * FROM messages WHERE channel=? AND external_id=?', (channel, message_id)).fetchone()
             if existing:
@@ -166,12 +168,23 @@ class ItemsRepository:
 
     def history(self, limit=100):
         with self.read_connection() as conn:
-            rows = conn.execute('SELECT * FROM messages ORDER BY created_at DESC,rowid DESC LIMIT ?', (limit,)).fetchall()
+            rows = conn.execute(
+                f"""SELECT id, text, created_at, channel, result FROM messages
+                   WHERE CASE ({_MESSAGE_CONTROL_KIND})
+                        WHEN 'help' THEN 0
+                        WHEN 'bind_required' THEN NOT is_help_text(text)
+                        ELSE 1 END
+                   ORDER BY created_at DESC, rowid DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
             history = []
             for row in reversed(rows):
                 history.append({'id': row['id'], 'role': 'user', 'text': row['text'], 'created_at': row['created_at'], 'channel': row['channel']})
-                if row['result']:
-                    result = json.loads(row['result'])
+                try:
+                    result = json.loads(row['result']) if row['result'] else None
+                except (ValueError, TypeError):
+                    result = None
+                if isinstance(result, dict):
                     history.append({'id': row['id'] + '-reply', 'role': 'assistant', 'text': result.get('reply', ''),
                                     'mode': result.get('mode', 'demo'), 'created_at': row['created_at'], 'channel': row['channel']})
             return history

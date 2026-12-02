@@ -26,9 +26,11 @@ import urllib.request
 from .agent import Agent, ModelError, _public_chat_result, public_item, validate_model_url
 from .gemini_api_client import GeminiAPIClient
 from .store import Store, UNSET, iso, now_iso, string, strings, uid
+from .store_base import chat_text
 from .inbox import Inbox
 from .service_tokens import read_service_token
 from .harnesses import Harnesses, HarnessError, PUBLIC_HEALTH_REASONS, TARGETS
+from . import help_commands
 from . import memory as personal
 from .proactive_commands import normalize_action_id
 from .proactive_engine import ProactiveEngine
@@ -1106,7 +1108,7 @@ class Application:
             raise ValueError('消息包含不支持的字段')
         sender = string(payload.get('sender_id'), 'sender_id', 200)
         message_id = string(payload.get('message_id'), 'message_id', 200)
-        text = string(payload.get('text'), 'text', 12000)
+        text = chat_text(payload.get('text'))
         standalone = payload.get('standalone_text', False)
         if type(standalone) is not bool:
             raise ValueError('standalone_text 必须为布尔值')
@@ -1129,6 +1131,8 @@ class Application:
                 raise ValueError('语音消息不支持引用助手回复抓 case 标记')
         elif standalone_voice:
             raise ValueError('文字消息不能声明 standalone_voice=true')
+        if standalone and case_quote_verified:
+            raise ValueError('引用消息不能声明 standalone_text=true')
         mode_snapshot = self.agent.mode
         channel = 'wechat:' + digest(sender)
         if self.agent.managed_billing:
@@ -1140,46 +1144,70 @@ class Application:
                 if exc.http_status != 402:
                     raise
                 return _public_chat_result({'reply': str(exc), 'mode': mode_snapshot, 'items': [], 'replayed': False})
-        with self.store.transaction():
-            previous = self.meta_get('wechat_sender')
-            if previous and previous != sender:
-                raise PermissionError('该服务已绑定其他微信身份')
-            if (modality == 'voice' or (self.tenant_mode and not standalone)) and previous != sender:
-                raw, duplicate = self.store.ingest(channel, message_id, text)
-                if duplicate and raw['result']:
-                    return _public_chat_result(raw['result'], replayed=True)
-                result = {
-                    'reply': '首次绑定请先发送一条独立文字消息（例如“你好”），绑定完成后即可直接发语音或转发内容交流。',
-                    'mode': mode_snapshot, 'items': [], 'replayed': False,
-                    'control_turn': 'bind_required', 'modality': modality,
-                }
-                self.store.mark_memory_turn(raw['id'])
-                self.store.finish(raw['id'], result)
-                return _public_chat_result(result)
-            self.meta_set('wechat_sender', sender)
-            self.meta_set('wechat_last_message_at', now_iso())
-            self.store.bind_im_connector_sender('wechat', sender, touch_message=True)
-            if not previous:
-                self.store.ingest(channel, message_id, text)
-        # Sender identity is part of the dedup namespace, never accepted from a device.
-        bound_before = (previous == sender)
-        try:
-            return self.agent.chat(
-                text, message_id, channel=channel,
-                standalone_text=standalone and bound_before,
-                input_modality=modality,
-                standalone_voice=standalone_voice and bound_before,
-                case_quote_verified=case_quote_verified and bound_before,
-                pending_file_import=pending_file_import and bound_before,
-                allow_proactive_run=(standalone and modality == 'text' and bound_before and not pending_file_import),
-            )
-        except ModelError as exc:
-            if exc.kind == 'billing_exhausted' or exc.http_status == 402:
-                return _public_chat_result({
-                    'reply': str(exc) or '当前账号模型额度已用完或套餐已到期，请联系管理员充值续费。',
-                    'mode': mode_snapshot, 'items': [], 'replayed': False,
-                })
-            raise
+        spec = help_commands.parse_help_command(text)
+        with self.agent._message_guard((channel, message_id)):
+            with self.store.transaction():
+                previous = self.meta_get('wechat_sender')
+                if previous and previous != sender:
+                    raise PermissionError('该服务已绑定其他微信身份')
+                prior = self.store.db.execute(
+                    'SELECT text, result FROM messages WHERE channel=? AND external_id=?',
+                    (channel, message_id),
+                ).fetchone()
+                if prior is not None:
+                    if prior['text'] != text:
+                        raise ValueError('相同 message_id 不能用于不同内容')
+                    if prior['result'] is not None:
+                        self.metrics.inc('pa_agent_replays_total')
+                        return _public_chat_result(json.loads(prior['result']), replayed=True)
+
+                bound = previous == sender
+                if spec is not None:
+                    allowed = bound and standalone and modality == 'text'
+                    result = self.agent.commit_help_turn(
+                        channel=channel, message_id=message_id, text=text, spec=spec,
+                        allowed=allowed, verified_owner=allowed, is_standalone=standalone,
+                        modality=modality, mode_snapshot=mode_snapshot,
+                    )
+                    if prior is not None or (not bound and not standalone):
+                        return result
+                elif not bound and (modality == 'voice' or (self.tenant_mode and not standalone)):
+                    raw, _ = self.store.ingest(channel, message_id, text)
+                    result = {
+                        'reply': '首次绑定请先发送一条独立文字消息（例如“你好”），绑定完成后即可直接发语音或转发内容交流。',
+                        'mode': mode_snapshot, 'items': [], 'replayed': False,
+                        'control_turn': 'bind_required', 'modality': modality,
+                    }
+                    self.store.mark_memory_turn(raw['id'])
+                    self.store.finish(raw['id'], result)
+                    return _public_chat_result(result)
+                if not bound:
+                    self.meta_set('wechat_sender', sender)
+                self.meta_set('wechat_last_message_at', now_iso())
+                self.store.bind_im_connector_sender('wechat', sender, touch_message=True)
+                if spec is not None:
+                    return result
+                if not bound:
+                    self.store.ingest(channel, message_id, text)
+
+            # Hold only the message guard while a normal turn may wait on a model.
+            try:
+                return self.agent.chat(
+                    text, message_id, channel=channel,
+                    standalone_text=standalone and bound,
+                    input_modality=modality,
+                    standalone_voice=standalone_voice and bound,
+                    case_quote_verified=case_quote_verified and bound,
+                    pending_file_import=pending_file_import and bound,
+                    allow_proactive_run=(standalone and modality == 'text' and bound and not pending_file_import),
+                )
+            except ModelError as exc:
+                if exc.kind == 'billing_exhausted' or exc.http_status == 402:
+                    return _public_chat_result({
+                        'reply': str(exc) or '当前账号模型额度已用完或套餐已到期，请联系管理员充值续费。',
+                        'mode': mode_snapshot, 'items': [], 'replayed': False,
+                    })
+                raise
 
     def complete_image_turn(self, payload):
         """PA-076 admin-only Stage 2 parent-message completion for WeChat image / image+caption turns."""
@@ -1982,9 +2010,11 @@ class Handler(BaseHTTPRequestHandler):
             payload = self.body()
             if set(payload) - {'message_id', 'text', 'item_id'}:
                 raise ValueError('聊天请求字段不支持')
+            item_id = payload.get('item_id')
+            if item_id is not None:
+                item_id = string(item_id, 'item_id', 200)
             result = app.agent.chat(
-                payload.get('text'), payload.get('message_id'),
-                item_id=payload.get('item_id'),
+                payload.get('text'), payload.get('message_id'), item_id=item_id,
                 allow_proactive_run=(role == 'admin'),
             )
         elif self.command == 'POST' and path == '/api/messages':
