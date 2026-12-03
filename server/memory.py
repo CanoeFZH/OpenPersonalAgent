@@ -17,9 +17,14 @@ ALLERGY_OR_CRITICAL_RE = re.compile(
     r'过敏|忌口|不耐受|不能吃|不吃|素食|戒烟|戒酒|禁忌|红线|绝对不|切忌|哮喘|糖尿病|高血压|心脏病'
 )
 
+X_CREDENTIAL_PASTE = re.compile(
+    r"""(?<![A-Za-z0-9_])(?:auth_token|ct0)["']?\s*[:=]\s*["']?[A-Za-z0-9._-]{16,}""",
+    re.I,
+)
+
 SECRET = re.compile(
     r'密码|密钥|口令|验证码|身份证|银行卡|手机号|手机号码|详细住址|'
-    r'API.?key|access.?token|sk-[\w-]{8,}|AIza[0-9A-Za-z_-]{16,}|'
+    r'API.?key|access.?token|auth_token\s*[:=]|ct0\s*[:=]|sk-[\w-]{8,}|AIza[0-9A-Za-z_-]{16,}|'
     r'(?<![\w.+-])[\w.+-]+@[\w.-]+\.\w+|\d{7,}',
     re.I,
 )

@@ -20,10 +20,20 @@ import urllib.parse
 import urllib.request
 
 MAX_FILE_BYTES = 8 * 1024 * 1024
+MAX_PDF_BYTES = 16 * 1024 * 1024
 MAX_VIDEO_BYTES = 14 * 1024 * 1024
 MAX_SILK_BYTES = 1 * 1024 * 1024
 MAX_CIPHERTEXT_BYTES = MAX_FILE_BYTES + 16
+MAX_PDF_CIPHERTEXT_BYTES = MAX_PDF_BYTES + 16
 MAX_VIDEO_CIPHERTEXT_BYTES = MAX_VIDEO_BYTES + 16
+
+
+def is_pdf_file(name):
+    return isinstance(name, str) and name.strip().lower().endswith(".pdf")
+
+
+def max_bytes_for_file(name):
+    return MAX_PDF_BYTES if is_pdf_file(name) else MAX_FILE_BYTES
 CDN_BASE = "https://novac2c.cdn.weixin.qq.com/c2c"
 SILK_ERROR_MSG = "这条语音是微信 SILK 编码原声，暂无法直接识别；请在微信转为文字后发送。"
 OPUS_RAW_ERROR_MSG = "这条语音是微信新版 OPUS 原声，解码失败；请重发或转为文字后发送。"
@@ -447,18 +457,25 @@ class FileDownloader:
     def download(self, item):
         if not isinstance(item, dict) or not isinstance(item.get("media"), dict):
             raise FileError("文件缺少下载信息")
+        limit = max_bytes_for_file(item.get("file_name"))
+        limit_mib = max(1, limit // (1024 * 1024))
         declared = item.get("len")
         expected = None
         if declared is not None:
             if not isinstance(declared, str) or not re.fullmatch(r"[0-9]{1,16}", declared):
                 raise FileError("文件大小字段格式无效")
             expected = int(declared)
-            if expected > MAX_FILE_BYTES:
-                raise FileError("文件超过 8 MiB 上限")
+            if expected > limit:
+                raise FileError(f"文件超过 {limit_mib} MiB 上限")
         checksum = item.get("md5")
         if checksum is not None and (not isinstance(checksum, str) or not re.fullmatch(r"[a-fA-F0-9]{32}", checksum)):
             raise FileError("文件校验字段格式无效")
-        plain = self.fetch(item["media"], aes_key(item["media"]))
+        if "max_bytes" in inspect.signature(self.fetch).parameters:
+            plain = self.fetch(item["media"], aes_key(item["media"]), max_bytes=limit)
+        else:
+            plain = self.fetch(item["media"], aes_key(item["media"]))
+        if len(plain) > MAX_FILE_BYTES and not plain.startswith(b"%PDF-"):
+            raise FileError("非 PDF 文件超过 8 MiB 上限")
         if expected is not None and len(plain) != expected:
             raise FileError("文件实际大小与消息声明不符，未导入")
         if checksum is not None and hashlib.md5(plain).hexdigest() != checksum.lower():

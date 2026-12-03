@@ -354,8 +354,13 @@ class Harnesses:
                 if timeout <= 0:
                     raise HarnessError('Harness 请求时间已用尽。', stage='worker', kind='worker_timeout')
                 cap = 60 if headers.get('X-Personal-Agent-Priority') == 'background' else 100
-                whole = int(timeout)
-                headers['X-Personal-Agent-Timeout'] = str(min(whole or timeout, cap))
+                if timeout >= 15.0:
+                    inner_budget = int(timeout - 1.5)
+                else:
+                    # Keep short fractional budgets bounded, including integral socket
+                    # timeouts where int(timeout) would otherwise allow both to expire together.
+                    inner_budget = min(int(timeout) or timeout, timeout - min(0.25, timeout * 0.1))
+                headers['X-Personal-Agent-Timeout'] = str(min(inner_budget, cap))
             except (TypeError, ValueError, OverflowError):
                 timeout = None
         effective_timeout = timeout if timeout is not None else (110 if body is not None else 8)

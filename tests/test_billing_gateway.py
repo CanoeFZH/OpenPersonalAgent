@@ -131,7 +131,12 @@ class _BillingApplyDocker:
         elif args[:2] == ['inspect', '--format']:
             response = 'true' if args[-1] in self.containers else 'false'
         elif args[0] == 'run':
-            self.events.append('validate caddy')
+            if any('/app/ops/billing_health.sh' in str(a) for a in args):
+                self.events.append('probe billing image')
+                if getattr(self, 'fail_billing_image_probe', False):
+                    return CompletedProcess(cmd, 1, '', 'missing /app/ops/billing_health.sh')
+            else:
+                self.events.append('validate caddy')
         elif 'config' in args and args[-2:] == ['--format', 'json']:
             proj = args[args.index('-p') + 1] if '-p' in args else ''
             if proj == tenants.DEFAULT_TENANTS_PROJECT:
@@ -253,11 +258,17 @@ class _BillingApplyDocker:
             self.containers.pop(cname, None)
             for net_rec in self.networks.values():
                 net_rec['Containers'].pop(cname, None)
+        elif args[:2] == ['run', '--rm'] and 'billing_health.sh' in ' '.join(args):
+            self.events.append('probe billing image')
+            if getattr(self, 'fail_billing_image_probe', False):
+                return CompletedProcess(cmd, 1, '', 'missing billing_health.sh')
         elif args[0] == 'exec':
             if 'caddy' in args:
                 self.events.append('reload')
-            elif '127.0.0.1:8790/health' in args[-1]:
+            elif '127.0.0.1:8790/health' in args[-1] or tenants.BILLING_HEALTH_PROBE in args:
                 self.events.append('health billing')
+                if getattr(self, 'fail_billing_health', False):
+                    return CompletedProcess(cmd, 1, '', 'unhealthy')
             elif '127.0.0.1:8765/health' in args[-1]:
                 self.events.append('health tenant')
             else:
@@ -423,6 +434,31 @@ class TestBillingStoreAccountingAndConcurrency(unittest.TestCase):
 
 
 class TestBillingGatewayHttpAndDualChannelE2E(unittest.TestCase):
+    def test_pa136_gateway_error_responses_close_after_bounded_reads(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+        from server.agent import ModelError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Application(tmp, demo=True)
+            try:
+                base = 'http://127.0.0.1:8790/v1'
+                app._managed_billing_cfg = {'url': base, 'key': 'synthetic'}
+                app.agent.managed_billing = True
+                app.agent.managed_billing_url = base
+                def model():
+                    return app.agent._default_model_request([], config_override=(base, 'model', 'synthetic'))
+                for operation in (app.query_managed_billing_account, model):
+                    stream = BytesIO(b'x' * 16384)
+                    error = HTTPError(base, 402, 'Payment Required', {}, stream)
+                    with mock.patch('urllib.request.build_opener') as opener, self.assertRaises(ModelError) as raised:
+                        opener.return_value.open.side_effect = error
+                        operation()
+                    self.assertEqual(raised.exception.http_status, 402)
+                    self.assertTrue(stream.closed)
+            finally:
+                app.close()
+
     def test_grokbot_and_wechat_managed_billing_deduct_cutoff_402_and_live_topup_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -820,6 +856,16 @@ class TestBillingOpsLifecycleAndIsolation(unittest.TestCase):
             # Phase ordering: billing BEFORE tenant backend!
             self.assertLess(docker.events.index('up billing'), docker.events.index('up tenants'))
             self.assertIn('health billing', docker.events)
+            model = docker.tenants_model(str(troot / 'generated/compose.tenants.yaml'))
+            healthcheck = model['services'][tenants.BILLING_SERVICE_NAME]['healthcheck']
+            self.assertEqual(healthcheck, {'test': ['CMD', '/app/ops/billing_health.sh'],
+                                           'interval': '30s', 'start_period': '20s', 'timeout': '10s', 'retries': 3})
+            healthcheck['disable'] = True
+            registry = tenants.load_registry(troot)
+            with self.assertRaisesRegex(tenants.TenantError, 'healthcheck mismatch'):
+                tenants._validate_tenants_compose_model(json.dumps(model), tenants_root=troot,
+                                                        active_tenants=[registry['tenants']['friend']],
+                                                        billing_cfg=registry['billing'])
             # Caddy MUST NOT connect to pa-billing-egress!
             self.assertNotIn(tenants.BILLING_EGRESS_NETWORK_NAME, docker.gateway['NetworkSettings']['Networks'])
             tenants.create_tenant(troot, 'other', grants=['chat'], owner_state_dir=owner_dir, offline_bootstrap=True)
@@ -882,6 +928,194 @@ class TestBillingOpsLifecycleAndIsolation(unittest.TestCase):
             self.assertIn('--physdev-is-bridged -d 172.30.0.0/16 -p tcp --dport 8790 -j RETURN', fw)
             self.assertIn('-d "$blocked" -j DROP', fw)
             self.assertIn('iptables -A PA_TENANT_EGRESS -j DROP', fw)
+
+    def test_pa136_probe_rejects_partial_binary_oversize_and_multiple_documents(self):
+        import shutil
+        import subprocess
+
+        script = tenants.REPO_ROOT / 'ops/billing_health.sh'
+        shell = shutil.which('dash') or '/bin/sh'
+        self.assertIsNotNone(shutil.which('jq'), 'jq is required for the billing probe')
+        good = b'{"ok":true,"service":"billing-gateway"}'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = root / 'response'
+            fake = root / 'curl'
+            fake.write_text('#!/bin/sh\ncat "$PA_FIXTURE"\nexit "$PA_CURL_EXIT"\n')
+            fake.chmod(0o755)
+            env = dict(os.environ, PA_FIXTURE=str(fixture), PATH=tmp + os.pathsep + os.environ['PATH'])
+            for body, code, exit_code, healthy in (
+                (good, b'200', 0, True), (good, b'200', 18, False), (good, b'200', 28, False),
+                (good + b'\0', b'200', 0, False), (b'{}\n' + good, b'200', 0, False),
+                (good.ljust(16384), b'200', 0, True), (good.ljust(16385), b'200', 0, False),
+                (good + b'\n200\n' + b' ' * 20000, b'200', 0, False), (good, b'204', 0, False),
+            ):
+                with self.subTest(size=len(body), code=code, exit_code=exit_code):
+                    fixture.write_bytes(body + b'\n' + code)
+                    proc = subprocess.run([shell, str(script)], env=dict(env, PA_CURL_EXIT=str(exit_code)),
+                                          capture_output=True, timeout=3)
+                    self.assertEqual(proc.returncode == 0, healthy)
+            fake.write_text('#!/bin/sh\ntouch "$PA_CALLED"\nexit 1\n')
+            marker = root / 'called'
+            for addr, port in [('127.00.0.1', '8791'), ('127.0.0.256', '8791'), ('127.0.1', '8791'),
+                               ('127..0.1', '8791'), ('127.0.0.1', '65536'), ('127.0.0.1', '9' * 100)]:
+                with self.subTest(addr=addr, port=port):
+                    proc = subprocess.run([shell, str(script), addr, port], env=dict(env, PA_CALLED=str(marker)),
+                                          capture_output=True, timeout=3)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertFalse(marker.exists())
+
+        clock = [20.0]
+        def run(cmd, *, check, timeout):
+            self.assertLessEqual(timeout, 0.25)
+            clock[0] += timeout
+            raise subprocess.TimeoutExpired(cmd, timeout)
+
+        with mock.patch.object(tenants, '_run_cmd', side_effect=run) as run_cmd, \
+             mock.patch.object(tenants.time, 'monotonic', side_effect=lambda: clock[0]), \
+             mock.patch.object(tenants.time, 'sleep') as sleep:
+            with self.assertRaises(tenants.TenantError):
+                tenants._wait_billing_gateway_health('synthetic-gateway', timeout_s=0.25)
+            run_cmd.assert_called_once()
+            sleep.assert_called_once_with(0.0)
+
+    def test_pa136_lightweight_billing_health_probe_dual_port_disconnect_and_phase0_precheck(self):
+        import shutil
+        import subprocess
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        probe_script = Path(__file__).resolve().parents[1] / 'ops' / 'billing_health.sh'
+        self.assertTrue(probe_script.is_file())
+        self.assertTrue(os.access(probe_script, os.X_OK))
+
+        # 1) Compose healthcheck and Phase 0 share the exact same lightweight probe command & timing
+        self.assertEqual(tenants._billing_health_cmd(None), ['/app/ops/billing_health.sh'])
+        self.assertEqual(tenants._billing_health_cmd('172.29.250.10'), ['/app/ops/billing_health.sh', '172.29.250.10', '8791'])
+
+        # 2) Live local dual-listener matrix executing ops/billing_health.sh directly (when curl+jq available)
+        self.assertTrue(shutil.which('curl') and shutil.which('jq'), 'curl and jq are required for the billing probe')
+        with self.subTest(probe='loopback'):
+            state = {'b_code': 200, 'b_body': '{"ok":true,"service":"billing-gateway"}',
+                     'p_code': 200, 'p_body': '{"ok":true,"service":"billing-pay-portal"}',
+                     'b_loc': '', 'p_sleep': 0.0}
+
+            class _BH(BaseHTTPRequestHandler):
+                def log_message(self, *a): pass
+                def do_GET(self):
+                    code = state['b_code']
+                    body = state['b_body'].encode('utf-8')
+                    self.send_response(code)
+                    if state['b_loc']:
+                        self.send_header('Location', state['b_loc'])
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            class _PH(BaseHTTPRequestHandler):
+                def log_message(self, *a): pass
+                def do_GET(self):
+                    if state['p_sleep']:
+                        time.sleep(state['p_sleep'])
+                    body = state['p_body'].encode('utf-8')
+                    self.send_response(state['p_code'])
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            bsrv = ThreadingHTTPServer(('127.0.0.1', 0), _BH)
+            psrv = ThreadingHTTPServer(('127.0.0.1', 0), _PH)
+            bport, pport = bsrv.server_address[1], psrv.server_address[1]
+            threading.Thread(target=bsrv.serve_forever, daemon=True).start()
+            threading.Thread(target=psrv.serve_forever, daemon=True).start()
+            try:
+                def run_probe(pay_ip=''):
+                    args = [str(probe_script), pay_ip, str(pport), str(bport)] if pay_ip else [str(probe_script), '', str(pport), str(bport)]
+                    return subprocess.run(args, capture_output=True, text=True, timeout=10).returncode
+
+                # Both healthy (pay OFF and pay ON)
+                self.assertEqual(run_probe(''), 0)
+                self.assertEqual(run_probe('127.0.0.1'), 0)
+                # Invalid pay IP rejected
+                self.assertNotEqual(run_probe('evil.example.com'), 0)
+                # Wrong service name -> fail
+                state['p_body'] = '{"ok":true,"service":"wrong-service"}'
+                self.assertNotEqual(run_probe('127.0.0.1'), 0)
+                # ok: false -> fail
+                state['p_body'] = '{"ok":false,"service":"billing-pay-portal"}'
+                self.assertNotEqual(run_probe('127.0.0.1'), 0)
+                # Fake 200 non-JSON -> fail
+                state['p_body'] = '<html>OK</html>'
+                self.assertNotEqual(run_probe('127.0.0.1'), 0)
+                # Restore pay, test 302 redirect rejected on billing
+                state['p_body'] = '{"ok":true,"service":"billing-pay-portal"}'
+                state['b_code'] = 302
+                state['b_loc'] = f'http://127.0.0.1:{pport}/health'
+                self.assertNotEqual(run_probe(''), 0)
+                state['b_code'] = 200
+                state['b_loc'] = ''
+                self.assertEqual(run_probe('127.0.0.1'), 0)
+            finally:
+                bsrv.shutdown(); bsrv.server_close()
+                psrv.shutdown(); psrv.server_close()
+
+        # 3) /health BrokenPipeError absorbed cleanly ONLY on /health (other routes unaffected)
+        fake_h = object.__new__(bg._BillingHandler)
+        fake_h.send_response = mock.Mock()
+        fake_h.send_header = mock.Mock()
+        fake_h.end_headers = mock.Mock()
+        fake_h.wfile = mock.Mock()
+        fake_h.wfile.write.side_effect = BrokenPipeError()
+        # ignore_disconnect=True absorbs cleanly
+        fake_h._send_json(200, {'ok': True, 'service': 'billing-gateway'}, ignore_disconnect=True)
+        # ignore_disconnect=False still propagates real errors
+        with self.assertRaises(BrokenPipeError):
+            fake_h._send_json(200, {'ok': True}, ignore_disconnect=False)
+
+        # 4) Phase 0 pre-check rejects old billing image missing probe BEFORE replacing live container!
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            troot = base / 'tenants'
+            owner_dir = base / 'owner'
+            owner_rt = owner_dir / 'runtime'
+            owner_app = Application(owner_rt, demo=True)
+            owner_app.ensure_mcp_token()
+            owner_app.close()
+            _write_private(
+                owner_rt / 'model.json',
+                json.dumps({'base_url': 'https://api.deepseek.com/v1', 'model': 'deepseek-chat', 'api_key': 'sk-master-test-1234'}) + '\n',
+                mode=0o600,
+            )
+            https_env = base / 'https.env'
+            _write_private(https_env, f'PA_PUBLIC_DOMAIN=agent.example.org\nPA_DATA_DIR={owner_dir}\n', mode=0o600)
+            tenants.create_tenant(
+                troot, 'alice', grants=['chat'], image='personal-agent:old',
+                owner_state_dir=owner_dir, offline_bootstrap=True,
+            )
+            tenants.billing_init(
+                troot, from_owner_model=True, owner_state_dir=owner_dir,
+                currency='CNY', input_price=2.0, output_price=3.0,
+                image='personal-agent:old', offline=True,
+            )
+            tenants.billing_enable(
+                troot, 'alice', amount=5.0, rpm=20, daily_tokens=200_000, days=30,
+                owner_state_dir=owner_dir, offline=True,
+            )
+            docker = _BillingApplyDocker(self, troot, owner_dir)
+            docker.fail_billing_image_probe = True
+            with mock.patch.object(tenants, '_run_cmd', side_effect=docker):
+                with self.assertRaisesRegex(tenants.TenantError, 'billing_health.sh'):
+                    tenants.apply_tenants(
+                        troot, https_env_file=https_env, owner_state_dir=owner_dir,
+                        skip_admission_check=True,
+                    )
+            # Failed pre-check MUST NOT advance Caddy or start tenant containers!
+            self.assertIn('probe billing image', docker.events)
+            self.assertNotIn('up billing', docker.events)
+            self.assertNotIn('up tenants', docker.events)
+            self.assertNotIn('reload', docker.events)
+            self.assertFalse((troot / 'generated' / 'compose.tenants.yaml').exists())
 
 
 if __name__ == '__main__':

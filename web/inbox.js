@@ -1,5 +1,7 @@
 'use strict';
 const INBOX_MAX_BYTES = 8 * 1024 * 1024;
+const INBOX_MAX_PDF_BYTES = 16 * 1024 * 1024;
+function inboxFileLimit(file) { const name=String(file?.name||'').toLowerCase(); const type=String(file?.type||'').toLowerCase(); return (name.endsWith('.pdf')||type==='application/pdf')?INBOX_MAX_PDF_BYTES:INBOX_MAX_BYTES; }
 const inboxParseLabels = {ready:'文字已提取',unsupported:'保留原件 · 暂不支持提取',empty:'没有可提取文字',error:'提取失败 · 原件已保留'};
 let inboxState = {mode:'demo',entries:[],entry:null,uploadMode:'text',attempt:null,uploadBusy:false,detailBusy:false};
 let inboxSelectionVersion = 0;
@@ -80,8 +82,14 @@ async function createInboxPayload() {
   const title=$('#inbox-title').value.trim();
   const base={request_id:inboxId(),source:'manual'}; if(title)base.title=title;
   if(inboxState.uploadMode==='text') { const text=$('#inbox-text').value.trim();if(!text)throw new Error('先粘贴需要保存的文字');if(Array.from(text).length>40000)throw new Error('一次最多保存 40,000 字');return {...base,text}; }
-  const file=$('#inbox-file').files[0]; if(!file)throw new Error('先选择一个文件'); if(file.size>INBOX_MAX_BYTES)throw new Error('文件超过 8 MiB，请选择较小的文件');
-  return {...base,file:{name:file.name,content_type:file.type||'application/octet-stream',data_base64:await readInboxFile(file)}};
+  const file=$('#inbox-file').files[0]; if(!file)throw new Error('先选择一个文件'); const limit=inboxFileLimit(file); if(file.size>limit)throw new Error('文件超过 '+(limit/(1024*1024))+' MiB，请选择较小的文件');
+  const encoded = await readInboxFile(file);
+  const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0;
+  const byteCount = Math.max(file.size, encoded.length * 3 / 4 - padding);
+  if (byteCount > limit) throw new Error('文件超过 '+(limit/(1024*1024))+' MiB');
+  // The first five decoded bytes must be "%PDF-" to use the larger limit.
+  if (byteCount > INBOX_MAX_BYTES && !/^JVBERi[0-3]/.test(encoded)) throw new Error('非 PDF 文件不能超过8 MiB');
+  return {...base,file:{name:file.name,content_type:file.type||'application/octet-stream',data_base64:encoded}};
 }
 $('#inbox-upload-form').onsubmit=async event=>{
   event.preventDefault();if(inboxState.uploadBusy)return;lockInboxUpload(true);showError('');$('#inbox-upload-status').textContent=inboxState.uploadMode==='file'?'正在上传并提取文字…':'正在保存文字…';
@@ -89,7 +97,7 @@ $('#inbox-upload-form').onsubmit=async event=>{
   catch(error) { showError(error.message);$('#inbox-upload-status').textContent=inboxState.attempt?'本次资料和请求编号已保留。直接重试会使用同一编号，避免重复收件。':'没有发起上传，请检查内容后重试。'; }
   finally {lockInboxUpload(false);}
 };
-$('#inbox-file').onchange=()=>{clearInboxAttempt();const file=$('#inbox-file').files[0];$('#inbox-file-name').textContent=file?file.name+' · '+inboxSize(file.size)+(file.size>INBOX_MAX_BYTES?' · 超过大小限制':''):'还没有选择文件';};
+$('#inbox-file').onchange=()=>{clearInboxAttempt();const file=$('#inbox-file').files[0];const limit=file?inboxFileLimit(file):INBOX_MAX_BYTES;$('#inbox-file-name').textContent=file?file.name+' · '+inboxSize(file.size)+(file.size>limit?' · 超过大小限制':''):'还没有选择文件';};
 $('#inbox-title').oninput=clearInboxAttempt;$('#inbox-text').oninput=clearInboxAttempt;
 document.querySelectorAll('[data-inbox-mode]').forEach(button=>button.onclick=()=>setInboxUploadMode(button.dataset.inboxMode));
 $('#inbox-refresh').onclick=loadInbox;

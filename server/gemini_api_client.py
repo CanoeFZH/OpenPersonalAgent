@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 from pathlib import Path
 import threading
 import time
@@ -137,11 +138,14 @@ class GeminiAPIClient:
         if payload is not None:
             headers['Content-Type'] = 'application/json'
             data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
-        req = urllib.request.Request(origin + route, data=data, headers=headers, method=method)
         try:
             seconds = float(timeout)
-            if seconds <= 0:
+            if not math.isfinite(seconds) or seconds <= 0:
                 raise GeminiAPIClientError('Gemini API 请求时间已用尽。', kind='provider_timeout')
+            if method == 'POST':
+                inner_budget = (seconds - 1.5) if seconds > 3.0 else seconds * 0.8
+                headers['X-Personal-Agent-Timeout'] = str(min(120.0, inner_budget))
+            req = urllib.request.Request(origin + route, data=data, headers=headers, method=method)
             with self.client.open(req, timeout=seconds) as resp:
                 raw = resp.read(MAX_RESPONSE_BYTES + 1)
             if len(raw) > MAX_RESPONSE_BYTES:

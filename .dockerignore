@@ -18,6 +18,7 @@ server/test_*.py
 !ops/__init__.py
 !ops/cloud_entry.py
 !ops/qr_render.py
+!ops/billing_health.sh
 !ops/cloud_backup.py
 !ops/moa_runner.py
 !ops/runner_credentials.py

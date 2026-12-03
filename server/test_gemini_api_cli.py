@@ -10,6 +10,8 @@
 import base64
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
+from email.message import Message
+import io
 import hashlib
 import json
 import os
@@ -18,8 +20,9 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from ops import harness_services
 from server import gemini_api_cli, gemini_proxy
@@ -846,6 +849,149 @@ class GeminiAPICLIIntegrationTests(unittest.TestCase):
             self.assertEqual(got, MP4_TINY)
             with self.assertRaises(FileError):
                 FileDownloader(PlainOpener(b'not-a-video')).download_video({'media': {'encrypt_query_param': 'abc'}})
+
+    def test_pa135_gemini_deadline_propagation_and_no_5s_repair_floor_overflow(self):
+        # 1) chat_plan skips repair turn cleanly when remaining deadline <= 1.0s (NO 5s repair floor!)
+        cli_calls = []
+
+        def fake_run_cli(binary, args, *, api_key, cwd, timeout):
+            cli_calls.append(timeout)
+            # Return invalid non-JSON text to trigger repair check, after advancing fake clock past deadline!
+            return 0, json.dumps({'outputs': [{'type': 'text', 'text': 'not-json-output'}]}).encode('utf-8'), b''
+
+        def ticking_mono():
+            # Before first CLI call finishes: 100.0 (deadline = 103.0); after: 102.5 (rem = 0.5s <= 1.0s)!
+            return 102.5 if cli_calls else 100.0
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = _write_fake_gemini_api_cli(Path(td), FAKE_CLI_SCRIPT)
+            with patch.object(gemini_api_cli, '_run_cli', side_effect=fake_run_cli), \
+                 patch.object(gemini_api_cli.time, 'monotonic', side_effect=ticking_mono):
+                with self.assertRaises(gemini_api_cli.GeminiCLIError) as cm:
+                    gemini_api_cli.chat_plan(
+                        [{'role': 'user', 'content': 'hi'}],
+                        api_key='fake-key', model='gemini-2.5-flash', timeout=3.0, binary=fake_bin,
+                    )
+        self.assertEqual(cm.exception.kind, 'provider_timeout')
+        # Only 1 CLI call made; repair subprocess was NOT spawned with a 5s floor!
+        self.assertEqual(len(cli_calls), 1)
+        self.assertLessEqual(cli_calls[0], 3.0)
+
+        # 2) GeminiAPIClient propagates X-Personal-Agent-Timeout header -> gemini_proxy forwards timeout to chat_plan!
+        seen_timeouts = []
+        with ExitStack() as stack:
+            tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            fake_bin = _write_fake_gemini_api_cli(tmp, FAKE_CLI_SCRIPT)
+            key_file = tmp / 'gemini.key'
+            key_file.write_text('fake-gemini-key\n')
+            key_file.chmod(0o600)
+            tok = b'gapi-prop-token-' + b'z' * 24
+            proxy = gemini_proxy.GeminiServer(('127.0.0.1', 0), tok, key_file, gemini_api_bin=fake_bin)
+            stack.enter_context(_serving(proxy))
+
+            (tmp / 'g.token').write_bytes(tok + b'\n')
+            (tmp / 'g.token').chmod(0o600)
+            (tmp / 'gemini_api.json').write_text(json.dumps({
+                'origin': f'http://127.0.0.1:{proxy.server_port}', 'token_file': 'g.token',
+            }))
+            client = GeminiAPIClient(tmp)
+
+            def spy_chat_plan(msgs, *, api_key, model, fallback_model='', timeout=90.0, binary=None):
+                seen_timeouts.append(timeout)
+                return {'reply': 'ok', 'actions': []}
+
+            with patch.object(gemini_api_cli, 'chat_plan', side_effect=spy_chat_plan):
+                out = client.chat([{'role': 'user', 'content': 'ping'}], timeout=12.0)
+        self.assertEqual(out['reply'], 'ok')
+        self.assertEqual(len(seen_timeouts), 1)
+        # Propagated inner timeout ended strictly before outer 12.0s client socket timeout!
+        self.assertLess(seen_timeouts[0], 12.0)
+        self.assertGreaterEqual(seen_timeouts[0], 9.0)
+
+    def test_pa135_real_subprocess_and_media_share_budget(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            slow_binary = _write_fake_gemini_api_cli(tmp, 'import time\ntime.sleep(3)\n')
+            start = time.monotonic()
+            with self.assertRaises(gemini_api_cli.GeminiCLIError) as cm:
+                gemini_api_cli._run_cli(slow_binary, [], api_key='fixture', cwd=tmp, timeout=0.2)
+            self.assertEqual(cm.exception.kind, 'provider_timeout')
+            self.assertLess(time.monotonic() - start, 2.0)
+
+            now = [100.0]
+            attempts = []
+
+            def transcribe_then_analyze(binary, args, *, api_key, cwd, timeout):
+                attempts.append((args[0], timeout))
+                if args[0] == 'transcribe':
+                    now[0] += 1.5
+                    return 1, b'', b'503 service unavailable'
+                return 0, json.dumps({'outputs': [{
+                    'type': 'text', 'text': '{"transcript":"fixture audio"}',
+                }]}).encode(), b''
+
+            with patch.object(gemini_api_cli.time, 'monotonic', side_effect=lambda: now[0]), \
+                 patch.object(gemini_api_cli, '_run_cli', side_effect=transcribe_then_analyze):
+                result = gemini_api_cli.media_analyze(
+                    {'kind': 'voice_audio', 'mode': 'transcribe', 'data_base64': base64.b64encode(WAV_TINY).decode()},
+                    api_key='fixture', binary=slow_binary, timeout=2.0,
+                )
+            self.assertEqual(result['transcript'], 'fixture audio')
+            self.assertEqual(attempts, [('transcribe', 2.0), ('analyze', 0.5)])
+            with patch.object(gemini_api_cli, '_run_cli', return_value=(
+                0, b'{"outputs":[{"type":"text","text":"ok"}]}', b'',
+            )) as run:
+                gemini_api_cli.run_tool('generate', {'prompt': 'fixture'}, api_key='fixture',
+                                        binary=slow_binary, timeout=0.75)
+            self.assertLessEqual(run.call_args.kwargs['timeout'], 0.75)
+
+    def test_pa135_invalid_and_fractional_transport_budgets(self):
+        from .harnesses import Harnesses
+
+        def proxy(headers):
+            handler = Mock()
+            handler.headers = Message()
+            for value in headers:
+                handler.headers['X-Personal-Agent-Timeout'] = value
+            handler.server.gemini_configuration.return_value = {'api_key': 'fixture', 'model': 'fixture'}
+            body = b'{"messages":[{"role":"user","content":"fixture"}]}'
+            handler.rfile = io.BytesIO(body)
+            gemini_proxy.Handler.handle_gemini_api(handler, '/v1/gemini-api/chat', len(body))
+            return handler
+
+        with patch.object(gemini_api_cli, 'chat_plan', return_value={'reply': 'ok'}) as chat:
+            for values in (['nan'], ['inf'], ['oops'], [''], ['0.5', '4']):
+                with self.subTest(values=values):
+                    self.assertEqual(proxy(values).fail.call_args.args[0], 400)
+            self.assertEqual(proxy(['0']).fail.call_args.args[0], 504)
+            chat.assert_not_called()
+            self.assertEqual(proxy(['0.125']).send_json.call_args.args[0], 200)
+            self.assertLessEqual(chat.call_args.kwargs['timeout'], 0.125)
+            self.assertGreater(chat.call_args.kwargs['timeout'], 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            client = GeminiAPIClient(Path(td))
+            with patch.object(client, '_endpoint', return_value=('http://localhost', 'fixture')), \
+                 patch.object(client.client, 'open', side_effect=lambda *a, **kw: io.BytesIO(b'{}')) as send:
+                for outer in (0.1, 1.0, 4.0):
+                    client._request('POST', '/v1/gemini-api/chat', {}, timeout=outer)
+                    budget = float(send.call_args.args[0].get_header('X-personal-agent-timeout'))
+                    self.assertGreater(budget, 0)
+                    self.assertLess(budget, outer)
+                send.reset_mock()
+                for outer in (float('nan'), float('inf')):
+                    with self.assertRaises(GeminiAPIClientError):
+                        client._request('POST', '/v1/gemini-api/chat', {}, timeout=outer)
+                send.assert_not_called()
+
+            harness = Harnesses(Path(td), lambda key: '', lambda key, value: None)
+            with patch.object(harness, 'endpoint', return_value=('http://localhost', 'fixture')), \
+                 patch.object(harness.client, 'open', side_effect=lambda *a, **kw: io.BytesIO(b'{}')) as send:
+                for outer in (0.2, 1.0, 4.0, 15.0, 80.5):
+                    harness.request('codex-local', '/v1/run', {}, timeout=outer)
+                    budget = float(send.call_args.args[0].get_header('X-personal-agent-timeout'))
+                    self.assertGreater(budget, 0)
+                    self.assertLess(budget, outer)
 
 
 if __name__ == '__main__':

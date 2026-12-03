@@ -45,7 +45,7 @@ def main():
     parser.add_argument('--token-file', type=Path,
                         help='本地访问令牌文件；不会显示令牌')
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument('--file', type=Path, help='明确选择的本地文件，最大8 MiB')
+    group.add_argument('--file', type=Path, help='明确选择的本地文件（普通文件最大 8 MiB，PDF 最大 16 MiB）')
     group.add_argument('--text', help='导入一段文字或链接，不自动打开网页')
     parser.add_argument('--title')
     parser.add_argument('--request-id', help='可选幂等ID；默认按本次内容生成')
@@ -68,12 +68,17 @@ def main():
             payload['title'] = args.title
         if args.file:
             path = args.file.expanduser()
-            if not path.is_file() or path.stat().st_size > 8 * 1024 * 1024:
-                raise ValueError('请选择不超过8 MiB的文件')
+            is_pdf = path.suffix.lower() == '.pdf'
+            max_bytes = 16 * 1024 * 1024 if is_pdf else 8 * 1024 * 1024
+            limit_mib = max_bytes // (1024 * 1024)
+            if not path.is_file() or path.stat().st_size > max_bytes:
+                raise ValueError(f'请选择不超过{limit_mib} MiB的文件')
             with path.open('rb') as stream:
-                content = stream.read(8 * 1024 * 1024 + 1)
-            if len(content) > 8 * 1024 * 1024:
-                raise ValueError('文件超过8 MiB')
+                content = stream.read(max_bytes + 1)
+            if len(content) > max_bytes:
+                raise ValueError(f'文件超过{limit_mib} MiB')
+            if len(content) > 8 * 1024 * 1024 and not content.startswith(b'%PDF-'):
+                raise ValueError('非 PDF 文件不能超过8 MiB')
             payload['file'] = {'name': path.name,
                                'content_type': mimetypes.guess_type(path.name)[0] or 'application/octet-stream',
                                'data_base64': base64.b64encode(content).decode('ascii')}

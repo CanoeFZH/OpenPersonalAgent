@@ -475,12 +475,20 @@ class TestWebSearchCitationAndTimeoutHardening(unittest.TestCase):
                 with patch.object(app.agent, '_request_model', side_effect=model_fn):
                     res = app.agent.chat('帮我查这份报告里的良率目标和 QUANTUM-917 https://chip.example.org/report', 'long-1', channel='wechat:owner', standalone_text=True)
 
-                r1_page = payloads[1]['untrusted_tool_results'][0]['page']
+                evidence_payload = next(
+                    p for p in payloads
+                    if p.get('untrusted_tool_results') and 'text' in (p['untrusted_tool_results'][0].get('page') or {})
+                )
+                reused_payload = next(
+                    p for p in payloads
+                    if p.get('untrusted_tool_results') and (p['untrusted_tool_results'][0].get('page') or {}).get('reused')
+                )
+                r1_page = evidence_payload['untrusted_tool_results'][0]['page']
                 self.assertIn('QUANTUM-917', r1_page['text'])
                 self.assertIn('91.7%', r1_page['text'])
                 self.assertLessEqual(len(r1_page['text']), MAX_TURN_WEB_EVIDENCE_CHARS)
-                # Round 2 reused the exact same URL -> NO duplicate full body!
-                r2_page = payloads[2]['untrusted_tool_results'][0]['page']
+                # Duplicate URL fetch in later round reused the exact same URL -> NO duplicate full body!
+                r2_page = reused_payload['untrusted_tool_results'][0]['page']
                 self.assertTrue(r2_page.get('reused'))
                 self.assertNotIn('text', r2_page)
                 self.assertIn('https://chip.example.org/report', res['reply'])
@@ -1066,7 +1074,7 @@ class TestMemorySensitivitySecurityAndHygiene(unittest.TestCase):
                 self.assertEqual(app.store.list_memories(), [])
                 self.assertIn('/proactive confirm P-', res_fg['reply'])
                 draft_id = app.store.list_proactive_actions(limit=5)[0]['id']
-                conf = app.store.confirm_proactive_action(draft_id)
+                conf = app.store.confirm_proactive_action(draft_id, now_iso=app.agent.utc_now_iso())
                 self.assertEqual(conf['action']['status'], 'consumed')
                 self.assertEqual(len(app.store.list_memories()), 1)
             finally:

@@ -4,6 +4,7 @@ import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -400,6 +401,18 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(200, {'result': analysis})
 
     def handle_gemini_api(self, route_path, length):
+        budgets = self.headers.get_all('X-Personal-Agent-Timeout', [])
+        try:
+            if len(budgets) > 1:
+                raise ValueError
+            seconds = float(budgets[0]) if budgets else 90.0
+            if not math.isfinite(seconds):
+                raise ValueError
+        except ValueError:
+            return self.fail(400, '调用超时参数无效。', stage='proxy', kind='invalid_input')
+        deadline = time.monotonic() + min(120.0, seconds)
+        if seconds <= 0:
+            return self.fail(504, 'Gemini API 请求时间已用尽。', stage='provider', kind='provider_timeout')
         try:
             gemini = self.server.gemini_configuration()
         except (ValueError, OSError):
@@ -413,6 +426,9 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length))
         except (ValueError, TypeError, RecursionError):
             return self.fail(400, '请求 JSON 格式无效。', stage='proxy', kind='invalid_input')
+        req_timeout = deadline - time.monotonic()
+        if req_timeout <= 0:
+            return self.fail(504, 'Gemini API 请求时间已用尽。', stage='provider', kind='provider_timeout')
         try:
             if route_path == '/v1/gemini-api/chat':
                 try:
@@ -421,13 +437,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.fail(400, '对话消息格式无效。', stage='proxy', kind='invalid_input')
                 res = gemini_api_cli.chat_plan(
                     msgs, api_key=key, model=model, fallback_model=fallback,
-                    binary=self.server.gemini_api_bin,
+                    timeout=req_timeout, binary=self.server.gemini_api_bin,
                 )
                 return self.send_json(200, {'result': res})
             if route_path == '/v1/gemini-api/media':
                 res = gemini_api_cli.media_analyze(
                     payload, api_key=key, model=model, fallback_model=fallback,
-                    binary=self.server.gemini_api_bin,
+                    timeout=req_timeout, binary=self.server.gemini_api_bin,
                 )
                 return self.send_json(200, {'result': res})
             if route_path == '/v1/gemini-api/tool':
@@ -435,7 +451,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.fail(400, 'Gemini API 工具请求格式无效。', stage='proxy', kind='invalid_input')
                 res = gemini_api_cli.run_tool(
                     payload['action'], payload['params'], api_key=key, model=model,
-                    fallback_model=fallback, binary=self.server.gemini_api_bin,
+                    fallback_model=fallback, timeout=req_timeout, binary=self.server.gemini_api_bin,
                 )
                 return self.send_json(200, {'result': res})
             return self.fail(404, '接口不存在。', stage='proxy', kind='invalid_input')

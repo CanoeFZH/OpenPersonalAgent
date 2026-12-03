@@ -1431,14 +1431,18 @@ class _BillingHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         return
 
-    def _send_json(self, status: int, body: dict[str, Any]) -> None:
+    def _send_json(self, status: int, body: dict[str, Any], *, ignore_disconnect: bool = False) -> None:
         raw = json.dumps(body, ensure_ascii=False).encode('utf-8')
-        self.send_response(status)
-        self.send_header('Content-Type', 'application/json; charset=utf-8')
-        self.send_header('Content-Length', str(len(raw)))
-        self.send_header('Connection', 'close')
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(raw)))
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            if not ignore_disconnect:
+                raise
 
     def _bearer_token(self) -> str:
         auth = str(self.headers.get('Authorization') or '').strip()
@@ -1473,7 +1477,7 @@ class _BillingHandler(BaseHTTPRequestHandler):
                 'service': 'billing-gateway',
                 'upstream_configured': True,
                 'model': app.upstream['model'],
-            })
+            }, ignore_disconnect=True)
             return
         if path == '/v1/models':
             tok = self._bearer_token()

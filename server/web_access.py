@@ -11,13 +11,17 @@ from email.utils import parsedate_to_datetime
 import html
 from html.parser import HTMLParser
 import http.client
+import inspect
 import ipaddress
 import json
 import math
+import os
 import queue
 import re
+import shutil
 import socket
 import ssl
+import tempfile
 import threading
 import time
 import unicodedata
@@ -28,10 +32,17 @@ import zlib
 
 MAX_BYTES = 2 * 1024 * 1024
 MAX_WECHAT_HTML_BYTES = 6 * 1024 * 1024
+MAX_PDF_BYTES = 16 * 1024 * 1024
 WECHAT_ARTICLE_HOSTS = frozenset({'mp.weixin.qq.com'})
 MAX_TEXT = 12000
+MAX_DEEP_TEXT = 40000
 MAX_REDIRECTS = 3
 DEFAULT_TIMEOUT = 15
+_UNSET = object()
+_ARXIV_ABS_RE = re.compile(
+    r'^/abs/([0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z-]+(?:\.[a-z-]+)?/[0-9]{7}(?:v\d+)?)$',
+    re.I,
+)
 
 
 def _is_wechat_article_url(url):
@@ -39,6 +50,54 @@ def _is_wechat_article_url(url):
         return (urlsplit(url).hostname or '').rstrip('.').lower() in WECHAT_ARTICLE_HOSTS
     except ValueError:
         return False
+
+
+def _is_pdf_header_eligible(url, content_type):
+    mime = str(content_type or '').split(';', 1)[0].strip().lower()
+    if mime == 'application/pdf':
+        return True
+    if mime in {'application/octet-stream', 'binary/octet-stream'}:
+        try:
+            path = (urlsplit(url).path or '').lower()
+        except ValueError:
+            path = ''
+        return path.endswith('.pdf') or '/pdf/' in path
+    return False
+
+
+def _is_pdf_response(url, headers, body):
+    ct = (headers or {}).get('content-type', '') if isinstance(headers, dict) else ''
+    return (
+        _is_pdf_header_eligible(url, ct)
+        and isinstance(body, (bytes, bytearray))
+        and bytes(body[:5]) == b'%PDF-'
+    )
+
+
+def _parse_arxiv_abs_url(url):
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return ''
+    host = (parsed.hostname or '').rstrip('.').lower()
+    if host not in {'arxiv.org', 'www.arxiv.org'}:
+        return ''
+    m = _ARXIV_ABS_RE.match(parsed.path or '')
+    return m.group(1) if m else ''
+
+
+def _arxiv_representation_matches(url, kind, paper_id):
+    parsed = urlsplit(url)
+    if parsed.scheme != 'https' or parsed.hostname not in {'arxiv.org', 'www.arxiv.org'}:
+        return False
+    path = parsed.path.removesuffix('.pdf') if kind == 'pdf' else parsed.path
+    prefix = '/' + kind + '/'
+    if not path.startswith(prefix):
+        return False
+    actual_id = path[len(prefix):]
+    if re.search(r'v[0-9]+$', paper_id):
+        return actual_id == paper_id
+    return re.sub(r'v[0-9]+$', '', actual_id) == paper_id
 
 
 def _max_bytes_for_url(url):
@@ -148,6 +207,10 @@ def normalize_url(value, *, keep_fragment=False, https_only=False):
         try:
             numeric = ipaddress.ip_address(host)
         except ValueError:
+            # Browsers also interpret non-canonical numeric hosts as IPv4.
+            # Only the canonical form validated above can be returned as a link.
+            if re.fullmatch(r'(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}', host):
+                raise WebError('网页 IP 地址必须使用标准格式。')
             if len(host) > 253 or any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', part) for part in host.split('.')):
                 raise WebError('网页域名无效。')
         else:
@@ -378,7 +441,17 @@ def _search_target_url(url):
 
 
 def is_blocked_public_url(url):
-    return bool(url) and not _search_target_url(url)
+    if not url:
+        return False
+    target = _search_target_url(url)
+    if not target:
+        return True
+    if target != url:
+        try:
+            normalize_url(target)
+        except WebError:
+            return True
+    return False
 
 
 _EN_STOPWORDS = frozenset({
@@ -964,7 +1037,7 @@ class _HtmlUpdatesParser(HTMLParser):
             self._block_buf.append(data)
 
 
-def transport(url, address, timeout, max_bytes, *, extra_headers=None, allow_proxy=True):
+def transport(url, address, timeout, max_bytes, *, extra_headers=None, allow_proxy=True, pdf_max_bytes=None):
     parsed = urlsplit(url)
     host = parsed.hostname
     port = parsed.port or (443 if parsed.scheme == 'https' else 80)
@@ -992,10 +1065,13 @@ def transport(url, address, timeout, max_bytes, *, extra_headers=None, allow_pro
         watchdog.daemon = True
         watchdog.start()
         path = parsed.path + (('?' + parsed.query) if parsed.query else '')
+        accept_hdr = 'text/html,application/xhtml+xml,text/plain,application/rss+xml,application/atom+xml,application/xml,application/json;q=0.9'
+        if pdf_max_bytes:
+            accept_hdr += ',application/pdf;q=0.8'
         req_headers = {
             'User-Agent': USER_AGENT,
             'Accept-Encoding': 'gzip, identity' if _is_wechat_article_url(url) else 'identity',
-            'Accept': 'text/html,application/xhtml+xml,text/plain,application/rss+xml,application/atom+xml,application/xml,application/json;q=0.9',
+            'Accept': accept_hdr,
         }
         if _is_wechat_article_url(url):
             req_headers['Accept-Language'] = 'zh-CN,zh;q=0.9'
@@ -1011,15 +1087,23 @@ def transport(url, address, timeout, max_bytes, *, extra_headers=None, allow_pro
         ce = headers.get('content-encoding', '').strip().lower()
         if ce not in {'', 'identity', 'gzip', 'deflate'}:
             raise WebError('网页返回了不支持的压缩格式，未读取正文。')
-        limit_mib = max(1, max_bytes // (1024 * 1024))
+        pdf_eligible = bool(
+            pdf_max_bytes
+            and pdf_max_bytes > max_bytes
+            and _is_pdf_header_eligible(url, headers.get('content-type', ''))
+        )
+        active_limit = max_bytes
         try:
             declared = int(headers.get('content-length', '0'))
         except ValueError:
             raise WebError('网页返回了无效的内容长度。') from None
-        if declared < 0 or declared > max_bytes:
+        declared_cap = pdf_max_bytes if pdf_eligible else max_bytes
+        if declared < 0 or declared > declared_cap:
+            limit_mib = max(1, declared_cap // (1024 * 1024))
             raise WebError(f'网页内容超过{limit_mib} MiB读取上限，未读取正文。')
-        chunks, total = [], 0
+        decoded = bytearray()
         raw_total = 0
+        head_buf = bytearray()
         decompressor = None
         if ce == 'gzip':
             decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
@@ -1029,38 +1113,44 @@ def transport(url, address, timeout, max_bytes, *, extra_headers=None, allow_pro
             if response.isclosed():
                 break
             remaining(deadline)
-            read_cap = min(65536, max_bytes + 1 - (raw_total if decompressor else total))
+            limit_mib = max(1, active_limit // (1024 * 1024))
+            read_cap = min(65536, active_limit + 1 - raw_total)
             if read_cap <= 0:
                 raise WebError(f'网页内容超过{limit_mib} MiB读取上限，未读取正文。')
             chunk = response.read1(read_cap)
             if not chunk:
                 break
             raw_total += len(chunk)
-            if raw_total > max_bytes:
-                raise WebError(f'网页内容超过{limit_mib} MiB读取上限，未读取正文。')
-            if decompressor is not None:
-                try:
-                    out = decompressor.decompress(chunk, max_bytes + 1 - total)
-                except zlib.error:
-                    raise WebError('网页压缩内容损坏，未读取正文。') from None
-                if decompressor.unconsumed_tail:
+            pending = chunk
+            while pending:
+                if decompressor is None:
+                    out = pending
+                    pending = b''
+                else:
+                    # Inspect only five decoded bytes before choosing the larger limit.
+                    budget = 5 - len(head_buf) if pdf_eligible else active_limit + 1 - len(decoded)
+                    try:
+                        out = decompressor.decompress(pending, budget)
+                    except zlib.error:
+                        raise WebError('网页压缩内容损坏，未读取正文。') from None
+                    pending = decompressor.unconsumed_tail
+                    if decompressor.unused_data:
+                        raise WebError('网页压缩内容包含未支持的附加数据。')
+                if pdf_eligible:
+                    head_buf.extend(out[:5 - len(head_buf)])
+                    if len(head_buf) == 5:
+                        pdf_eligible = False
+                        if head_buf == b'%PDF-':
+                            active_limit = pdf_max_bytes
+                        elif declared > active_limit:
+                            raise WebError(f'网页内容超过{limit_mib} MiB读取上限，未读取正文。')
+                if len(decoded) + len(out) > active_limit or raw_total > active_limit:
+                    limit_mib = max(1, active_limit // (1024 * 1024))
                     raise WebError(f'网页内容超过{limit_mib} MiB读取上限，未读取正文。')
-                chunks.append(out); total += len(out)
-            else:
-                chunks.append(chunk); total += len(chunk)
-            if total > max_bytes:
-                raise WebError(f'网页内容超过{limit_mib} MiB读取上限，未读取正文。')
-        if decompressor is not None:
-            try:
-                tail = decompressor.flush(max_bytes + 1 - total)
-            except zlib.error:
-                raise WebError('网页压缩内容损坏，未读取正文。') from None
-            total += len(tail)
-            if total > max_bytes:
-                raise WebError(f'网页内容超过{limit_mib} MiB读取上限，未读取正文。')
-            if tail:
-                chunks.append(tail)
-        return {'status': response.status, 'headers': headers, 'body': b''.join(chunks)}
+                decoded.extend(out)
+        if decompressor is not None and not decompressor.eof:
+            raise WebError('网页压缩内容不完整，未读取正文。')
+        return {'status': response.status, 'headers': headers, 'body': bytes(decoded)}
     except (OSError, http.client.HTTPException):
         raise ConnectionFailure('网页连接失败、超时或证书验证未通过，请稍后重试。') from None
     finally:
@@ -1373,9 +1463,19 @@ class DuckResults(HTMLParser):
 
 
 class WebAccess:
-    def __init__(self, timeout=DEFAULT_TIMEOUT, resolver=None, requester=None, *, strict_tenant_egress=False):
+    def __init__(self, timeout=DEFAULT_TIMEOUT, resolver=None, requester=None, *,
+                 strict_tenant_egress=False, search_config=_UNSET, commercial_requester=None):
         self.timeout = max(1, min(float(timeout), 30))
         self.strict_tenant_egress = bool(strict_tenant_egress)
+        self.commercial_requester = commercial_requester
+        if self.strict_tenant_egress:
+            # Host commercial search keys are NEVER inherited by isolated tenants.
+            self.search_config = None
+        elif search_config is _UNSET:
+            from . import search_providers
+            self.search_config = search_providers.load_commercial_search_config(tenant_mode=False)
+        else:
+            self.search_config = search_config if isinstance(search_config, dict) else None
         if resolver is not None:
             self.resolver = resolver
         elif self.strict_tenant_egress:
@@ -1385,22 +1485,47 @@ class WebAccess:
         if requester is not None:
             self.requester = requester
         elif self.strict_tenant_egress:
-            self.requester = lambda u, a, t, mb, extra_headers=None: transport(
-                u, a, t, mb, extra_headers=extra_headers, allow_proxy=False,
+            self.requester = lambda u, a, t, mb, extra_headers=None, pdf_max_bytes=None: transport(
+                u, a, t, mb, extra_headers=extra_headers, allow_proxy=False, pdf_max_bytes=pdf_max_bytes,
             )
         else:
             self.requester = transport
 
-    def _invoke_requester(self, url, address, timeout, max_bytes, extra_headers=None):
-        if extra_headers:
+    def _supported_requester_kwargs(self):
+        fn = self.requester
+        target = fn.side_effect if (hasattr(fn, 'side_effect') and callable(getattr(fn, 'side_effect', None))) else fn
+        try:
+            sig = inspect.signature(target)
+        except (TypeError, ValueError):
+            return None
+        params = sig.parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return {'extra_headers', 'pdf_max_bytes'}
+        return {name for name in ('extra_headers', 'pdf_max_bytes') if name in params}
+
+    def _invoke_requester(self, url, address, timeout, max_bytes, extra_headers=None, pdf_max_bytes=None):
+        supported = self._supported_requester_kwargs()
+        kwargs = {}
+        if extra_headers and (supported is None or 'extra_headers' in supported):
+            kwargs['extra_headers'] = extra_headers
+        if pdf_max_bytes and (supported is None or 'pdf_max_bytes' in supported):
+            kwargs['pdf_max_bytes'] = pdf_max_bytes
+        if kwargs:
+            if supported is not None:
+                return self.requester(url, address, timeout, max_bytes, **kwargs)
             try:
-                return self.requester(url, address, timeout, max_bytes, extra_headers=extra_headers)
+                return self.requester(url, address, timeout, max_bytes, **kwargs)
             except TypeError:
-                # Keep full backward compatibility with 4-argument requester test stubs.
+                if extra_headers and pdf_max_bytes:
+                    try:
+                        return self.requester(url, address, timeout, max_bytes, extra_headers=extra_headers)
+                    except TypeError:
+                        pass
                 return self.requester(url, address, timeout, max_bytes)
         return self.requester(url, address, timeout, max_bytes)
 
-    def _download(self, url, deadline, *, extra_headers=None, allow_304=False, reject_secret_query=False):
+    def _download(self, url, deadline, *, extra_headers=None, allow_304=False,
+                  reject_secret_query=False, allow_pdf=False, same_origin_only=False):
         https_only = self.strict_tenant_egress
         max_redirects = 0 if self.strict_tenant_egress else MAX_REDIRECTS
         if is_blocked_public_url(url):
@@ -1418,17 +1543,22 @@ class WebAccess:
                 raise WebError('网页域名未解析到可用地址。')
             response = None
             max_bytes = _max_bytes_for_url(current)
+            pdf_limit = MAX_PDF_BYTES if allow_pdf else None
             for address in addresses[:4]:
                 try:
-                    response = self._invoke_requester(current, address, remaining(deadline), max_bytes, extra_headers=hop_headers)
+                    response = self._invoke_requester(
+                        current, address, remaining(deadline), max_bytes,
+                        extra_headers=hop_headers, pdf_max_bytes=pdf_limit,
+                    )
                     break
                 except ConnectionFailure:
                     if address == addresses[:4][-1]: raise
             if response is None:
                 raise WebError('网页连接未完成。')
             headers = {key.lower(): value for key, value in response['headers'].items()}
-            if len(response['body']) > max_bytes:
-                limit_mib = max(1, max_bytes // (1024 * 1024))
+            eff_max_bytes = MAX_PDF_BYTES if (allow_pdf and _is_pdf_response(current, headers, response['body'])) else max_bytes
+            if len(response['body']) > eff_max_bytes:
+                limit_mib = max(1, eff_max_bytes // (1024 * 1024))
                 raise WebError(f'网页内容超过{limit_mib} MiB读取上限，未读取正文。')
             if response['status'] in {301, 302, 303, 307, 308}:
                 location = headers.get('location')
@@ -1442,6 +1572,9 @@ class WebAccess:
                     reject_secret_query=reject_secret_query,
                     https_only=https_only,
                 )
+                next_url = urlsplit(current)
+                if same_origin_only and (next_url.scheme, next_url.netloc) != (original.scheme, original.netloc):
+                    raise WebError('公开 API 返回跨来源跳转，已停止读取。')
                 continue
             if allow_304 and not same_origin:
                 # Persisted validators will be sent to the original source on its next poll.
@@ -1666,20 +1799,216 @@ class WebAccess:
             res['error'] = '更新网页读取未完成。'
         return res
 
-    def fetch(self, url, *, timeout=None):
+    def _extract_public_pdf(self, body, final_url, deadline, *, max_text=MAX_TEXT):
+        from . import pdf_worker
+
+        tmp_dir = tempfile.mkdtemp(prefix='pa-pub-pdf-')
+        try:
+            try:
+                os.chmod(tmp_dir, 0o700)
+            except OSError:
+                pass
+            pdf_path = os.path.join(tmp_dir, 'public.pdf')
+            with open(pdf_path, 'wb') as fh:
+                fh.write(body)
+            rem = min(pdf_worker.PDF_TIMEOUT, remaining(deadline))
+            mem = pdf_worker.TENANT_PDF_MEMORY if self.strict_tenant_egress else pdf_worker.PDF_MEMORY
+            parsed = pdf_worker.extract_pdf_structured(
+                pdf_path,
+                memory_limit=mem,
+                timeout=rem,
+                isolated_public=True,
+            )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        if parsed.get('status') != 'ready':
+            raise WebError(parsed.get('message') or '无法安全读取此公开 PDF 正文。')
+        pages = [p for p in (parsed.get('pages') or []) if isinstance(p, dict)]
+        marked_parts = []
+        for p in pages:
+            pt = str(p.get('text') or '').strip()
+            if pt:
+                marked_parts.append(f"[第 {p.get('page', '?')} 页]\n{pt}")
+        full_text = '\n\n'.join(marked_parts).strip() or str(parsed.get('text') or '').strip()
+        if len(full_text) < 10:
+            raise WebError(parsed.get('message') or '公开 PDF 未提取到可读正文（可能是扫描件）。')
+        path_name = unquote((urlsplit(final_url).path or '').rstrip('/').rsplit('/', 1)[-1])
+        first_line = ''
+        for p in pages:
+            for ln in str(p.get('text') or '').splitlines():
+                s = ' '.join(ln.split())
+                if len(s) >= 4:
+                    first_line = s[:180]
+                    break
+            if first_line:
+                break
+        title = path_name or first_line or (urlsplit(final_url).hostname or 'PDF 文档')
+        pdf_meta = {
+            'total_pages': int(parsed.get('total_pages') or 0),
+            'pages_parsed': int(parsed.get('pages_parsed') or 0),
+            'nonempty_pages': int(parsed.get('nonempty_pages') or 0),
+            'sparse_pages': int(parsed.get('sparse_pages') or 0),
+            'stop_reason': str(parsed.get('stop_reason') or 'complete'),
+            'message': str(parsed.get('message') or ''),
+        }
+        truncated = len(full_text) > max_text or pdf_meta['pages_parsed'] < pdf_meta['total_pages']
+        if len(full_text) > max_text and pages:
+            from . import inbox as _inbox
+            sampled, sampled_cov, _ = _inbox.sample_pdf_pages_for_budget(pdf_meta, pages, max_text)
+            body_text = sampled
+            cov_note = sampled_cov
+        else:
+            body_text = full_text[:max_text]
+            cov_note = pdf_meta['message']
+        return {
+            'title': title[:300],
+            'text': body_text,
+            'full_chars': len(full_text),
+            'truncated': truncated,
+            'pdf_meta': pdf_meta,
+            'pdf_pages': pages,
+            'coverage_note': cov_note,
+        }
+
+    def fetch(self, url, *, timeout=None, max_text=None, reject_secret_query=False):
+        from . import x_public
+
         result = {'status': 'error', 'url': '', 'title': '', 'text': '', 'content_type': '',
                   'truncated': False, 'retrieved_at': timestamp()}
         deadline = _read_deadline(self.timeout, timeout)
+        eff_max_text = MAX_TEXT if max_text is None else max(500, min(int(max_text), MAX_DEEP_TEXT))
         try:
-            result['url'] = normalize_url(url, https_only=self.strict_tenant_egress)
-            final, headers, body = self._download(result['url'], deadline)
-            result['url'] = final; result['content_type'] = headers.get('content-type', '')
+            clean_url = validate_public_url(
+                url, reject_secret_query=reject_secret_query, https_only=self.strict_tenant_egress,
+            )
+            result['url'] = clean_url
+
+            # 1) Public structured X / Twitter adapter (Layer 1, zero cookies)
+            x_parsed = x_public.parse_x_status_url(clean_url)
+            if x_parsed is not None:
+                x_res = x_public.fetch_public_x_status(
+                    lambda u, d: self._download(u, d, same_origin_only=True),
+                    clean_url,
+                    deadline,
+                    strict_tenant_egress=self.strict_tenant_egress,
+                    max_text=eff_max_text,
+                )
+                if x_res is not None:
+                    x_res.setdefault('retrieved_at', result['retrieved_at'])
+                    x_res['source_kind'] = 'x_public'
+                    xm = x_res.get('x_meta') or {}
+                    cov_parts = [f"公开 X 读取（{xm.get('source_provider', 'public')}）"]
+                    if xm.get('has_article'):
+                        cov_parts.append('含 X Article 摘录' if x_res.get('truncated') else '含完整 X Article 长文')
+                    if xm.get('has_quote'):
+                        cov_parts.append('含引用推文')
+                    if xm.get('parent_chain_depth'):
+                        cov_parts.append(f"含上文 {xm['parent_chain_depth']} 条父帖")
+                    cov_parts.append('未包含下游续楼与评论区')
+                    x_res['coverage_note'] = '；'.join(cov_parts) + '。'
+                    return x_res
+
+            # 2) Exact arXiv /abs/{id} upgrade: try same-version HTML -> PDF -> labeled abstract
+            arxiv_id = _parse_arxiv_abs_url(clean_url)
+            if arxiv_id:
+                budget = remaining(deadline)
+                upgrade_deadline = deadline - min(3.0, budget * 0.30)
+                html_url = f'https://arxiv.org/html/{arxiv_id}'
+                try:
+                    h_final, h_headers, h_body = self._download(
+                        html_url, min(upgrade_deadline, time.monotonic() + min(8.0, budget * 0.35)),
+                        reject_secret_query=reject_secret_query, allow_pdf=False,
+                    )
+                    h_ct = h_headers.get('content-type', '')
+                    h_title, h_text = parsed_page(h_body, h_ct, url=h_final)
+                    if _arxiv_representation_matches(h_final, 'html', arxiv_id) and len(h_text) >= 600:
+                        result.update(
+                            status='ok',
+                            url=h_final,
+                            requested_url=clean_url,
+                            title=h_title or f'arXiv:{arxiv_id}',
+                            text=h_text[:eff_max_text],
+                            content_type=h_ct,
+                            truncated=len(h_text) > eff_max_text,
+                            source_kind='arxiv_html',
+                            coverage_note=f'已自动升级读取 arXiv {arxiv_id} 同版本 HTML 全文（原链接为摘要页）。',
+                        )
+                        return result
+                except BlockedWebTarget:
+                    raise
+                except Exception:
+                    pass
+
+                if upgrade_deadline > time.monotonic():
+                    pdf_url = f'https://arxiv.org/pdf/{arxiv_id}'
+                    try:
+                        p_final, p_headers, p_body = self._download(
+                            pdf_url, upgrade_deadline,
+                            reject_secret_query=reject_secret_query, allow_pdf=True,
+                        )
+                        if _arxiv_representation_matches(p_final, 'pdf', arxiv_id) and _is_pdf_response(p_final, p_headers, p_body):
+                            pdf_res = self._extract_public_pdf(p_body, p_final, upgrade_deadline, max_text=eff_max_text)
+                            pm = pdf_res['pdf_meta']
+                            result.update(
+                                status='ok',
+                                url=p_final,
+                                requested_url=clean_url,
+                                title=pdf_res['title'] or f'arXiv:{arxiv_id}',
+                                text=pdf_res['text'],
+                                content_type=p_headers.get('content-type', 'application/pdf'),
+                                truncated=pdf_res['truncated'],
+                                source_kind='arxiv_pdf',
+                                pdf_meta=pm,
+                                pdf_pages=pdf_res['pdf_pages'],
+                                coverage_note=(
+                                    f"arXiv {arxiv_id} 无可用 HTML 全文，已自动读取同版本 PDF"
+                                    f"（第 1–{pm['pages_parsed']}/{pm['total_pages']} 页）。"
+                                ),
+                            )
+                            return result
+                    except BlockedWebTarget:
+                        raise
+                    except Exception:
+                        pass
+
+            # 3) Standard bounded download (supports verified PDFs up to 16 MiB)
+            final, headers, body = self._download(
+                clean_url, deadline, reject_secret_query=reject_secret_query, allow_pdf=True,
+            )
+            result['url'] = final
+            result['content_type'] = headers.get('content-type', '')
+            if arxiv_id and not _arxiv_representation_matches(final, 'abs', arxiv_id):
+                raise WebError('arXiv 摘要跳转后无法核实论文及版本。')
+            if _is_pdf_response(final, headers, body):
+                pdf_res = self._extract_public_pdf(body, final, deadline, max_text=eff_max_text)
+                result.update(
+                    status='ok',
+                    title=pdf_res['title'],
+                    text=pdf_res['text'],
+                    truncated=pdf_res['truncated'],
+                    source_kind='public_pdf',
+                    pdf_meta=pdf_res['pdf_meta'],
+                    pdf_pages=pdf_res['pdf_pages'],
+                    coverage_note=pdf_res['coverage_note'],
+                )
+                return result
             title, text = parsed_page(body, result['content_type'], url=final)
-            result.update(status='ok', title=title or urlsplit(final).hostname, text=text[:MAX_TEXT], truncated=len(text) > MAX_TEXT)
+            result.update(
+                status='ok',
+                title=title or urlsplit(final).hostname,
+                text=text[:eff_max_text],
+                truncated=len(text) > eff_max_text,
+            )
+            if arxiv_id:
+                result['source_kind'] = 'arxiv_abstract'
+                result['coverage_note'] = f'未能取得 arXiv {arxiv_id} HTML/PDF 全文，以下仅为摘要页内容（未假称读完全文）。'
         except BlockedWebTarget as error:
             result.update(blocked=True, error=str(error))
         except WebError as error:
             result['error'] = str(error)
+            if x_public.parse_x_status_url(url) is not None:
+                result['x_needs_auth'] = True
         except Exception:
             result['error'] = '网页读取未完成，请稍后重试；未生成虚构正文。'
         return result
@@ -1714,6 +2043,10 @@ class WebAccess:
             entry = {'title': title, 'url': url, 'snippet': snippet}
             if item.get('published_at'):
                 entry['published_at'] = str(item['published_at'])[:32]
+            if item.get('provider'):
+                entry['provider'] = str(item['provider'])[:64]
+            if item.get('snippet_only'):
+                entry['snippet_only'] = True
             results.append(entry)
         if query is not None:
             filtered = filter_search_results(query, results, limit=len(results), deadline=deadline)
@@ -1782,10 +2115,11 @@ class WebAccess:
             link = item.findtext('link', '') or ''
             source_name = ' '.join((item.findtext('source', '') or '').split())
             ts, pub_date = _parse_pubdate(item.findtext('pubDate', ''))
-            meta = ' · '.join(part for part in (f'发布日期 {pub_date}' if pub_date else '', f'媒体 {source_name}' if source_name else '') if part)
+            meta = ' · '.join(part for part in (f'发布日期 {pub_date}' if pub_date else '', f'媒体 {source_name}' if source_name else '', '仅搜索摘要') if part)
             snippet = f'[{meta}] {title}' if meta else title
             parsed.append({'title': title, 'url': link, 'snippet': snippet,
-                           'published_at': pub_date, '_ts': ts, '_order': index})
+                           'published_at': pub_date, 'provider': 'Google News RSS', 'snippet_only': True,
+                           '_ts': ts, '_order': index})
         parsed.sort(key=lambda row: (-row['_ts'], row['_order']))
         return self._clean_results(parsed, limit=5, query=(orig_query or query), preserve_order=True, deadline=deadline)
 
@@ -1800,14 +2134,15 @@ class WebAccess:
                 break
             if not bing_items:
                 try:
-                    bing_items = self._bing_news(candidate, deadline, orig_query=query)
+                    bing_deadline = self._source_deadline(deadline, 4.5, 2 if not google_items else 1)
+                    bing_items = self._bing_news(candidate, bing_deadline, orig_query=query)
                 except Exception:
                     pass
             if time.monotonic() >= deadline:
                 break
             if not google_items:
                 try:
-                    google_items = self._google_news(candidate, deadline, orig_query=query)
+                    google_items = self._google_news(candidate, self._source_deadline(deadline, 4.5), orig_query=query)
                 except Exception:
                     pass
             if bing_items or google_items:
@@ -1824,7 +2159,7 @@ class WebAccess:
             chosen.append(item)
         for item, _, _ in tagged:
             chosen.append(item)
-        return self._clean_results(chosen, limit=5, query=query, preserve_order=True, deadline=deadline)
+        return self._clean_results(chosen, limit=5, query=query, preserve_order=True)
 
     def _duck(self, query, deadline):
         _, headers, body = self._download('https://html.duckduckgo.com/html/?' + urlencode({'q': query}), deadline)
@@ -1835,6 +2170,51 @@ class WebAccess:
             item['url'] = self._unwrap_search_url(item['url'], provider='duck')
         return self._clean_results(parser.items, limit=5, query=query, deadline=deadline)
 
+    @staticmethod
+    def _source_deadline(deadline, max_seconds, slots=1):
+        # Reserve time for untried sources and the final bounded ranking pass.
+        now = time.monotonic()
+        return now + min(max_seconds, max(0.0, deadline - now - 0.05) / slots)
+
+    def _vertical_and_news_fallback(self, query, deadline, *, include_news=True):
+        """Zero-key multi-source fallback when Bing/DDG fail or return poisoned/empty results (PA-132)."""
+        from . import search_providers
+
+        candidates = []
+        intents = search_providers.classify_vertical_intents(query)
+        dl_fn = lambda u, d: self._download(u, d, same_origin_only=True)
+        for i, src in enumerate(intents):
+            if time.monotonic() >= deadline:
+                break
+            slots = len(intents) - i + int(include_news)
+            d = self._source_deadline(deadline, 3.0 if src.startswith('wiki_') else 4.0, slots)
+            try:
+                if src == 'arxiv':
+                    candidates.extend(search_providers.search_arxiv(dl_fn, query, d))
+                elif src == 'github':
+                    candidates.extend(search_providers.search_github(dl_fn, query, d))
+                elif src == 'wiki_zh':
+                    candidates.extend(search_providers.search_wikipedia(dl_fn, query, d, lang='zh'))
+                elif src == 'wiki_en':
+                    candidates.extend(search_providers.search_wikipedia(dl_fn, query, d, lang='en'))
+            except Exception:
+                pass
+        if include_news and time.monotonic() < deadline:
+            try:
+                news_items = self._news_search(query, self._source_deadline(deadline, 4.5))
+                for item in news_items:
+                    item.setdefault('provider', 'News RSS')
+                candidates.extend(news_items)
+            except Exception:
+                pass
+        if not candidates:
+            return [], ''
+        cleaned = self._clean_results(candidates, limit=5, query=query)
+        if not cleaned:
+            return [], ''
+        prov_names = list(dict.fromkeys(str(item.get('provider') or 'Public API') for item in cleaned))
+        return cleaned, ' + '.join(prov_names[:3])
+
     def search(self, query, *, timeout=None):
         result = {'status': 'error', 'query': '', 'results': [], 'provider': '', 'retrieved_at': timestamp()}
         if not isinstance(query, str) or not query.strip() or len(query) > 500:
@@ -1842,19 +2222,60 @@ class WebAccess:
             return result
         query = ' '.join(query.split()); result['query'] = query
         deadline = _read_deadline(self.timeout, timeout)
-        providers = [('Bing RSS', self._bing), ('DuckDuckGo HTML', self._duck)]
-        if is_fresh_query(query):
-            providers = [('News RSS', self._news_search)] + providers
-        for provider, operation in providers:
+
+        # 0) Optional configured commercial search provider (host-only, OFF by default, zero requests without key)
+        if not self.strict_tenant_egress and isinstance(self.search_config, dict) and self.search_config.get('api_key'):
+            from . import search_providers
+            try:
+                raw_commercial = search_providers.search_commercial(
+                    self.search_config,
+                    query,
+                    self._source_deadline(deadline, 6.0, 2),
+                    resolver=self.resolver,
+                    requester=self.commercial_requester,
+                )
+                cleaned_comm = self._clean_results(raw_commercial, limit=5, query=query, deadline=deadline)
+                if cleaned_comm:
+                    result.update(
+                        status='ok',
+                        results=cleaned_comm,
+                        provider=f"Commercial ({self.search_config['provider']})",
+                    )
+                    return result
+            except Exception:
+                pass
+
+        # 1) Primary zero-key providers with short per-source slices so poisoned/202 engines don't burn deadline
+        fresh = is_fresh_query(query)
+        providers = [
+            ('Bing RSS', self._bing, 3.5),
+            ('DuckDuckGo HTML', self._duck, 3.5),
+        ]
+        if fresh:
+            providers.insert(0, ('News RSS', self._news_search, 5.0))
+        for i, (provider, operation, seconds) in enumerate(providers):
             if time.monotonic() >= deadline:
                 break
             try:
-                results = operation(query, deadline)
+                results = operation(query, self._source_deadline(deadline, seconds, len(providers) - i + 1))
                 if results:
                     result.update(status='ok', results=results, provider=provider)
                     return result
             except Exception:
                 pass
+
+        # 2) Multi-source zero-key fallback: intent-matched vertical APIs (arXiv/GitHub/Wikipedia) + News RSS
+        if time.monotonic() < deadline:
+            try:
+                fb_results, fb_provider = self._vertical_and_news_fallback(
+                    query, deadline, include_news=(not fresh),
+                )
+                if fb_results:
+                    result.update(status='ok', results=fb_results, provider=fb_provider)
+                    return result
+            except Exception:
+                pass
+
         result['error'] = '公开搜索服务暂时不可用或未返回相关结果；没有编造搜索结果。你也可以发一个公开链接让我读取。'
         return result
 

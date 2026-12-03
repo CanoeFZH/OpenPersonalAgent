@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import mimetypes
 import os
 from pathlib import Path
@@ -183,20 +184,12 @@ def resolve_binary(explicit: str | None = None) -> str | None:
     return None
 
 
-def _reap_pgrp(pid: int) -> None:
-    if not isinstance(pid, int) or pid <= 0:
-        return
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        return
-    end = time.monotonic() + 1.5
-    while time.monotonic() < end:
-        try:
-            os.killpg(pid, 0)
-        except (ProcessLookupError, PermissionError, OSError):
-            break
-        time.sleep(0.02)
+def _remaining(deadline: float) -> float:
+    budget = deadline - time.monotonic()
+    if not math.isfinite(budget) or budget <= 0:
+        raise GeminiCLIError('Gemini API CLI 执行超时。', status=504,
+                             stage='provider', kind='provider_timeout', retryable=True)
+    return budget
 
 
 def _run_cli(binary: str, args: list[str], *, api_key: str, cwd: Path,
@@ -211,15 +204,16 @@ def _run_cli(binary: str, args: list[str], *, api_key: str, cwd: Path,
         'GEMINI_NO_KEYRING': 'true',
         'NO_COLOR': '1',
     }
+    deadline = time.monotonic() + float(timeout)
+    budget = _remaining(deadline)
     full_args = [
         binary,
         '--no-interactive',
         '--no-keyring',
         '--color', 'never',
-        '--timeout', f'{max(5, int(timeout))}s',
+        '--timeout', f'{max(1, int(budget * 1000))}ms',
         *args,
     ]
-    deadline = time.monotonic() + max(5.0, float(timeout)) + 5.0
     with tempfile.TemporaryFile(dir=cwd) as stdin_file:
         if stdin_bytes:
             stdin_file.write(stdin_bytes)
@@ -266,7 +260,7 @@ def _run_cli(binary: str, args: list[str], *, api_key: str, cwd: Path,
                         else:
                             if len(stderr) < MAX_STDERR_BYTES:
                                 stderr.extend(chunk[:MAX_STDERR_BYTES - len(stderr)])
-            rc = proc.wait(timeout=max(0.5, deadline - time.monotonic()))
+            rc = proc.wait(timeout=_remaining(deadline))
             return rc, bytes(stdout), bytes(stderr)
         except subprocess.TimeoutExpired:
             raise GeminiCLIError(
@@ -274,12 +268,13 @@ def _run_cli(binary: str, args: list[str], *, api_key: str, cwd: Path,
                 stage='provider', kind='provider_timeout', retryable=True,
             ) from None
         finally:
-            if proc.poll() is None:
-                _reap_pgrp(proc.pid)
+            # Kill descendants even if their leader exited with an inherited pipe still open.
+            if proc.returncode is None:
                 try:
-                    proc.wait(timeout=1.0)
-                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
                     pass
+                proc.wait()
             try:
                 proc.stdout.close()
                 proc.stderr.close()
@@ -539,12 +534,16 @@ def _model_candidates(model: str, fallback_model: str = '', *, allow_builtin_fal
 
 def _attempt_timeout(remaining: float, *, has_more_candidates: bool) -> float:
     cap = 25.0 if has_more_candidates else 45.0
-    return max(5.0, min(remaining, cap))
+    if remaining <= 0:
+        return 0.0
+    return min(remaining, cap)
 
 
 def chat_plan(messages: list[dict], *, api_key: str, model: str = DEFAULT_TEXT_MODEL,
               fallback_model: str = '', timeout: float = 90.0, binary: str | None = None) -> dict:
     """Run one backend chat/planning turn through `gemini-api generate` and return a parsed JSON object."""
+    deadline = time.monotonic() + float(timeout)
+    _remaining(deadline)
     resolved = resolve_binary(binary)
     if not resolved:
         raise GeminiCLIError('未安装 gemini-api CLI。', status=503, stage='worker', kind='proxy_config')
@@ -555,14 +554,17 @@ def chat_plan(messages: list[dict], *, api_key: str, model: str = DEFAULT_TEXT_M
     models_to_try, cooled_info = _select_healthy_models(resolved, all_candidates)
     if not models_to_try:
         _raise_all_cooled(cooled_info)
-    deadline = time.monotonic() + max(10.0, float(timeout))
-
     last_err: GeminiCLIError | None = None
     with tempfile.TemporaryDirectory(prefix='pa-gapi-chat-') as td:
         tmp = Path(td)
         for idx, chosen_model in enumerate(models_to_try):
             remaining = deadline - time.monotonic()
-            if idx > 0 and remaining < 5.0:
+            if remaining <= 1.0:
+                last_err = last_err or GeminiCLIError(
+                    'Gemini API CLI 剩余时间不足。', status=504, stage='provider', kind='provider_timeout',
+                )
+                break
+            if idx > 0 and remaining < 3.0:
                 break
             body = {
                 'model': chosen_model,
@@ -581,7 +583,7 @@ def chat_plan(messages: list[dict], *, api_key: str, model: str = DEFAULT_TEXT_M
                 '--output-format', 'json',
                 '--body', '@' + str(body_file),
             ]
-            per_try = _attempt_timeout(remaining, has_more_candidates=(idx + 1 < len(models_to_try)))
+            per_try = _attempt_timeout(_remaining(deadline), has_more_candidates=(idx + 1 < len(models_to_try)))
             try:
                 rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=per_try)
             except GeminiCLIError as exc:
@@ -620,10 +622,16 @@ def chat_plan(messages: list[dict], *, api_key: str, model: str = DEFAULT_TEXT_M
                     repair_body['system_instruction'] = system_text
                 rep_file = tmp / f'repair-{idx}.json'
                 rep_file.write_text(json.dumps(repair_body, ensure_ascii=False), encoding='utf-8')
+                rem_repair = deadline - time.monotonic()
+                if rem_repair <= 1.0:
+                    raise GeminiCLIError(
+                        'Gemini API CLI 剩余时间不足，未继续执行 JSON 修复。',
+                        status=504, stage='provider', kind='provider_timeout',
+                    )
                 rc2, stdout2, stderr2 = _run_cli(
                     resolved,
                     ['generate', '--output-format', 'json', '--body', '@' + str(rep_file)],
-                    api_key=api_key, cwd=tmp, timeout=min(40.0, max(5.0, deadline - time.monotonic())),
+                    api_key=api_key, cwd=tmp, timeout=min(40.0, rem_repair),
                 )
                 if rc2 != 0:
                     raise _classify_cli_failure(rc2, stdout2, stderr2)
@@ -641,6 +649,8 @@ def chat_plan(messages: list[dict], *, api_key: str, model: str = DEFAULT_TEXT_M
 def media_analyze(media_payload: dict, *, api_key: str, model: str = DEFAULT_TEXT_MODEL,
                   fallback_model: str = '', timeout: float = 90.0, binary: str | None = None) -> dict:
     """Analyze/extract image or transcribe/analyze audio via `gemini-api` CLI."""
+    deadline = time.monotonic() + float(timeout)
+    _remaining(deadline)
     resolved = resolve_binary(binary)
     if not resolved:
         raise GeminiCLIError('未安装 gemini-api CLI。', status=503, stage='worker', kind='proxy_config')
@@ -659,7 +669,7 @@ def media_analyze(media_payload: dict, *, api_key: str, model: str = DEFAULT_TEX
                 {'role': 'system', 'content': MEDIA_SYSTEM},
                 {'role': 'user', 'content': '请概括这段微信提供的语音转写，仅依据以下引文。\n' + quote},
             ],
-            api_key=api_key, model=model, fallback_model=fallback_model, timeout=timeout, binary=resolved,
+            api_key=api_key, model=model, fallback_model=fallback_model, timeout=_remaining(deadline), binary=resolved,
         )
         try:
             return validate_media_analysis(parsed)
@@ -689,7 +699,7 @@ def media_analyze(media_payload: dict, *, api_key: str, model: str = DEFAULT_TEX
                     '--out', str(out_file),
                 ]
                 try:
-                    rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=min(30.0, float(timeout)))
+                    rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=min(30.0, _remaining(deadline)))
                 except GeminiCLIError as exc:
                     _record_model_cooldown(resolved, 'transcribe:default', exc)
                     err = exc
@@ -716,7 +726,7 @@ def media_analyze(media_payload: dict, *, api_key: str, model: str = DEFAULT_TEX
                                 {'role': 'user', 'content': '请概括这段语音听写内容，仅依据以下引文。\n' + json.dumps(transcript[:8000], ensure_ascii=False)},
                             ],
                             api_key=api_key, model=model, fallback_model=fallback_model,
-                            timeout=min(30.0, float(timeout)), binary=resolved,
+                            timeout=min(30.0, _remaining(deadline)), binary=resolved,
                         )
                         return validate_media_analysis(parsed)
                     except (GeminiCLIError, ValueError):
@@ -729,7 +739,6 @@ def media_analyze(media_payload: dict, *, api_key: str, model: str = DEFAULT_TEX
                 models_to_try, cooled_info = _select_healthy_models(resolved, all_cands)
                 if not models_to_try:
                     _raise_all_cooled(cooled_info)
-                deadline = time.monotonic() + max(10.0, float(timeout))
                 for idx, chosen in enumerate(models_to_try):
                     rem = deadline - time.monotonic()
                     if idx > 0 and rem < 5.0:
@@ -742,7 +751,7 @@ def media_analyze(media_payload: dict, *, api_key: str, model: str = DEFAULT_TEX
                         '--',
                         '请将这段音频原封不动地逐字听写为 JSON 对象 {"transcript":"..."}。',
                     ]
-                    per_try = _attempt_timeout(rem, has_more_candidates=(idx + 1 < len(models_to_try)))
+                    per_try = _attempt_timeout(_remaining(deadline), has_more_candidates=(idx + 1 < len(models_to_try)))
                     try:
                         rc_a, out_a, err_a = _run_cli(resolved, a_args, api_key=api_key, cwd=tmp, timeout=per_try)
                     except GeminiCLIError as exc:
@@ -779,7 +788,6 @@ def media_analyze(media_payload: dict, *, api_key: str, model: str = DEFAULT_TEX
         models_to_try, cooled_info = _select_healthy_models(resolved, all_cands)
         if not models_to_try:
             _raise_all_cooled(cooled_info)
-        deadline = time.monotonic() + max(10.0, float(timeout))
         last_err: GeminiCLIError | None = None
         for idx, chosen in enumerate(models_to_try):
             rem = deadline - time.monotonic()
@@ -794,7 +802,7 @@ def media_analyze(media_payload: dict, *, api_key: str, model: str = DEFAULT_TEX
                 '--',
                 question,
             ]
-            per_try = _attempt_timeout(rem, has_more_candidates=(idx + 1 < len(models_to_try)))
+            per_try = _attempt_timeout(_remaining(deadline), has_more_candidates=(idx + 1 < len(models_to_try)))
             try:
                 rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=per_try)
             except GeminiCLIError as exc:
@@ -869,6 +877,8 @@ def run_tool(action: str, params: dict, *, api_key: str, model: str = DEFAULT_TE
     """Execute one allow-listed AI-Native tool request via `gemini-api` CLI."""
     if not isinstance(params, dict):
         raise GeminiCLIError('工具参数必须为对象。', status=400, stage='worker', kind='invalid_input')
+    deadline = time.monotonic() + float(timeout)
+    _remaining(deadline)
     resolved = resolve_binary(binary)
     if not resolved:
         raise GeminiCLIError('未安装 gemini-api CLI。', status=503, stage='worker', kind='proxy_config')
@@ -895,7 +905,6 @@ def run_tool(action: str, params: dict, *, api_key: str, model: str = DEFAULT_TE
             models_to_try, cooled_info = _select_healthy_models(resolved, all_cands)
             if not models_to_try:
                 _raise_all_cooled(cooled_info)
-            deadline = time.monotonic() + max(10.0, float(timeout))
             last_err: GeminiCLIError | None = None
             for idx, m in enumerate(models_to_try):
                 rem = deadline - time.monotonic()
@@ -906,7 +915,7 @@ def run_tool(action: str, params: dict, *, api_key: str, model: str = DEFAULT_TE
                     body['system_instruction'] = system
                 req_file = tmp / f'gen-{idx}.json'
                 req_file.write_text(json.dumps(body, ensure_ascii=False), encoding='utf-8')
-                per_try = _attempt_timeout(rem, has_more_candidates=(idx + 1 < len(models_to_try)))
+                per_try = _attempt_timeout(_remaining(deadline), has_more_candidates=(idx + 1 < len(models_to_try)))
                 try:
                     rc, stdout, stderr = _run_cli(
                         resolved, ['generate', '--output-format', 'json', '--body', '@' + str(req_file)],
@@ -968,7 +977,6 @@ def run_tool(action: str, params: dict, *, api_key: str, model: str = DEFAULT_TE
             models_to_try, cooled_info = _select_healthy_models(resolved, all_cands)
             if not models_to_try:
                 _raise_all_cooled(cooled_info)
-            deadline = time.monotonic() + max(10.0, float(timeout))
             last_err = None
             for idx, m in enumerate(models_to_try):
                 rem = deadline - time.monotonic()
@@ -978,7 +986,7 @@ def run_tool(action: str, params: dict, *, api_key: str, model: str = DEFAULT_TE
                 for inp in inputs:
                     args.extend(['-i', inp])
                 args.extend(['--', question])
-                per_try = _attempt_timeout(rem, has_more_candidates=(idx + 1 < len(models_to_try)))
+                per_try = _attempt_timeout(_remaining(deadline), has_more_candidates=(idx + 1 < len(models_to_try)))
                 try:
                     rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=per_try)
                 except GeminiCLIError as exc:
@@ -1016,7 +1024,7 @@ def run_tool(action: str, params: dict, *, api_key: str, model: str = DEFAULT_TE
             fpath.write_bytes(raw_file)
             out_file = tmp / ('transcript.' + ('txt' if fmt == 'text' else fmt))
             args = ['transcribe', '-i', str(fpath), '--format', fmt, '--out', str(out_file)]
-            rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=timeout)
+            rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=_remaining(deadline))
             if rc != 0:
                 raise _classify_cli_failure(rc, stdout, stderr)
             text = out_file.read_text(encoding='utf-8', errors='replace').strip() if out_file.is_file() else ''
@@ -1051,7 +1059,6 @@ def run_tool(action: str, params: dict, *, api_key: str, model: str = DEFAULT_TE
                 _raise_all_cooled(cooled_info, default_msg='当前 Gemini API 免费层未开放图片生成配额或处于冷却期。')
             out_dir = tmp / 'out'
             out_dir.mkdir(mode=0o700)
-            deadline = time.monotonic() + max(10.0, float(timeout))
             last_err = None
             for idx, im in enumerate(img_models):
                 rem = deadline - time.monotonic()
@@ -1065,7 +1072,7 @@ def run_tool(action: str, params: dict, *, api_key: str, model: str = DEFAULT_TE
                 if ref_path is not None:
                     args.extend(['-i', str(ref_path)])
                 args.extend(['--', prompt])
-                per_try = _attempt_timeout(rem, has_more_candidates=(idx + 1 < len(img_models)))
+                per_try = _attempt_timeout(_remaining(deadline), has_more_candidates=(idx + 1 < len(img_models)))
                 try:
                     rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=per_try)
                 except GeminiCLIError as exc:
@@ -1111,7 +1118,7 @@ def run_tool(action: str, params: dict, *, api_key: str, model: str = DEFAULT_TE
                 args.extend(['--language', lang])
             args.extend(['--', text])
             try:
-                rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=timeout)
+                rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=_remaining(deadline))
             except GeminiCLIError as exc:
                 _record_model_cooldown(resolved, 'tts:default', exc)
                 raise
@@ -1134,7 +1141,7 @@ def run_tool(action: str, params: dict, *, api_key: str, model: str = DEFAULT_TE
             out_dir.mkdir(mode=0o700)
             args = ['music', '--out', str(out_dir), '--output-format', 'json', '--', prompt]
             try:
-                rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=timeout)
+                rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=_remaining(deadline))
             except GeminiCLIError as exc:
                 _record_model_cooldown(resolved, 'music:default', exc)
                 raise
@@ -1157,7 +1164,7 @@ def run_tool(action: str, params: dict, *, api_key: str, model: str = DEFAULT_TE
             out_dir.mkdir(mode=0o700)
             args = ['video', '--async', '--out', str(out_dir), '--output-format', 'json', '--', prompt]
             try:
-                rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=timeout)
+                rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=_remaining(deadline))
             except GeminiCLIError as exc:
                 _record_model_cooldown(resolved, 'video:default', exc)
                 raise
@@ -1196,7 +1203,7 @@ def run_tool(action: str, params: dict, *, api_key: str, model: str = DEFAULT_TE
                 '--', prompt,
             ]
             try:
-                rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=timeout)
+                rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=_remaining(deadline))
             except GeminiCLIError as exc:
                 _record_model_cooldown(resolved, cool_key, exc)
                 raise
@@ -1220,7 +1227,7 @@ def run_tool(action: str, params: dict, *, api_key: str, model: str = DEFAULT_TE
             if not INTERACTION_ID_RE.fullmatch(interaction_id):
                 raise GeminiCLIError('interaction_id 格式无效。', status=400, stage='worker', kind='invalid_input')
             args = ['agent', 'status', interaction_id, '--stream=false', '--output-format', 'json']
-            rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=timeout)
+            rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=_remaining(deadline))
             if rc != 0:
                 raise _classify_cli_failure(rc, stdout, stderr)
             text, meta = extract_text_from_cli_json(stdout)
@@ -1235,7 +1242,7 @@ def run_tool(action: str, params: dict, *, api_key: str, model: str = DEFAULT_TE
         if action == 'models':
             rc, stdout, stderr = _run_cli(
                 resolved, ['models', '--output-format', 'json'],
-                api_key=api_key, cwd=tmp, timeout=min(15.0, timeout),
+                api_key=api_key, cwd=tmp, timeout=min(15.0, _remaining(deadline)),
             )
             if rc != 0:
                 raise _classify_cli_failure(rc, stdout, stderr)

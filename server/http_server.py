@@ -60,7 +60,7 @@ from .telemetry import (
 
 VERSION = '0.9.0'
 MAX_BODY = 65536
-MAX_UPLOAD_BODY = 12 * 1024 * 1024
+MAX_UPLOAD_BODY = 24 * 1024 * 1024
 MAX_WATCH_TARGET_CHARS = 200
 OWNER = 'single-local-owner'
 OWNER_NOTIFICATION_PATH = '/api/admin/system-notifications'
@@ -670,6 +670,8 @@ class Application:
                     detail = str(err_doc['error'].get('message') or '').strip()[:200]
             except Exception:
                 detail = ''
+            finally:
+                exc.close()
             if exc.code == 402:
                 raise ModelError(
                     detail or '当前账号模型额度已用完或套餐已到期，请联系管理员充值续费。',
@@ -1726,7 +1728,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             raise ValueError('请求长度无效')
         if length < 0 or length > limit:
-            raise OverflowError('上传请求超过12 MiB' if limit == MAX_UPLOAD_BODY else '请求超过64 KiB')
+            raise OverflowError('上传请求超过24 MiB' if limit == MAX_UPLOAD_BODY else '请求超过64 KiB')
         if self.headers.get('Transfer-Encoding'):
             raise ValueError('不支持分块请求')
         try:

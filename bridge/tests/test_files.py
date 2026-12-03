@@ -524,6 +524,42 @@ class FileBridgeTests(unittest.TestCase):
                 downloader.download_audio({'media': {'encrypt_query_param': 'stub'}, 'encode_type': 7})
         self.assertIn('OPUS', OPUS_RAW_ERROR_MSG)
 
+    def test_pa133_pdf_16mb_limit_while_non_pdf_and_fake_pdf_stay_at_8mb(self):
+        from bridge.wechat_files import MAX_FILE_BYTES, MAX_PDF_BYTES, max_bytes_for_file
+
+        self.assertEqual(max_bytes_for_file('paper.pdf'), MAX_PDF_BYTES)
+        self.assertEqual(max_bytes_for_file('notes.txt'), MAX_FILE_BYTES)
+        pdf_10mb = b'%PDF-1.4\n' + (b'A' * (10 * 1024 * 1024))
+        dl = FileDownloader()
+        # 10 MiB valid PDF accepted
+        seen_max = []
+
+        def spy_fetch(media, key, *, max_bytes=MAX_FILE_BYTES):
+            seen_max.append(max_bytes)
+            return pdf_10mb
+
+        with patch.object(dl, 'fetch', new=spy_fetch):
+            got = dl.download({'file_name': 'paper.pdf', 'len': str(len(pdf_10mb)),
+                               'media': {'encrypt_query_param': 'p', 'aes_key': '00' * 16}})
+        self.assertEqual(len(got), len(pdf_10mb))
+        self.assertEqual(seen_max, [MAX_PDF_BYTES])
+        # > 16 MiB PDF rejected by declared length before network fetch
+        with patch.object(dl, 'fetch', side_effect=AssertionError('must not fetch')):
+            with self.assertRaisesRegex(FileError, '16 MiB'):
+                dl.download({'file_name': 'huge.pdf', 'len': str(MAX_PDF_BYTES + 1),
+                             'media': {'encrypt_query_param': 'p', 'aes_key': '00' * 16}})
+        # > 8 MiB non-PDF (.txt) still rejected at 8 MiB
+        with patch.object(dl, 'fetch', side_effect=AssertionError('must not fetch')):
+            with self.assertRaisesRegex(FileError, '8 MiB'):
+                dl.download({'file_name': 'big.txt', 'len': str(MAX_FILE_BYTES + 1),
+                             'media': {'encrypt_query_param': 'p', 'aes_key': '00' * 16}})
+        # > 8 MiB fake .pdf (non-%PDF- header) rejected!
+        fake_10mb = b'<html>' + (b'B' * (9 * 1024 * 1024))
+        with patch.object(dl, 'fetch', return_value=fake_10mb):
+            with self.assertRaisesRegex(FileError, '8 MiB'):
+                dl.download({'file_name': 'fake.pdf', 'len': str(len(fake_10mb)),
+                             'media': {'encrypt_query_param': 'p', 'aes_key': '00' * 16}})
+
 
 if __name__ == '__main__':
     unittest.main()

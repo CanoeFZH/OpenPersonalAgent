@@ -2093,16 +2093,20 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
         ):
             self.send_header('X-Robots-Tag', 'noindex, nofollow')
 
-    def _send_json(self, status: int, body: dict[str, Any]) -> None:
+    def _send_json(self, status: int, body: dict[str, Any], *, ignore_disconnect: bool = False) -> None:
         raw = json.dumps(body, ensure_ascii=False).encode('utf-8')
-        self.send_response(status)
-        self.send_header('Content-Type', 'application/json; charset=utf-8')
-        self._send_security_headers()
-        self.send_header('Content-Length', str(len(raw)))
-        self.send_header('Connection', 'close')
-        self.end_headers()
-        if self.command != 'HEAD':
-            self.wfile.write(raw)
+        try:
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self._send_security_headers()
+            self.send_header('Content-Length', str(len(raw)))
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            if self.command != 'HEAD':
+                self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            if not ignore_disconnect:
+                raise
 
     def _send_bytes(
         self,
@@ -2203,7 +2207,7 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
                 'ok': True,
                 'service': 'billing-pay-portal',
                 'payment_mode': mode,
-            })
+            }, ignore_disconnect=True)
             return
         try:
             client_ip = app.resolve_client_ip(self._peer_ip(), self.headers)

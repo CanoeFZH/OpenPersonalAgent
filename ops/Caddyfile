@@ -11,7 +11,21 @@
 		-Server
 	}
 
-	request_body {
+	@inbox_upload {
+		method POST
+		path /api/inbox
+	}
+	request_body @inbox_upload {
+		max_size 24MB
+	}
+
+	@not_inbox_upload {
+		not {
+			method POST
+			path /api/inbox
+		}
+	}
+	request_body @not_inbox_upload {
 		max_size 12MB
 	}
 

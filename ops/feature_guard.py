@@ -27,6 +27,7 @@ FORBIDDEN_EXACT_FILES = frozenset({
     'ops/compose.https.yaml',
     'ops/https_setup.py',
     'ops/qr_render.py',
+    'ops/billing_health.sh',
     'ops/tenants.py',
     'ops/feature_guard.py',
     'ops/feature_github.py',
@@ -41,6 +42,7 @@ FORBIDDEN_EXACT_FILES = frozenset({
     'server/payment_store.py',
     'server/pay_http.py',
     'server/tenant_boundary.py',
+    'server/pdf_worker.py',
     'tests/test_security_and_backup.py',
     'tests/test_multi_tenant.py',
     'tests/test_qr_render.py',
@@ -97,7 +99,7 @@ APP_ROLLOUT_PREFIXES = ('server/', 'bridge/', 'connectors/', 'web/')
 APP_ROLLOUT_EXACT = frozenset({
     'Dockerfile', 'compose.yaml', 'requirements.txt', '.dockerignore',
     'ops/__init__.py', 'ops/cloud_entry.py', 'ops/cloud_backup.py', 'ops/moa_runner.py',
-    'ops/https_setup.py', 'ops/tenants.py',
+    'ops/https_setup.py', 'ops/tenants.py', 'ops/billing_health.sh',
     'ops/agy_cli_adapter.py', 'ops/runner_credentials.py', 'ops/feature_diag.py',
     'ops/feature_github.py', 'ops/feature_guard.py', 'ops/pa_diag_wrapper.py',
 })

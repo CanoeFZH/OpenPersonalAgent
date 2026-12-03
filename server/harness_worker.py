@@ -1295,23 +1295,30 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def reply(self, status, value, *, extra_headers=None, half_close=False):
+        if getattr(self, '_response_started', False):
+            return
+        self._response_started = True
         data = json.dumps(value).encode()
-        self.send_response(status)
-        self.send_header('Content-Type', 'application/json')
-        self.send_header('Cache-Control', 'no-store')
-        if extra_headers:
-            for key, val in extra_headers.items():
-                self.send_header(key, val)
-        self.send_header('Content-Length', str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-        self.wfile.flush()
-        if half_close:
+        try:
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Cache-Control', 'no-store')
+            if extra_headers:
+                for key, val in extra_headers.items():
+                    self.send_header(key, val)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            self.wfile.flush()
+            if half_close:
+                self.close_connection = True
+                try:
+                    self.connection.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
-            try:
-                self.connection.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
+            return
 
     def authorized(self):
         if hmac.compare_digest(self.headers.get('Authorization', '').encode('latin1'), self.server.auth):
@@ -1435,7 +1442,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != '/v1/run' and not media:
             self.reply(404, {'error': '接口不存在'})
             return
-        run_budget = _run_timeout_override(self.headers.get('X-Personal-Agent-Timeout')) if not media else None
+        limits = self.headers.get_all('X-Personal-Agent-Timeout', [])
+        if not media and (len(limits) > 1 or (limits and ',' in limits[0])):
+            self.reply(400, {'error': 'Harness 请求只能指定一个时限', 'stage': 'worker',
+                             'kind': 'invalid_input', 'upstream_status': 'none'})
+            return
+        run_budget = _run_timeout_override(limits[0]) if limits and not media else None
         if run_budget is not None and self.headers.get('X-Personal-Agent-Priority') == 'background':
             run_budget = min(run_budget, 60)
         deadline = time.monotonic() + run_budget if run_budget is not None else None
@@ -1590,9 +1602,10 @@ class Handler(BaseHTTPRequestHandler):
                 body['provider'] = 'agy-oauth'
             self.reply(502, body)
         except OSError:
-            self.server.metrics.inc('pa_worker_runs_total', {'kind': 'network', 'result': 'error', 'status': '502'})
-            self.server.metrics.observe('pa_worker_run_duration_seconds', time.monotonic() - t0, {'stage': stage_label})
-            self.reply(502, {'error': 'Harness 暂时无法执行', 'stage': 'worker', 'kind': 'network', 'upstream_status': 'none'})
+            if not getattr(self, '_response_started', False):
+                self.server.metrics.inc('pa_worker_runs_total', {'kind': 'network', 'result': 'error', 'status': '502'})
+                self.server.metrics.observe('pa_worker_run_duration_seconds', time.monotonic() - t0, {'stage': stage_label})
+                self.reply(502, {'error': 'Harness 暂时无法执行', 'stage': 'worker', 'kind': 'network', 'upstream_status': 'none'})
         finally:
             if not is_background:
                 self.server.metrics.set_gauge('pa_worker_slot_in_use', 0)

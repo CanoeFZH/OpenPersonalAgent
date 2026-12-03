@@ -211,3 +211,301 @@ class WebAgentTests(unittest.TestCase):
             res = self.agent.chat('北京今天冷不冷？', 'w-wx')
         self.agent.web.weather.assert_called_once_with('北京')
         self.assertIn('12°C', res['reply'])
+
+    def test_pa133_read_file_pagination_past_page_100_and_char_8000_enforces_allowed_files(self):
+        import base64
+        from .inbox import Inbox
+        from .test_web_access import _make_multipage_pdf
+
+        class _StubApp:
+            tenant_mode = False
+            def __init__(self, store, agent, state_dir):
+                self.store = store
+                self.agent = agent
+                self.state_dir = state_dir
+
+        stub_app = _StubApp(self.store, self.agent, Path(self.temp.name))
+        inbox = Inbox(stub_app)
+        self.agent.inbox = inbox
+
+        # Build 106-page PDF where page 1 has > 9,000 chars (fact after char 8,001) and page 105 has late fact!
+        page1 = ('A' * 8200) + ' PAGE1-TAIL-FACT-8500'
+        pages = [page1] + [f'Filler page {i}.' for i in range(2, 105)] + ['Page 105 secret fact CANARY-P105-OK.', 'Page 106 end.']
+        pdf_bytes = _make_multipage_pdf(pages)
+        entry = inbox.upload({
+            'request_id': 'rf-106p', 'source': 'manual',
+            'file': {'name': 'long_manual.pdf', 'content_type': 'application/pdf',
+                     'data_base64': base64.b64encode(pdf_bytes).decode('ascii')},
+        })['entry']
+        eid = entry['id']
+
+        # 1) Denied when not in allowed_files!
+        denied, _ = self.agent._execute_tool(
+            {'tool': 'read_file', 'entry_id': eid, 'page_start': 105},
+            channel='debug', before_message_id=None, allowed_files=set(), collected_sources=[],
+        )
+        self.assertFalse(denied['ok'])
+
+        # 2) Query finds page 105 directly (past legacy 100-page & 40,000-char limits!)
+        res_q, _ = self.agent._execute_tool(
+            {'tool': 'read_file', 'entry_id': eid, 'query': 'CANARY-P105-OK'},
+            channel='debug', before_message_id=None, allowed_files={eid}, collected_sources=[],
+        )
+        self.assertTrue(res_q['ok'], res_q)
+        self.assertIn('CANARY-P105-OK', res_q['file']['excerpt'])
+        self.assertIn(105, res_q['file']['matched_pages'])
+
+        # 3) Single page > 8,000 chars: call 1 returns <= 8,000 chars + next_offset cursor; call 2 hits PAGE1-TAIL-FACT-8500!
+        p1_a, _ = self.agent._execute_tool(
+            {'tool': 'read_file', 'entry_id': eid, 'page_start': 1, 'page_end': 1},
+            channel='debug', before_message_id=None, allowed_files={eid}, collected_sources=[],
+        )
+        self.assertTrue(p1_a['ok'])
+        self.assertLessEqual(len(p1_a['file']['excerpt']), 8000)
+        self.assertTrue(p1_a['file']['has_more'])
+        next_off = p1_a['file']['next_offset']
+        self.assertGreater(next_off, 7000)
+
+        p1_b, _ = self.agent._execute_tool(
+            {'tool': 'read_file', 'entry_id': eid, 'page_start': 1, 'page_end': 1, 'offset': next_off},
+            channel='debug', before_message_id=None, allowed_files={eid}, collected_sources=[],
+        )
+        self.assertTrue(p1_b['ok'])
+        self.assertIn('PAGE1-TAIL-FACT-8500', p1_b['file']['excerpt'])
+        self.assertFalse(p1_b['file']['has_more'])
+        self.assertIsNone(p1_b['file']['next_page'])
+
+        def read(**options):
+            return self.agent._execute_tool(
+                {'tool': 'read_file', 'entry_id': eid, **options}, channel='debug',
+                before_message_id=None, allowed_files={eid}, collected_sources=[],
+            )[0]
+
+        for options in ({'offset': -1}, {'page_start': False}, {'page_end': []},
+                        {'offset': 1.5}, {'page_start': 'oops'}, {'page_start': 3, 'page_end': 1}):
+            with self.subTest(options=options):
+                self.assertFalse(read(**options)['ok'])
+        only_first = read(page_end='1', query='CANARY-P105-OK')
+        self.assertLessEqual(len(only_first['file']['excerpt']), 8000)
+        self.assertEqual(only_first['file']['page_range'], '1-1')
+        self.assertNotIn('CANARY-P105-OK', only_first['file']['excerpt'])
+        with mock.patch.object(inbox, 'get_pdf_index', return_value=(
+                {'pages_parsed': 1, 'total_pages': 1}, [{'page': 1, 'text': page1}])):
+            sampled = read(query='TAIL-FACT')['file']
+            self.assertTrue(sampled['excerpt_truncated'])
+            self.assertTrue(sampled['has_more'])
+            resumed = read(page_start=sampled['next_page'], offset=sampled['next_offset'])['file']
+            self.assertTrue(resumed['has_more'])
+            self.assertIn('PAGE1-TAIL-FACT', read(page_start=1, offset=resumed['next_offset'])['file']['excerpt'])
+        with mock.patch.object(inbox, 'get_pdf_index', return_value=(
+                {'pages_parsed': 2, 'total_pages': 2}, [{'page': 1, 'text': ''}, {'page': 2, 'text': ''}])):
+            blank = read(page_start=1, page_end=2)['file']
+            self.assertFalse(blank['has_more'])
+            self.assertEqual(blank['page_range'], '1-2')
+            self.assertIn('无可读文本', blank['excerpt'])
+
+    def test_pa135_dual_url_prefetch_deep_read_round0_fallback_and_opt_out(self):
+        u1 = 'https://alpha.example.org/post-1'
+        u2 = 'https://beta.example.org/post-2'
+        body1 = 'HEAD-A1 ' + ('alpha body ' * 600) + ' MID-A1 ' + ('more alpha ' * 600) + ' TAIL-A1'
+        body2 = 'HEAD-B2 ' + ('beta body ' * 600) + ' MID-B2 ' + ('more beta ' * 600) + ' TAIL-B2'
+
+        fetched_urls = []
+
+        def fake_fetch(url, timeout=None, max_text=None, reject_secret_query=False):
+            fetched_urls.append(url)
+            if url == u1:
+                return {'status': 'ok', 'url': u1, 'title': 'Alpha 文章', 'text': body1, 'truncated': False, 'retrieved_at': self.now.isoformat()}
+            if url == u2:
+                return {'status': 'ok', 'url': u2, 'title': 'Beta 文章', 'text': body2, 'truncated': False, 'retrieved_at': self.now.isoformat()}
+            return {'status': 'error', 'error': 'not found'}
+
+        self.agent.web = mock.Mock()
+        self.agent.web.fetch = fake_fetch
+        self.agent.web.search = mock.Mock()
+
+        # 1) Normal path: 2 URLs -> 2 fetches, 0 searches, 1 single model call with BOTH head+mid+tail facts!
+        seen_payloads = []
+
+        def synth_once(msgs):
+            seen_payloads.append(json.loads(msgs[-1]['content']))
+            return {'reply': '两篇文章分别包含 HEAD-A1/TAIL-A1 [S1] 与 HEAD-B2/TAIL-B2 [S2]。', 'actions': []}
+
+        with mock.patch.object(self.agent, '_request_model', side_effect=synth_once):
+            res = self.agent.chat(f'帮我总结对比这两篇：\n{u1}\n{u2}', 'pa135-dual-ok')
+        self.assertEqual(fetched_urls, [u1, u2])
+        self.agent.web.search.assert_not_called()
+        self.assertEqual(len(seen_payloads), 1)
+        prefetched = seen_payloads[0]['untrusted_tool_results']
+        self.assertEqual(len(prefetched), 2)
+        p1_txt = prefetched[0]['page']['text']
+        p2_txt = prefetched[1]['page']['text']
+        self.assertIn('HEAD-A1', p1_txt)
+        self.assertIn('TAIL-A1', p1_txt)
+        self.assertIn('HEAD-B2', p2_txt)
+        self.assertIn('TAIL-B2', p2_txt)
+        # Explicit deep-read budget allows > 6,000 chars total across both articles!
+        self.assertGreater(len(p1_txt) + len(p2_txt), 6000)
+        self.assertIn(u1, res['reply'])
+        self.assertIn(u2, res['reply'])
+
+        # 2) Round-0 total model failure STILL degrades cleanly to real excerpts + both citations!
+        fetched_urls.clear()
+        with mock.patch.object(self.agent, '_request_model', side_effect=ModelError('all models timed out', kind='provider_timeout')):
+            res_deg = self.agent.chat(f'{u1} {u2}', 'pa135-round0-fail')
+        self.assertIn('Alpha 文章', res_deg['reply'])
+        self.assertIn('Beta 文章', res_deg['reply'])
+        self.assertIn(u1, res_deg['reply'])
+        self.assertIn(u2, res_deg['reply'])
+
+        # 3) Opt-out ("不要联网", "只保存") & signed/credential URL -> ZERO prefetches!
+        for idx, msg in enumerate((
+            f'不要联网，先记住 {u1}',
+            f'只保存这个链接 {u1}',
+            '帮我读 https://signed.example.org/doc?token=secret123456',
+        )):
+            fetched_urls.clear()
+            with mock.patch.object(self.agent, '_request_model', return_value={'reply': '好的。', 'actions': []}):
+                self.agent.chat(msg, f'pa135-optout-{idx}')
+            self.assertEqual(fetched_urls, [], msg)
+
+    def test_pa135_slow_primary_reserves_budget_for_same_env_failover_peer(self):
+        from .harnesses import HarnessError
+
+        class _FakeHarnesses:
+            active = 'antigravity-cloud'
+            def active_snapshot(self):
+                return ('antigravity-cloud', 1)
+            def registry(self):
+                return {'antigravity-cloud': {}, 'deepseekharness-cloud': {}}
+            def __init__(self):
+                self.calls = []
+            def check(self, target, timeout=None):
+                self.calls.append(('check', target, timeout))
+                return {'ready': True}
+            def run(self, target, messages, timeout=None, priority=None):
+                self.calls.append(('run', target, timeout))
+                if target == 'antigravity-cloud':
+                    raise HarnessError('primary timeout', stage='worker', kind='worker_timeout')
+                return {'reply': '备用 DeepSeek 在预算内完成整理。', 'actions': []}
+            def commit_failover(self, expected_target, expected_version, peer):
+                return True
+
+        fh = _FakeHarnesses()
+        self.agent.harnesses = fh
+        res = self.agent.chat('测试慢主路切换', 'pa135-slow-primary')
+        self.assertIn('备用 DeepSeek', res['reply'])
+        # Primary was capped to reserve >= 28s (+ 3s commit), check <= 3s, peer got >= 25s!
+        run_primary = next(c for c in fh.calls if c[0] == 'run' and c[1] == 'antigravity-cloud')
+        chk_peer = next(c for c in fh.calls if c[0] == 'check' and c[1] == 'deepseekharness-cloud')
+        run_peer = next(c for c in fh.calls if c[0] == 'run' and c[1] == 'deepseekharness-cloud')
+        self.assertLessEqual(run_primary[2], 79.5)
+        self.assertLessEqual(chk_peer[2], 3.0)
+        self.assertGreaterEqual(run_peer[2], 25.0)
+
+    def test_pa135_url_intent_and_shared_timeout(self):
+        from .agent import _TurnWebSources
+
+        first = 'https://example.org/read?ref=parked'
+        second = 'https://example.net/second'
+        sources = _TurnWebSources()
+        self.assertEqual(self.agent._prefetch_explicit_urls(f'备忘 {first}', sources), ([], False))
+        self.agent.web.fetch.assert_not_called()
+
+        now = [100.0]
+        calls = []
+
+        def fetch(url, *, timeout, **kwargs):
+            calls.append((url, timeout))
+            now[0] += timeout
+            return {'status': 'ok', 'url': url, 'text': '新闻正文。' * 2800, 'truncated': False}
+
+        self.agent.web.fetch = fetch
+        with mock.patch('server.agent.time.monotonic', side_effect=lambda: now[0]):
+            results, _ = self.agent._prefetch_explicit_urls(f'价格多少？ {first} {second}', sources)
+        self.assertEqual(calls, [(first, 5.0), (second, 5.0)])
+        self.assertEqual(len(results), 2)
+        self.assertLessEqual(sum(len(item['page']['text']) for item in results), 6000)
+
+        self.agent.web.fetch = mock.Mock(return_value={
+            'status': 'ok', 'url': first, 'text': 'Partial article', 'truncated': True,
+        })
+        results, _ = self.agent._prefetch_explicit_urls(first, _TurnWebSources())
+        self.assertTrue(results[0]['page']['truncated'])
+        self.assertNotIn('完整送入全文', results[0]['page']['coverage_note'])
+
+        self.agent.web.fetch.reset_mock()
+        with mock.patch.object(self.agent, '_request_model', return_value={'reply': '收到', 'actions': []}):
+            self.agent.chat(first, 'pa135-forwarded', channel='wechat:bound-owner', standalone_text=False)
+        self.agent.web.fetch.assert_not_called()
+
+        from .agent import select_deep_read_excerpts
+        pages = [{'page': i, 'text': ('keyword' if i == 3 else 'page') + 'x' * 120} for i in range(1, 11)]
+        selected, truncated, coverage = select_deep_read_excerpts(
+            '', 'keyword', budget=800, pdf_pages=pages,
+            pdf_meta={'total_pages': 10, 'pages_parsed': 10, 'nonempty_pages': 10},
+        )
+        self.assertIn('keyword', selected)
+        self.assertTrue(truncated)
+        self.assertNotIn('全部已解析页面', coverage)
+
+    def test_pa135_late_round_and_sticky_relay_budget(self):
+        from .gemini_api_client import GeminiAPIClientError
+        from .harnesses import HarnessError
+
+        agy, ds = 'antigravity-cloud', 'deepseekharness-cloud'
+        now = [100.0]
+        self.agent._turn.deadline = now[0] + 110.0
+        self.agent.harnesses = router = mock.Mock()
+        router.active_snapshot.return_value = (agy, 1)
+        router.registry.return_value = {agy: {}, ds: {}}
+        self.agent.gemini_api = relay = mock.Mock()
+        relay.in_cooldown.return_value = 0
+
+        def consume(timeout):
+            self.assertGreater(timeout, 0)
+            now[0] += timeout
+
+        def relay_health(*, timeout):
+            consume(timeout)
+            return {'ready': True}
+
+        relay.health.side_effect = relay_health
+
+        def worker(target, messages, *, timeout):
+            consume(timeout)
+            if target == agy:
+                raise HarnessError('primary timed out', kind='worker_timeout')
+            self.assertGreaterEqual(timeout, 25.0)
+            return {'reply': 'ok'}
+
+        def relay_chat(messages, *, timeout):
+            consume(timeout)
+            raise GeminiAPIClientError('timeout', kind='provider_timeout')
+
+        router.check.side_effect = lambda target, *, timeout: consume(timeout)
+        relay.chat.side_effect = relay_chat
+        router.run.side_effect = worker
+        with mock.patch('server.agent.time.monotonic', side_effect=lambda: now[0]):
+            for sticky in (False, True):
+                now[0] = 100.0
+                router.run.reset_mock()
+                relay.chat.reset_mock()
+                self.agent._turn.pending_failover = None
+                self.agent._turn.relay_gemini_api = sticky
+                self.assertEqual(self.agent._request_model([]), {'reply': 'ok'})
+                self.assertEqual(relay.chat.call_count, 1)
+                targets = [call.args[0] for call in router.run.call_args_list]
+                self.assertEqual(targets, [ds] if sticky else [agy, ds])
+                self.assertLessEqual(now[0], self.agent._turn.deadline - 3.0)
+
+            now[0] = self.agent._turn.deadline - 2.0
+            router.run.reset_mock()
+            with self.assertRaises(ModelError):
+                self.agent._request_model([])
+            router.run.assert_not_called()
+            self.agent.harnesses = None
+            with mock.patch.object(self.agent, '_default_model_request') as default:
+                with self.assertRaises(ModelError):
+                    self.agent._request_model([])
+                default.assert_not_called()

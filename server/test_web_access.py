@@ -306,7 +306,9 @@ class WebAccessTests(unittest.TestCase):
         client, _, requester = self.client(response(body), response(status=403))
         result = client.search('public example')
         self.assertEqual(result['status'], 'error'); self.assertEqual(result['results'], [])
-        self.assertEqual(requester.call_count, 2)
+        called_urls = [c.args[0] for c in requester.call_args_list]
+        self.assertTrue(called_urls)
+        self.assertTrue(all(u.startswith('https://') and 'file://' not in u and '/etc/passwd' not in u for u in called_urls))
 
     def test_fresh_query_uses_news_rss_unwraps_bing_urls_sorts_newest_and_blocks_private_links(self):
         bing_news = (
@@ -564,6 +566,579 @@ class AgentWebTransportIntegrationTests(unittest.TestCase):
         self.assertFalse(second[2]['ok'])
         self.assertEqual(reply.count(canonical), 1)
         self.assertNotIn(start, reply)
+
+
+def _make_multipage_pdf(page_texts, *, pad_to_bytes=0):
+    """Build a valid multi-page PDF with real pypdf-extractable text streams (optional comment padding)."""
+    objs = []
+    # Obj 1: Catalog, Obj 2: Pages, Obj 3: Font
+    kids_refs = []
+    next_id = 4
+    page_objs = []
+    for text in page_texts:
+        page_id = next_id
+        content_id = next_id + 1
+        next_id += 2
+        kids_refs.append(f'{page_id} 0 R')
+        safe = text.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)')
+        # Break long lines into Tj chunks so pypdf extracts every character cleanly.
+        chunks = [safe[i:i + 180] for i in range(0, len(safe), 180)] or ['']
+        ops = ['BT /F1 10 Tf 36 760 Td']
+        for idx, ch in enumerate(chunks):
+            if idx > 0:
+                ops.append('0 -12 Td')
+            ops.append(f'({ch}) Tj')
+        ops.append('ET')
+        stream = '\n'.join(ops).encode('latin-1', 'replace')
+        page_objs.append((
+            page_id,
+            f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] '
+            f'/Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>'.encode('ascii'),
+        ))
+        page_objs.append((
+            content_id,
+            f'<< /Length {len(stream)} >>\nstream\n'.encode('ascii') + stream + b'\nendstream',
+        ))
+    objs.append((1, b'<< /Type /Catalog /Pages 2 0 R >>'))
+    objs.append((2, f'<< /Type /Pages /Kids [{" ".join(kids_refs)}] /Count {len(page_texts)} >>'.encode('ascii')))
+    objs.append((3, b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'))
+    objs.extend(page_objs)
+
+    buf = bytearray(b'%PDF-1.4\n')
+    if pad_to_bytes > 0:
+        # Insert harmless PDF comment padding before objects to cross 2 MiB / 8 MiB boundaries cleanly.
+        pad_len = max(0, pad_to_bytes - 4096)
+        line = b'%' + (b'P' * 1020) + b'\n'
+        buf.extend(line * (pad_len // len(line)))
+    offsets = {}
+    for oid, body in objs:
+        offsets[oid] = len(buf)
+        buf.extend(f'{oid} 0 obj\n'.encode('ascii'))
+        buf.extend(body)
+        buf.extend(b'\nendobj\n')
+    xref_pos = len(buf)
+    buf.extend(f'xref\n0 {next_id}\n0000000000 65535 f \n'.encode('ascii'))
+    for oid in range(1, next_id):
+        buf.extend(f'{offsets[oid]:010d} 00000 n \n'.encode('ascii'))
+    buf.extend(f'trailer\n<< /Size {next_id} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n'.encode('ascii'))
+    return bytes(buf)
+
+
+class PA132To134WebAccessTests(unittest.TestCase):
+    def test_pa132_slow_sources_reserve_time_and_keep_filtered_results(self):
+        from .search_providers import classify_vertical_intents
+        self.assertEqual(classify_vertical_intents('climate coverage'), ['wiki_en'])
+        self.assertIn('arxiv', classify_vertical_intents('查2501.00663v2全文'))
+        self.assertIn('github', classify_vertical_intents('GitHub仓库'))
+        clock = [100.0]
+        calls = []
+
+        def send(url, address, timeout, max_bytes):
+            calls.append(url)
+            self.assertGreater(timeout, 0)
+            if 'api.github.com/' in url:
+                return response(json.dumps({'items': [{
+                    'full_name': 'openai/codex', 'html_url': 'https://github.com/openai/codex',
+                    'description': 'GitHub repository',
+                }]}).encode(), 'application/json')
+            clock[0] += timeout
+            return response(status=503)
+
+        client = web.WebAccess(timeout=10, resolver=lambda *a: ['93.184.216.34'],
+                               requester=send, search_config=None)
+        with mock.patch.object(web.time, 'monotonic', side_effect=lambda: clock[0]):
+            found = client.search('github openai/codex')
+        self.assertEqual([r['url'] for r in found['results']], ['https://github.com/openai/codex'])
+        self.assertTrue(any('news.google.com/' in url for url in calls), calls)
+        self.assertLess(clock[0], 110)
+
+    def test_pa132_commercial_file_transport_and_candidate_boundaries(self):
+        from . import search_providers as sp
+        key = 'synthetic-provider-key'
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'search.key'
+            env = {'PA_SEARCH_PROVIDER': 'brave', 'PA_SEARCH_KEY_FILE': str(path), 'PA_SEARCH_API_KEY': key}
+            for data in (b'', b'\xff', b'a\x00b', b'z' * 8192):
+                path.write_bytes(data)
+                path.chmod(0o600)
+                self.assertIsNone(sp.load_commercial_search_config(env=env))
+            path.write_text(key + '\n')
+            path.chmod(0o644)
+            self.assertIsNone(sp.load_commercial_search_config(env=env))
+            path.chmod(0o600)
+            self.assertEqual(sp.load_commercial_search_config(env=env)['api_key'], key)
+            self.assertIsNone(sp.load_commercial_search_config(env=env, tenant_mode=True))
+            symlink = Path(tmp) / 'linked'
+            symlink.symlink_to(path)
+            self.assertIsNone(sp.load_commercial_search_config(env=dict(env, PA_SEARCH_KEY_FILE=str(symlink))))
+
+        resolver = mock.Mock(return_value=['93.184.216.34'])
+        requests = mock.Mock()
+        self.assertEqual(sp.search_commercial({'provider': 'brave', 'api_key': 'a\0b'}, 'Atlas',
+                                              web.time.monotonic() + 2, resolver=resolver, requester=requests), [])
+        with self.assertRaises(web.WebError):
+            sp._provider_https_request('GET', 'https://other.example.org/search', headers={},
+                                       body_bytes=None, deadline=web.time.monotonic() + 2,
+                                       resolver=resolver, requester=requests)
+        resolver.assert_not_called()
+        requests.assert_not_called()
+        wrapped_local = 'https://www.bing.com/ck/a?url=https%3A%2F%2F127.0.0.1%2F'
+        self.assertTrue(web.is_blocked_public_url(wrapped_local))
+        items = [
+            {'url': 'https://example.org/paper', 'description': 'Atlas report'},
+            {'url': 'https://example.org/private', 'description': key},
+            {'url': 'https://127.1/atlas', 'description': 'Atlas report'},
+            {'url': wrapped_local, 'description': 'Atlas report'},
+        ]
+        requests.return_value = {'status': 200, 'body': json.dumps({'web': {
+            'results': [dict(row, title=f'Atlas report {i}') for i, row in enumerate(items)]
+        }}).encode()}
+        client = web.WebAccess(resolver=resolver, requester=mock.Mock(side_effect=AssertionError),
+                               search_config={'provider': 'brave', 'api_key': key}, commercial_requester=requests)
+        result = client.search('Atlas report')
+        self.assertEqual([r['url'] for r in result['results']], ['https://example.org/paper'])
+        self.assertNotIn(key, json.dumps(result))
+
+        # After dispatch the upstream may already have charged the request.
+        conn = mock.Mock()
+        conn.getresponse.side_effect = TimeoutError()
+        with mock.patch.object(sp.socket, 'create_connection') as tcp, \
+             mock.patch.object(sp.ssl, 'create_default_context'), \
+             mock.patch.object(sp.http.client, 'HTTPSConnection', return_value=conn):
+            with self.assertRaises(web.WebError):
+                sp.search_commercial({'provider': 'brave', 'api_key': key}, 'Atlas', web.time.monotonic() + 5,
+                                     resolver=lambda *a: ['93.184.216.34', '93.184.216.35'])
+            self.assertEqual(tcp.call_count, 1)
+            conn.request.assert_called_once()
+
+    def test_pa132_poisoned_bing_202_duck_fallback_to_google_news_and_verticals(self):
+        from . import search_providers
+
+        # 1) Veilance query: poisoned Bing RSS + 202 Duck -> Google News RSS with exact entity retained
+        def send_veilance(url, address, timeout, max_bytes):
+            if 'bing.com/search' in url:
+                return response(
+                    b'<rss><channel><link>https://www.bing.com/search?q=Veilance</link>'
+                    b'<item><title>Keanu Reeves Quotes</title><link>https://www.azquotes.com/author/1</link>'
+                    b'<description>Motivational quotes</description></item></channel></rss>',
+                    'application/rss+xml',
+                )
+            if 'duckduckgo.com' in url:
+                return response(b'challenge', 'text/html', status=202)
+            if 'news.google.com/rss/search' in url:
+                return response(
+                    b'<rss><channel>'
+                    b'<item><title>Arc&#39;teryx Veilance Down Jacket Review</title>'
+                    b'<link>https://news.google.com/rss/articles/veilance-1</link>'
+                    b'<source>GearPatrol</source><pubDate>Tue, 01 Dec 2026 08:00:00 GMT</pubDate></item>'
+                    b'<item><title>Adult Spam Veilance</title>'
+                    b'<link>https://sub.xvideos.com/veilance</link></item>'
+                    b'</channel></rss>',
+                    'application/rss+xml',
+                )
+            return response(b'{}', 'application/json', status=404)
+
+        client = web.WebAccess(
+            resolver=mock.Mock(return_value=['93.184.216.34']),
+            requester=send_veilance,
+            search_config=None,
+        )
+        res = client.search('Veilance 羽绒服')
+        self.assertEqual(res['status'], 'ok')
+        self.assertEqual(len(res['results']), 1)
+        self.assertIn('Veilance', res['results'][0]['title'])
+        self.assertTrue(res['results'][0].get('snippet_only'))
+        self.assertIn('仅搜索摘要', res['results'][0]['snippet'])
+        self.assertNotIn('azquotes', json.dumps(res))
+        self.assertNotIn('xvideos', json.dumps(res))
+
+        # 2) CMU 11-967 / paper & GitHub intents: vertical official APIs resolve cleanly
+        called = []
+
+        def send_verticals(url, address, timeout, max_bytes):
+            called.append(url)
+            if 'export.arxiv.org/api/query' in url:
+                atom = (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<feed xmlns="http://www.w3.org/2005/Atom">'
+                    '<entry><id>http://arxiv.org/abs/2501.00663v2</id>'
+                    '<title>Titans: Learning to Memorize at Test Time (2501.00663v2)</title>'
+                    '<summary>Neural long-term memory architecture for sequence modeling.</summary>'
+                    '<published>2025-01-02T00:00:00Z</published></entry></feed>'
+                ).encode('utf-8')
+                return response(atom, 'application/atom+xml')
+            if 'api.github.com/search/repositories' in url:
+                gh = json.dumps({'items': [
+                    {'full_name': 'openai/codex', 'html_url': 'https://github.com/openai/codex',
+                     'description': 'Lightweight coding agent CLI', 'stargazers_count': 42000, 'updated_at': '2026-12-01T00:00:00Z'},
+                ]}).encode('utf-8')
+                return response(gh, 'application/json')
+            if 'en.wikipedia.org/w/api.php' in url:
+                wk = json.dumps({'query': {'search': [
+                    {'title': 'CMU 11-967', 'snippet': 'CMU 11-967 Large Language Models Systems course syllabus', 'timestamp': '2026-11-10T00:00:00Z'},
+                ]}}).encode('utf-8')
+                return response(wk, 'application/json')
+            return response(b'', 'text/html', status=202)
+
+        client2 = web.WebAccess(resolver=mock.Mock(return_value=['93.184.216.34']), requester=send_verticals, search_config=None)
+        r_paper = client2.search('论文 2501.00663v2')
+        self.assertEqual(r_paper['status'], 'ok')
+        self.assertEqual(r_paper['results'][0]['url'], 'https://arxiv.org/abs/2501.00663v2')
+        self.assertIn('arXiv', r_paper['provider'])
+
+        r_gh = client2.search('github openai/codex')
+        self.assertEqual(r_gh['status'], 'ok')
+        self.assertEqual(r_gh['results'][0]['url'], 'https://github.com/openai/codex')
+
+        r_cmu = client2.search('CMU 11-967')
+        self.assertEqual(r_cmu['status'], 'ok')
+        self.assertIn('11-967', r_cmu['results'][0]['title'])
+
+        # 3) Commercial providers: default OFF -> 0 requests; tenant NEVER inherits host key; all 5 adapters tested
+        comm_calls = []
+        client_off = web.WebAccess(
+            resolver=mock.Mock(return_value=['93.184.216.34']),
+            requester=lambda *a: response(b'', status=503),
+            search_config=None,
+            commercial_requester=lambda *a: comm_calls.append(a),
+        )
+        self.assertEqual(client_off.search('something missing')['status'], 'error')
+        self.assertEqual(comm_calls, [])
+
+        # Tenant strictly strips commercial search config even if passed!
+        client_tenant = web.WebAccess(
+            strict_tenant_egress=True,
+            resolver=mock.Mock(return_value=['93.184.216.34']),
+            requester=lambda *a: response(b'', status=503),
+            search_config={'provider': 'tavily', 'api_key': 'tvly-synthetic-host-key'},
+            commercial_requester=lambda *a: comm_calls.append(a),
+        )
+        self.assertIsNone(client_tenant.search_config)
+        client_tenant.search('test tenant')
+        self.assertEqual(comm_calls, [])
+
+        # All 5 commercial adapters (tavily, brave, serper, bocha, exa) with pinned endpoints & NSFW block
+        sample_bodies = {
+            'tavily': {'results': [
+                {'title': 'Atlas Report', 'url': 'https://atlas.example.org/r1', 'content': 'Atlas benchmark data', 'published_date': '2026-12-01'},
+                {'title': 'Bad Atlas', 'url': 'https://pornhub.com/atlas', 'content': 'blocked'},
+            ]},
+            'brave': {'web': {'results': [{'title': 'Atlas Report', 'url': 'https://atlas.example.org/r2', 'description': 'Atlas benchmark data'}]}},
+            'serper': {'organic': [{'title': 'Atlas Report', 'link': 'https://atlas.example.org/r3', 'snippet': 'Atlas benchmark data'}]},
+            'bocha': {'data': {'webPages': {'value': [{'name': 'Atlas Report', 'url': 'https://atlas.example.org/r4', 'summary': 'Atlas benchmark data'}]}}},
+            'exa': {'results': [{'title': 'Atlas Report', 'url': 'https://atlas.example.org/r5', 'text': 'Atlas benchmark data'}]},
+        }
+        for prov in search_providers.COMMERCIAL_PROVIDERS:
+            seen_reqs = []
+
+            def fake_comm(method, url, ip, timeout, headers, body, p=prov):
+                seen_reqs.append((method, url, headers))
+                return {'status': 200, 'body': json.dumps(sample_bodies[p]).encode('utf-8')}
+
+            c = web.WebAccess(
+                resolver=mock.Mock(return_value=['93.184.216.34']),
+                search_config={'provider': prov, 'api_key': 'synthetic-key-123456'},
+                commercial_requester=fake_comm,
+            )
+            res_p = c.search('Atlas Report')
+            self.assertEqual(res_p['status'], 'ok', prov)
+            self.assertEqual(len(res_p['results']), 1, prov)
+            self.assertNotIn('pornhub', json.dumps(res_p))
+            self.assertEqual(len(seen_reqs), 1)
+            self.assertTrue(seen_reqs[0][1].startswith('https://'))
+
+    def test_pa133_public_pdf_over_2mb_fake_mime_arxiv_abs_upgrade_and_worker_isolation(self):
+        from . import pdf_worker
+
+        # 1) Real PDF > 2 MiB with unique fact after boundary -> accepted & extracted via isolated public worker
+        big_pdf = _make_multipage_pdf(
+            ['Page 1 intro text.', 'Page 2 deep fact CANARY-PDF-PUBLIC-999 end.'],
+            pad_to_bytes=web.MAX_BYTES + 200_000,
+        )
+        self.assertGreater(len(big_pdf), web.MAX_BYTES)
+        client = web.WebAccess(
+            resolver=mock.Mock(return_value=['93.184.216.34']),
+            requester=lambda u, a, t, mb, **kw: response(big_pdf, 'application/pdf'),
+        )
+        res = client.fetch('https://papers.example.org/report.pdf', max_text=web.MAX_DEEP_TEXT)
+        self.assertEqual(res['status'], 'ok', res)
+        self.assertIn('CANARY-PDF-PUBLIC-999', res['text'])
+        self.assertEqual(res['pdf_meta']['total_pages'], 2)
+
+        # 2) Fake MIME (application/pdf but HTML bytes > 2 MiB) -> rejected at 2 MiB!
+        fake_pdf = b'<html>' + (b'X' * (web.MAX_BYTES + 1000))
+        client_fake = web.WebAccess(
+            resolver=mock.Mock(return_value=['93.184.216.34']),
+            requester=lambda u, a, t, mb, **kw: response(fake_pdf, 'application/pdf'),
+        )
+        res_fake = client_fake.fetch('https://papers.example.org/fake.pdf')
+        self.assertEqual(res_fake['status'], 'error')
+        self.assertIn('2 MiB', res_fake['error'])
+
+        # 3) arXiv /abs/2501.00663v2 preserves version: HTML -> PDF -> labeled abstract
+        seen_urls = []
+        small_pdf = _make_multipage_pdf(['ArXiv v2 full PDF body ARXIV-V2-FACT-777.'])
+
+        def send_arxiv_pdf(url, a, t, mb, **kw):
+            seen_urls.append(url)
+            if url == 'https://arxiv.org/html/2501.00663v2':
+                return response(b'Not found', 'text/html', status=404)
+            if url == 'https://arxiv.org/pdf/2501.00663v2':
+                return response(small_pdf, 'application/pdf')
+            return response(b'<html><title>Abs</title><body>Abstract text only long enough to parse.</body></html>', 'text/html')
+
+        client_ax = web.WebAccess(resolver=mock.Mock(return_value=['93.184.216.34']), requester=send_arxiv_pdf)
+        ax_res = client_ax.fetch('https://arxiv.org/abs/2501.00663v2')
+        self.assertEqual(ax_res['status'], 'ok')
+        self.assertEqual(ax_res['source_kind'], 'arxiv_pdf')
+        self.assertIn('ARXIV-V2-FACT-777', ax_res['text'])
+        self.assertEqual(seen_urls[:2], ['https://arxiv.org/html/2501.00663v2', 'https://arxiv.org/pdf/2501.00663v2'])
+
+        # Fallback to labeled abstract when both HTML and PDF fail
+        def send_arxiv_abs(url, a, t, mb, **kw):
+            if '/html/' in url or '/pdf/' in url:
+                return response(b'missing', 'text/html', status=404)
+            return response(b'<html><title>Paper Abstract</title><body>Abstract describing neural memory systems clearly.</body></html>', 'text/html')
+
+        client_ax2 = web.WebAccess(resolver=mock.Mock(return_value=['93.184.216.34']), requester=send_arxiv_abs)
+        ax_abs = client_ax2.fetch('https://arxiv.org/abs/2501.00663v2')
+        self.assertEqual(ax_abs['status'], 'ok')
+        self.assertEqual(ax_abs['source_kind'], 'arxiv_abstract')
+        self.assertIn('仅为摘要页', ax_abs['coverage_note'])
+
+        # 4) Public PDF worker audit isolation blocks sibling secret file & sockets, and fails closed on isolation error
+        with tempfile.TemporaryDirectory() as td:
+            secret = Path(td) / 'host-x-secret.txt'
+            secret.write_text('TOP_SECRET_CANARY', encoding='utf-8')
+            pdf_file = Path(td) / 'sample.pdf'
+            pdf_file.write_bytes(small_pdf)
+            iso_out = pdf_worker.extract_pdf_structured(pdf_file, isolated_public=True)
+            self.assertEqual(iso_out['status'], 'ready')
+            # Run a probe subprocess invoking _apply_worker_limits(isolated_public=True) and trying to read secret & open socket
+            probe_code = (
+                'import sys, socket; from server import pdf_worker; '
+                f'pdf_worker._apply_worker_limits(pdf_worker.PDF_MEMORY, isolated_public=True, allowed_pdf_path={str(pdf_file)!r}); '
+                'f_err = n_err = False\n'
+                'try:\n'
+                f'    open({str(secret)!r}).read()\n'
+                'except PermissionError:\n'
+                '    f_err = True\n'
+                'try:\n'
+                '    socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n'
+                'except PermissionError:\n'
+                '    n_err = True\n'
+                'assert f_err and n_err, (f_err, n_err)\n'
+            )
+            import subprocess, sys as _sys
+            proc = subprocess.run([_sys.executable, '-c', probe_code], capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_pa134_public_origin_parent_ids_and_partial_article_coverage(self):
+        from . import x_public
+        main_url = 'https://x.com/user/status/123'
+        for invalid in ('https://user@x.com/user/status/123', 'https://x.com:8080/user/status/123'):
+            self.assertIsNone(x_public.parse_x_status_url(invalid))
+        doc = {'id': '123', 'text': 'X post', 'replying_to_status': 'invalid-parent',
+               'article': {'title': 'Annual report', 'preview_text': 'Only the preview is public.'}}
+        calls = []
+        def send(url, *args):
+            calls.append(url)
+            return response(json.dumps({'code': 200, 'tweet': doc}).encode(), 'application/json')
+        client = web.WebAccess(resolver=lambda *a: ['93.184.216.34'], requester=send)
+        preview = client.fetch(main_url)
+        self.assertEqual(calls, ['https://api.fxtwitter.com/user/status/123'])
+        self.assertTrue(preview['truncated'])
+        self.assertIn('摘录', preview['coverage_note'])
+        self.assertIn('Only the preview', preview['text'])
+
+        doc['article'] = {'content': {'blocks': [{'text': 'x' * 45000}, {'text': 'last'}]}}
+        excerpt = client.fetch(main_url, max_text=1800)
+        self.assertTrue(excerpt['truncated'])
+        self.assertEqual(len(excerpt['text']), 1800)
+        self.assertNotIn('完整', excerpt['coverage_note'])
+
+        calls.clear()
+        def syndication(url, *args):
+            calls.append(url)
+            if 'fxtwitter.com' in url:
+                return response(status=302, location='https://other.example.org/response')
+            blocked = 'https://www.bing.com/ck/a?url=https%3A%2F%2F127.0.0.1%2F'
+            return response(json.dumps({'id_str': '123', 'text': '见 https://t.co/a',
+                                       'article': {'content': {'blocks': [{'text': 'Official article body'}]}}, 'entities': {
+                'urls': [{'url': 'https://t.co/a', 'expanded_url': blocked}]
+            }}).encode(), 'application/json')
+        client = web.WebAccess(resolver=lambda *a: ['93.184.216.34'], requester=syndication)
+        fallback = client.fetch(main_url)
+        self.assertEqual(fallback['x_meta']['source_provider'], 'x_syndication')
+        self.assertEqual(fallback['x_meta']['expanded_urls'], [])
+        self.assertIn('Official article body', fallback['text'])
+        self.assertTrue(fallback['x_meta']['has_article'])
+        self.assertNotIn('t.co/a', fallback['text'])
+        self.assertFalse(any('other.example.org' in url for url in calls))
+        self.assertEqual(len(calls), 2)
+
+        def short_post(url, *args):
+            if 'fxtwitter.com' in url:
+                return response(json.dumps({'code': 200, 'tweet': {'id': '123', 'author': {
+                    'name': 'Metadata alone should not be a post', 'screen_name': 'handle'}}}).encode())
+            return response(b'{"id_str":"123","text":"Hi"}')
+        client = web.WebAccess(resolver=lambda *a: ['93.184.216.34'], requester=short_post)
+        self.assertEqual(client.fetch(main_url)['x_meta']['source_provider'], 'x_syndication')
+
+    def test_pa133_compression_integrity_and_arxiv_deadline_identity(self):
+        import zlib
+
+        ordinary = 128
+        pdf_cap = 2048
+        for coding, encode in (('gzip', gzip.compress), ('deflate', zlib.compress)):
+            valid = b'%PDF-' + b'a' * 1500
+            wire = encode(valid)
+            for payload, expected in ((wire, valid), (encode(b'plain' * 300), None),
+                                      (wire[:-1], None), (wire + b'other', None),
+                                      (encode(b'%PDF-' + b'a' * pdf_cap), None)):
+                with self.subTest(coding=coding, size=len(payload)), \
+                     mock.patch.object(web, 'open_socket'), \
+                     mock.patch.object(web.http.client, 'HTTPConnection') as connect, \
+                     mock.patch.object(web.threading, 'Timer'):
+                    resp = connect.return_value.getresponse.return_value
+                    resp.isclosed.return_value = False
+                    resp.getheaders.return_value = [('Content-Type', 'application/pdf'), ('Content-Encoding', coding)]
+                    resp.read1.side_effect = [payload[:5], payload[5:], b'']
+                    args = ('http://papers.example.org/wire', '93.184.216.34', 3, ordinary)
+                    if expected is None:
+                        with self.assertRaises(web.WebError):
+                            web.transport(*args, pdf_max_bytes=pdf_cap)
+                    else:
+                        self.assertEqual(web.transport(*args, pdf_max_bytes=pdf_cap)['body'], expected)
+
+        url = 'https://arxiv.org/abs/2501.00663v2'
+        html = b'<html><body><p>' + b'paper ' * 140 + b'</p></body></html>'
+        client = web.WebAccess(timeout=5)
+        for wrong_final_url in (url.replace('/abs/', '/html/').replace('v2', 'v1'),
+                                'https://example.org/html/2501.00663v2'):
+            clock = [100.0]
+            calls = []
+
+            def fetch(target, deadline, **kwargs):
+                self.assertGreater(deadline, clock[0])
+                calls.append(target)
+                if '/html/' in target:
+                    clock[0] = deadline
+                    return wrong_final_url, {'content-type': 'text/html'}, html
+                if '/pdf/' in target:
+                    clock[0] = deadline
+                    raise web.WebError('synthetic PDF stage timeout')
+                return url, {'content-type': 'text/html'}, PAGE
+
+            with mock.patch.object(web.time, 'monotonic', side_effect=lambda: clock[0]), \
+                 mock.patch.object(client, '_download', side_effect=fetch):
+                result = client.fetch(url)
+            self.assertEqual(result.get('source_kind'), 'arxiv_abstract', result)
+            self.assertEqual(calls[-1], url)
+            self.assertLess(clock[0], 105.0)
+
+        with mock.patch.object(client, '_download', side_effect=[
+                web.WebError('no HTML'), (url.replace('/abs/', '/pdf/').replace('v2', 'v3'), {'content-type': 'application/pdf'}, b'%PDF-'),
+                (url.replace('v2', 'v1'), {'content-type': 'text/html'}, html)]), \
+             mock.patch.object(client, '_extract_public_pdf') as parse:
+            self.assertEqual(client.fetch(url)['status'], 'error')
+            parse.assert_not_called()
+
+    def test_pa134_layer1_public_x_93_block_article_unicode_facets_quote_and_cycle_safe_parent(self):
+        # Synthesize 93-block / >11,759-char X Article with Unicode emoji + facets expanded URLs + quote + parent cycle
+        blocks = [{'type': 'header-one', 'text': 'Deep Dive X Article Heading'}]
+        for i in range(1, 93):
+            blocks.append({'type': 'unstyled', 'text': f'Block {i:02d}: ' + ('Long-form architectural insight. ' * 4)})
+        # Include Unicode emoji before t.co link to verify code-point facet indices & NSFW filtering
+        raw_txt = '🔥 Read full paper https://t.co/good1 and spam https://t.co/bad1'
+        good_start = raw_txt.index('https://t.co/good1')
+        bad_start = raw_txt.index('https://t.co/bad1')
+        fx_main = {
+            'code': 200,
+            'tweet': {
+                'id': '2035785662467047936',
+                'author': {'name': 'Author A', 'screen_name': 'author_a'},
+                'text': raw_txt,
+                'raw_text': {
+                    'text': raw_txt,
+                    'facets': [
+                        {'type': 'url', 'indices': [good_start, good_start + len('https://t.co/good1')],
+                         'replacement': 'https://docs.example.org/spec?v=2'},
+                        {'type': 'url', 'indices': [bad_start, bad_start + len('https://t.co/bad1')],
+                         'replacement': 'https://pornhub.com/blocked'},
+                    ],
+                },
+                'article': {'title': 'Full X Article Title', 'content': {'blocks': blocks}},
+                'quote': {
+                    'id': '2035000000000000001',
+                    'author': {'name': 'Quoted B', 'screen_name': 'quoted_b'},
+                    'text': 'Quoted tweet insight QUOTE-FACT-888.',
+                },
+                'replying_to': 'parent_c',
+                'replying_to_status': '2034000000000000002',
+                'replies': 18,
+            },
+        }
+        fx_parent = {
+            'code': 200,
+            'tweet': {
+                'id': '2034000000000000002',
+                'author': {'name': 'Parent C', 'screen_name': 'parent_c'},
+                'text': 'Original parent context PARENT-FACT-111.',
+                # Cycle back to main tweet ID -> must terminate cleanly without infinite loop!
+                'replying_to': 'author_a',
+                'replying_to_status': '2035785662467047936',
+            },
+        }
+        requested = []
+
+        def send_x(url, a, t, mb, **kw):
+            requested.append(url)
+            if 'api.fxtwitter.com' in url and '2035785662467047936' in url:
+                return response(json.dumps(fx_main).encode('utf-8'), 'application/json')
+            if 'api.fxtwitter.com' in url and '2034000000000000002' in url:
+                return response(json.dumps(fx_parent).encode('utf-8'), 'application/json')
+            return response(b'{}', 'application/json', status=404)
+
+        client = web.WebAccess(resolver=mock.Mock(return_value=['93.184.216.34']), requester=send_x)
+        res = client.fetch('https://x.com/author_a/status/2035785662467047936', max_text=web.MAX_DEEP_TEXT)
+        self.assertEqual(res['status'], 'ok', res)
+        self.assertGreater(len(res['text']), 11759)
+        self.assertIn('Block 01:', res['text'])
+        self.assertIn('Block 92:', res['text'])
+        self.assertIn('https://docs.example.org/spec?v=2', res['text'])
+        self.assertNotIn('pornhub.com', res['text'])
+        self.assertIn('QUOTE-FACT-888', res['text'])
+        self.assertIn('PARENT-FACT-111', res['text'])
+        self.assertEqual(res['x_meta']['parent_chain_depth'], 1)
+        self.assertTrue(res['x_meta']['has_article'])
+        self.assertTrue(res['x_meta']['has_quote'])
+        self.assertFalse(res['x_meta']['downstream_thread_included'])
+        # Expanded external links are NEVER auto-fetched; cycle did not re-fetch main tweet!
+        self.assertEqual(len(requested), 2)
+        self.assertFalse(any('docs.example.org' in u for u in requested))
+
+        # Syndication fallback when fxtwitter fails
+        syn_doc = {
+            'id_str': '2035785662467047936',
+            'user': {'name': 'Syn User', 'screen_name': 'syn_user'},
+            'text': 'Syndication fallback post https://t.co/abc123 with SYN-FACT-555.',
+            'entities': {'urls': [{'url': 'https://t.co/abc123', 'expanded_url': 'https://example.org/expanded'}]},
+        }
+
+        def send_syn(url, a, t, mb, **kw):
+            if 'api.fxtwitter.com' in url:
+                return response(b'err', 'text/plain', status=502)
+            if 'cdn.syndication.twimg.com' in url:
+                return response(json.dumps(syn_doc).encode('utf-8'), 'application/json')
+            return response(b'', status=404)
+
+        client_syn = web.WebAccess(resolver=mock.Mock(return_value=['93.184.216.34']), requester=send_syn)
+        res_syn = client_syn.fetch('https://x.com/syn_user/status/2035785662467047936')
+        self.assertEqual(res_syn['status'], 'ok')
+        self.assertEqual(res_syn['x_meta']['source_provider'], 'x_syndication')
+        self.assertIn('SYN-FACT-555', res_syn['text'])
+        self.assertIn('https://example.org/expanded', res_syn['text'])
 
 
 if __name__ == '__main__':

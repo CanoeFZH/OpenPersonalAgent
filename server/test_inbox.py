@@ -491,5 +491,208 @@ class FileQuickReceiptTests(unittest.TestCase):
         self.model.assert_called_once()
 
 
+class PA133PdfPageIndexAndLimitsTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.app = Application(self.temp.name, demo=True)
+        self.server = Server(('127.0.0.1', 0), self.app)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.app.close()
+        self.temp.cleanup()
+
+    @staticmethod
+    def _make_pdf(page_texts, *, pad_to_bytes=0):
+        from .test_web_access import _make_multipage_pdf
+        return _make_multipage_pdf(page_texts, pad_to_bytes=pad_to_bytes)
+
+    @unittest.skipUnless(HAS_PDF, 'pypdf optional dependency is not installed')
+    def test_pa133_pdf_16mb_limit_nonpdf_8mb_limit_and_115_page_index_rebuild(self):
+        # 1) 9 MiB valid PDF succeeds (<= 16 MiB); 9 MiB non-PDF (.txt) & fake .pdf still rejected at 8 MiB!
+        big_pdf = self._make_pdf(['Opening page.', 'Ending page BIG-PDF-9MB-OK.'], pad_to_bytes=9 * 1024 * 1024)
+        self.assertGreater(len(big_pdf), 8 * 1024 * 1024)
+        res_ok = self.app.inbox.upload({
+            'request_id': 'pdf-9mb-ok', 'source': 'manual',
+            'file': {'name': 'large.pdf', 'content_type': 'application/pdf',
+                     'data_base64': base64.b64encode(big_pdf).decode('ascii')},
+        })
+        self.assertEqual(res_ok['entry']['parse_status'], 'ready')
+        self.assertIn('BIG-PDF-9MB-OK', res_ok['entry']['extracted_text'])
+        mime_only = self.app.inbox.upload({
+            'request_id': 'pdf-by-mime', 'source': 'manual',
+            'file': {'name': 'extensionless', 'content_type': 'application/pdf',
+                     'data_base64': base64.b64encode(self._make_pdf(['MIME dispatch'])).decode('ascii')},
+        })['entry']
+        self.assertEqual(mime_only['filename'], 'extensionless')
+        self.assertIn('MIME dispatch', mime_only['extracted_text'])
+        with self.app.store.transaction():
+            self.app.store.db.execute('DELETE FROM inbox_pdf_pages WHERE entry_id=?', (mime_only['id'],))
+        self.assertEqual(self.app.inbox.get_pdf_index(mime_only['id'], rebuild_if_missing=False), (None, []))
+        self.assertEqual(self.app.inbox.get_pdf_index(mime_only['id'])[1][0]['text'], 'MIME dispatch')
+
+        # Ordinary non-PDF file > 8 MiB STILL rejected (preserves PA-013 negative test!)
+        with self.assertRaises(OverflowError):
+            self.app.inbox.upload({
+                'request_id': 'txt-9mb-fail', 'source': 'manual',
+                'file': {'name': 'big.txt', 'content_type': 'text/plain',
+                         'data_base64': base64.b64encode(b'A' * (8 * 1024 * 1024 + 10)).decode('ascii')},
+            })
+        # Fake .pdf (> 8 MiB without %PDF- magic header) rejected!
+        with self.assertRaises(OverflowError):
+            self.app.inbox.upload({
+                'request_id': 'fake-pdf-9mb-fail', 'source': 'manual',
+                'file': {'name': 'fake.pdf', 'content_type': 'application/pdf',
+                         'data_base64': base64.b64encode(b'NOTAPDF' * (1300000)).decode('ascii')},
+            })
+        # > 16 MiB PDF rejected!
+        with self.assertRaises(OverflowError):
+            self.app.inbox.upload({
+                'request_id': 'pdf-17mb-fail', 'source': 'manual',
+                'file': {'name': 'huge.pdf', 'content_type': 'application/pdf',
+                         'data_base64': base64.b64encode(b'%PDF-1.4\n' + b'0' * (16 * 1024 * 1024 + 64)).decode('ascii')},
+            })
+
+        # 2) 115-page PDF (>100 pages & >40,000 chars) with unique fact on page 108 and page 115!
+        pages = []
+        for i in range(1, 116):
+            body = f'Page {i:03d} narrative content ' + ('section text ' * 32)
+            if i == 108:
+                body += ' LATE-FACT-PAGE-108-CANARY'
+            if i == 115:
+                body += ' FINAL-CONCLUSION-PAGE-115-CANARY'
+            pages.append(body)
+        long_pdf = self._make_pdf(pages)
+        up = self.app.inbox.upload({
+            'request_id': 'pdf-115-pages', 'source': 'manual',
+            'file': {'name': 'thesis_115.pdf', 'content_type': 'application/pdf',
+                     'data_base64': base64.b64encode(long_pdf).decode('ascii')},
+        })
+        entry = up['entry']
+        self.assertEqual(entry['parse_status'], 'ready')
+        # Legacy 15-column inbox_entries preview stays <= 40,000 chars!
+        self.assertLessEqual(len(entry['extracted_text']), 40000)
+        # Separate page index holds ALL 115 pages!
+        self.assertEqual(entry['pdf_coverage']['total_pages'], 115)
+        self.assertEqual(entry['pdf_coverage']['pages_parsed'], 115)
+        meta, idx_pages = self.app.inbox.get_pdf_index(entry['id'], rebuild_if_missing=False)
+        self.assertEqual(meta['pages_parsed'], 115)
+        self.assertIn('LATE-FACT-PAGE-108-CANARY', idx_pages[107]['text'])
+        self.assertIn('FINAL-CONCLUSION-PAGE-115-CANARY', idx_pages[114]['text'])
+
+        # 3) Legacy entry compatibility: drop index rows -> on-demand rebuild from preserved original restores all 115 pages!
+        with self.app.store.transaction():
+            self.app.store.db.execute('DELETE FROM inbox_pdf_pages WHERE entry_id=?', (entry['id'],))
+            self.app.store.db.execute('DELETE FROM inbox_pdf_meta WHERE entry_id=?', (entry['id'],))
+        rebuilt_meta, rebuilt_pages = self.app.inbox.get_pdf_index(entry['id'], rebuild_if_missing=True)
+        self.assertEqual(rebuilt_meta['pages_parsed'], 115)
+        self.assertIn('LATE-FACT-PAGE-108-CANARY', rebuilt_pages[107]['text'])
+
+        # 4) Manual analyze samples head + middle + tail pages and reports coverage (including Page 115 conclusion!)
+        self.app.agent.base = 'https://example.invalid/v1'
+        self.app.agent.model = 'stub'
+        self.app.agent.key = 'sk-stub'
+        self.app.agent.mode = 'model'
+        captured_docs = []
+
+        def fake_model(msgs, **kw):
+            captured_docs.append(json.loads(msgs[-1]['content'])['untrusted_document'])
+            return {'summary': '已总结首中尾核心结论。', 'suggested_tasks': []}
+
+        with mock.patch.object(self.app.agent, '_request_model', side_effect=fake_model):
+            analyzed = self.app.inbox.analyze(entry['id'])['entry']
+        self.assertEqual(len(captured_docs), 1)
+        self.assertIn('FINAL-CONCLUSION-PAGE-115-CANARY', captured_docs[0]['text'])
+        self.assertIn('分析范围说明', analyzed['summary'])
+
+    @unittest.skipUnless(HAS_PDF, 'pypdf optional dependency is not installed')
+    def test_pa133_sparse_pdf_warning_and_low_memory_headroom_preserves_original(self):
+        from . import pdf_worker
+
+        # Sparse / mostly-scanned PDF triggers OCR warning while keeping readable text
+        sparse_pdf = self._make_pdf(['Cover only', '', '', '', ''])
+        with mock.patch.object(pdf_worker, 'extract_pdf_structured', wraps=pdf_worker.extract_pdf_structured) as parse:
+            up = self.app.inbox.upload({
+                'request_id': 'pdf-sparse-ocr', 'source': 'manual',
+                'file': {'name': 'slides_scan.pdf', 'content_type': 'application/pdf',
+                         'data_base64': base64.b64encode(sparse_pdf).decode('ascii')},
+            })
+        self.assertIs(parse.call_args.kwargs['isolated_public'], True)
+        self.assertEqual(up['entry']['parse_status'], 'ready')
+        self.assertIn('OCR', up['entry']['parse_message'])
+
+        # Low container memory headroom in tenant mode preserves original file and reports honest reason
+        with mock.patch.object(self.app, 'tenant_mode', True), \
+             mock.patch.object(pdf_worker, '_available_mem_bytes', return_value=8 * 1024 * 1024):
+            up_low = self.app.inbox.upload({
+                'request_id': 'pdf-low-ram', 'source': 'manual',
+                'file': {'name': 'heavy.pdf', 'content_type': 'application/pdf',
+                         'data_base64': base64.b64encode(sparse_pdf).decode('ascii')},
+            })
+        self.assertEqual(up_low['entry']['parse_status'], 'error')
+        self.assertIn('内存不足', up_low['entry']['parse_message'])
+
+
+class PdfWorkerBoundaryTests(unittest.TestCase):
+    def test_pa133_worker_policy_and_stream_limits(self):
+        import ctypes
+        import struct
+        from . import pdf_worker as pw
+
+        with tempfile.TemporaryDirectory() as td:
+            sample = Path(td, 'sample.pdf')
+            sample.write_bytes(pdf('Bounded PDF text'))
+            roots = pw._collect_allowed_read_roots(sample)
+            self.assertIn(os.path.realpath(sample), roots)
+            self.assertNotIn(os.path.realpath(td), roots)
+            with mock.patch.object(pw.sys, 'addaudithook') as register:
+                pw._install_public_audit_hook(roots)
+            hook = register.call_args.args[0]
+            hook('open', (str(sample), 'r', os.O_RDONLY))
+            for path, mode, flags in [(str(sample), None, f) for f in (
+                    os.O_WRONLY, os.O_RDWR, os.O_CREAT, os.O_TRUNC, os.O_APPEND)] + [
+                    (str(sample), 'r+', os.O_RDWR), (4, 'r', os.O_RDONLY),
+                    ('sample.pdf', None, os.O_RDONLY), (str(Path(td, 'sibling')), 'r', os.O_RDONLY)]:
+                with self.subTest(path=path, mode=mode, flags=flags), self.assertRaises(PermissionError):
+                    hook('open', (path, mode, flags))
+
+            for abi, reject_rule in ((1, False), (4, False), (4, True)):
+                with self.subTest(abi=abi, reject_rule=reject_rule):
+                    libc = mock.Mock()
+                    libc.syscall.side_effect = [abi, 9, -1] if reject_rule else [abi, 9, 0, 0]
+                    with mock.patch.object(ctypes, 'CDLL', return_value=libc), \
+                         mock.patch('platform.machine', return_value='aarch64'), \
+                         mock.patch.object(os, 'open', return_value=10), mock.patch.object(os, 'close') as close:
+                        self.assertEqual(pw._apply_linux_landlock([str(sample)]), not reject_rule)
+                    args = libc.syscall.call_args_list[1].args
+                    expected = struct.pack('<Q', 0x1fff) if abi == 1 else struct.pack('<QQ', 0x7fff, 3)
+                    self.assertEqual(bytes(args[1]), expected)
+                    self.assertEqual(bytes(libc.syscall.call_args_list[2].args[3]), struct.pack('<Qi', 4, 10))
+                    self.assertEqual(close.call_args_list, [mock.call(10), mock.call(9)])
+
+            with mock.patch.object(pw, 'MAX_WORKER_STDOUT_BYTES', 32):
+                capped = pw.extract_pdf_structured(sample)
+            self.assertIn('输出超出', capped['message'])
+            self.assertEqual(pw.extract_pdf_structured(sample)['status'], 'ready')
+            with mock.patch.object(pw, '_available_mem_bytes', return_value=80 * 1024 * 1024), \
+                 mock.patch.object(pw.subprocess, 'Popen') as spawn:
+                self.assertIn('内存不足', pw.extract_pdf_structured(sample)['message'])
+                spawn.assert_not_called()
+            from .inbox import sample_pdf_pages_for_budget
+            _, note, incomplete = sample_pdf_pages_for_budget(
+                {'total_pages': 1, 'pages_parsed': 1, 'stop_reason': 'char_limit'},
+                [{'page': 1, 'text': 'Final indexed fragment', 'truncated': True}], 1000)
+            self.assertTrue(incomplete)
+            self.assertIn('字符上限', note)
+            with mock.patch.object(pw, '_PDF_ADMISSION') as slot, mock.patch.object(pw.subprocess, 'Popen') as spawn:
+                slot.acquire.return_value = False
+                self.assertEqual(pw.extract_pdf_structured(sample, timeout=0.025)['status'], 'error')
+                slot.acquire.assert_called_once_with(timeout=0.025)
+                spawn.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -28,7 +28,8 @@ OWNER = 'single-local-owner'
 EXPECTED_39_TABLES = {
     'channel_objects', 'delivery_events', 'devices', 'diag_requests', 'events',
     'feature_jobs', 'feedback', 'feedback_snapshots', 'im_connectors',
-    'inbox_bridge_links', 'inbox_conversions', 'inbox_entries', 'items',
+    'inbox_bridge_links', 'inbox_conversions', 'inbox_entries',
+    'inbox_pdf_meta', 'inbox_pdf_pages', 'items',
     'memories', 'memory_exclusions', 'memory_forgotten_terms', 'memory_turns',
     'memory_versions', 'message_provenance', 'messages', 'meta', 'moa_jobs',
     'multimodal_dispatches', 'outbox', 'proactive_action_members',

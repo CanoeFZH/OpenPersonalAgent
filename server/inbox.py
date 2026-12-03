@@ -21,23 +21,102 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 MAX_FILE = 8 * 1024 * 1024
+MAX_PDF_FILE = 16 * 1024 * 1024
 MAX_TEXT = 40000
 MAX_ANALYSIS_TEXT = 20000
 MAX_QUICK_SUMMARY_TEXT = 12000
 DEFAULT_QUICK_SUMMARY_WAIT = 8.0
 MAX_DOCX_XML = 4 * 1024 * 1024
 MAX_ZIP_TOTAL = 32 * 1024 * 1024
-PDF_TIMEOUT = 20
+PDF_TIMEOUT = 25
 PDF_MEMORY = 512 * 1024 * 1024
-TENANT_PDF_MEMORY = 192 * 1024 * 1024
+TENANT_PDF_MEMORY = 96 * 1024 * 1024
 TENANT_MAX_INBOX_BYTES = 64 * 1024 * 1024
 TENANT_MAX_INBOX_FILES = 200
 PDF_CONTENT = 16 * 1024 * 1024
-PDF_TOTAL_CONTENT = 32 * 1024 * 1024
-MAX_PDF_PAGES = 100
+PDF_TOTAL_CONTENT = 48 * 1024 * 1024
+MAX_PDF_PAGES = 200
 TEXT_SUFFIXES = {'.txt', '.md', '.csv', '.json'}
 AUDIO_SUFFIXES = {'.mp3', '.wav', '.m4a', '.ogg', '.aac', '.flac', '.amr'}
 VIDEO_SUFFIXES = {'.mp4', '.mov', '.webm', '.mkv', '.avi', '.flv'}
+
+
+def is_pdf_filename(filename, content_type=''):
+    suffix = Path(str(filename or '')).suffix.lower()
+    mime = str(content_type or '').split(';', 1)[0].strip().lower()
+    return suffix == '.pdf' or mime == 'application/pdf'
+
+
+def max_file_bytes_for(filename, content_type=''):
+    return MAX_PDF_FILE if is_pdf_filename(filename, content_type) else MAX_FILE
+
+
+def sample_pdf_pages_for_budget(meta, pages, budget):
+    """Build a page-marked text slice covering head + middle + tail pages within char budget."""
+    nonempty = [p for p in (pages or []) if str(p.get('text') or '').strip()]
+    total_pages = int((meta or {}).get('total_pages') or len(pages or []))
+    pages_parsed = int((meta or {}).get('pages_parsed') or len(pages or []))
+    nonempty_count = int((meta or {}).get('nonempty_pages') or len(nonempty))
+    sparse_pages = int((meta or {}).get('sparse_pages') or max(0, pages_parsed - nonempty_count))
+    char_limited = (meta or {}).get('stop_reason') == 'char_limit'
+    limit_note = '；原文超过字符上限，仅保留已索引部分' if char_limited else ''
+
+    full_blocks = [f"[第 {int(p['page'])} 页]\n{str(p['text']).strip()}" for p in nonempty]
+    joined = '\n\n'.join(full_blocks)
+    if len(joined) <= budget:
+        cov = f'已覆盖全部已解析页面（第 1–{pages_parsed}/{total_pages} 页，有字 {nonempty_count} 页）'
+        if pages_parsed < total_pages:
+            cov += f'；后续第 {pages_parsed + 1}–{total_pages} 页未解析'
+        if total_pages >= 2 and sparse_pages >= max(1, int(pages_parsed * 0.6)):
+            cov += f'；其中 {sparse_pages} 页文字稀疏，可能含扫描件/图片需 OCR 补充'
+        return joined, cov + limit_note, (pages_parsed < total_pages or char_limited)
+
+    # Sample head (~45%), middle (~25%), tail (~30%) so later sections and conclusions are included.
+    n = len(nonempty)
+    head_budget = int(budget * 0.45)
+    mid_budget = int(budget * 0.25)
+    tail_budget = max(500, budget - head_budget - mid_budget)
+
+    chosen = []
+    used_indices = set()
+
+    def _take(indices, limit_chars):
+        acc = 0
+        taken = []
+        for idx in indices:
+            if idx in used_indices:
+                continue
+            p = nonempty[idx]
+            block = f"[第 {int(p['page'])} 页]\n{str(p['text']).strip()}"
+            rem = limit_chars - acc
+            if rem <= 40:
+                break
+            if len(block) > rem:
+                block = block[:rem - 12].rstrip() + '…[页内截断]'
+            taken.append((idx, int(p['page']), block))
+            used_indices.add(idx)
+            acc += len(block) + 2
+        return taken
+
+    head_taken = _take(range(0, n), head_budget)
+    mid_start = max(0, n // 2 - 1)
+    mid_order = [i for i in range(mid_start, n)] + [i for i in range(mid_start - 1, -1, -1)]
+    mid_taken = _take(mid_order, mid_budget)
+    tail_taken = _take(range(n - 1, -1, -1), tail_budget)
+
+    chosen = sorted(head_taken + mid_taken + tail_taken, key=lambda row: row[0])
+    sampled_pages = [row[1] for row in chosen]
+    text = '\n\n'.join(row[2] for row in chosen)
+    if len(text) > budget:
+        text = text[:budget]
+    page_desc = ', '.join(str(p) for p in sampled_pages[:12]) + ('…' if len(sampled_pages) > 12 else '')
+    cov = (
+        f'文档共 {total_pages} 页（已解析第 1–{pages_parsed} 页，有字 {nonempty_count} 页），'
+        f'已按首/中/尾抽样覆盖第 {page_desc} 页（共 {len(text):,} 字）；如需细读指定页码可按页继续查询'
+    )
+    if total_pages >= 2 and sparse_pages >= max(1, int(pages_parsed * 0.6)):
+        cov += f'；其中 {sparse_pages} 页文字稀疏，可能含扫描件/图片需 OCR 补充'
+    return text, cov + limit_note, True
 
 
 def extraction_feedback(text, status, message, filename):
@@ -108,121 +187,44 @@ def extract_docx(data):
         return parse_failure('error', '无法解析此 DOCX，文件可能损坏或格式不支持；原文件已保存。')
 
 
+def _structured_to_inbox_result(raw):
+    status = raw.get('status', 'error')
+    message = str(raw.get('message') or '')
+    text = str(raw.get('text') or '')[:MAX_TEXT]
+    out = {'parse_status': status, 'parse_message': message, 'extracted_text': text}
+    if status in {'ready', 'empty'} and isinstance(raw.get('pages'), list):
+        out['pdf_pages'] = raw['pages']
+        out['pdf_meta'] = {
+            'total_pages': int(raw.get('total_pages') or 0),
+            'pages_parsed': int(raw.get('pages_parsed') or 0),
+            'nonempty_pages': int(raw.get('nonempty_pages') or 0),
+            'sparse_pages': int(raw.get('sparse_pages') or 0),
+            'total_chars': sum(int(p.get('chars') or len(str(p.get('text') or ''))) for p in raw['pages'] if isinstance(p, dict)),
+            'stop_reason': str(raw.get('stop_reason') or status),
+        }
+    return out
+
+
 def pdf_worker(path):
-    # Apply resource limits before loading a parser or reading PDF objects.
-    try:
-        raw_limit = os.environ.get('PA_PDF_MEMORY', '')
-        mem_cap = int(raw_limit) if raw_limit.isdigit() else PDF_MEMORY
-        mem_cap = max(64 * 1024 * 1024, min(mem_cap, PDF_MEMORY))
-        import resource
-        try:
-            resource.setrlimit(resource.RLIMIT_AS, (mem_cap, mem_cap))
-        except (ValueError, OSError):
-            if sys.platform != 'darwin':
-                raise
-            # Darwin rejects RLIMIT_AS; the parent independently monitors RSS.
-        resource.setrlimit(resource.RLIMIT_CPU, (12, 12))
-        resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
-        resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
-    except (ImportError, ValueError, OSError):
-        return parse_failure('error', '当前系统无法建立受限 PDF 解析环境；原文件已保存。')
-    try:
-        from pypdf import PdfReader, apply_configuration
-        from pypdf.generic import ArrayObject
-    except ImportError:
-        return parse_failure('unsupported', '服务器缺少支持资源限制的 pypdf 版本，请安装项目依赖后读取 PDF；原文件已保存。')
-    try:
-        with apply_configuration(maximum_declared_stream_length=PDF_CONTENT,
-                array_based_stream_maximum_output_length=PDF_CONTENT,
-                zlib_maximum_output_length=PDF_CONTENT, lzw_maximum_output_length=PDF_CONTENT,
-                run_length_maximum_output_length=PDF_CONTENT, brotli_maximum_output_length=PDF_CONTENT,
-                jbig2_maximum_output_length=PDF_CONTENT, image_maximum_buffer_size=PDF_CONTENT,
-                stream_decoding_work_maximum_length=PDF_TOTAL_CONTENT,
-                stream_parsing_work_maximum_count=200000, stream_filters_maximum_length=4,
-                array_maximum_element_count=20000, dictionary_maximum_element_count=20000,
-                page_tree_maximum_entries=2000, page_tree_maximum_depth=30,
-                page_tree_maximum_page_entries=200000, xform_maximum_invocations_per_extraction=100,
-                zlib_maximum_recovery_input_length=100000, jbig2dec_binary=None):
-            reader = PdfReader(path, strict=False, root_object_recovery_limit=2000, xref_stream_maximum_entries=200000)
-            if reader.is_encrypted:
-                return parse_failure('error', '加密 PDF 暂不支持读取；原文件已保存。')
-            count = len(reader.pages)
-            pages = []
-            total_content = 0
-            for page in reader.pages[:MAX_PDF_PAGES]:
-                contents = page.get('/Contents')
-                if contents is not None:
-                    contents = contents.get_object()
-                    streams = contents if isinstance(contents, ArrayObject) else [contents]
-                    if len(streams) > 1000:
-                        return parse_failure('error', 'PDF 单页内容流数量超过限制；原文件已保存。')
-                    for stream in streams:
-                        stream = stream.get_object()
-                        if hasattr(stream, 'get_data'):
-                            decoded = stream.get_data()
-                            total_content += len(decoded)
-                            if len(decoded) > PDF_CONTENT or total_content > PDF_TOTAL_CONTENT:
-                                return parse_failure('error', 'PDF 解压内容超过安全读取限制；原文件已保存。')
-                            del decoded
-                pages.append(page.extract_text() or '')
-                if sum(len(text) for text in pages) > MAX_TEXT:
-                    break
-            result = extracted('\n\n'.join(pages), '已提取 PDF 文本层；未执行 OCR。')
-            if count > MAX_PDF_PAGES:
-                result['parse_message'] += ' PDF 超过100页，最多读取前100页。'
-            return result
-    except MemoryError:
-        return parse_failure('error', 'PDF 解析超过内存限制；原文件已保存。')
-    except Exception:
-        return parse_failure('error', '无法安全读取此 PDF，可能损坏、超过资源限制或不支持；原文件已保存。')
+    from . import pdf_worker as pw
+    return _structured_to_inbox_result(pw.run_pdf_worker(path, isolated_public=True))
 
 
-def extract_pdf(path, *, memory_limit=PDF_MEMORY):
-    process = None
-    mem_cap = max(64 * 1024 * 1024, min(int(memory_limit), PDF_MEMORY))
-    try:
-        process = subprocess.Popen([sys.executable, '-I', '-B', str(Path(__file__).resolve()), '--pdf-worker', str(path)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            close_fds=True, cwd=str(path.parent), env={'PATH': os.defpath, 'PYTHONIOENCODING': 'utf-8', 'PA_PDF_MEMORY': str(mem_cap)})
-        deadline = time.monotonic() + PDF_TIMEOUT
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(process.args, PDF_TIMEOUT)
-            try:
-                output, _ = process.communicate(timeout=min(0.1, remaining))
-                break
-            except subprocess.TimeoutExpired:
-                if sys.platform == 'darwin' and process.poll() is None:
-                    # macOS has no usable address-space rlimit. Monitor only this child PID.
-                    usage = subprocess.run(['/bin/ps', '-o', 'rss=', '-p', str(process.pid)],
-                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                        timeout=1, check=False)
-                    if process.poll() is None:
-                        rss = int(usage.stdout.strip()) * 1024
-                        if rss > mem_cap:
-                            raise MemoryError('PDF RSS budget exceeded')
-        if process.returncode != 0 or len(output) > 300000:
-            return parse_failure('error', 'PDF 解析进程未完成或达到资源限制；原文件已保存。')
-        result = json.loads(output)
-        if result.get('parse_status') not in {'ready', 'empty', 'unsupported', 'error'} or not isinstance(result.get('extracted_text'), str) or len(result['extracted_text']) > MAX_TEXT:
-            raise ValueError('Invalid worker response')
-        return result
-    except subprocess.TimeoutExpired:
-        return parse_failure('error', 'PDF 解析超过时间上限；原文件已保存，可换较小文件重试。')
-    except MemoryError:
-        return parse_failure('error', f'PDF 解析超过{mem_cap // (1024 * 1024)} MiB内存上限；原文件已保存。')
-    except (OSError, ValueError, TypeError):
-        return parse_failure('error', '无法启动或监控受限 PDF 解析；原文件已保存。')
-    finally:
-        if process is not None and process.poll() is None:
-            process.kill(); process.communicate()
+def extract_pdf(path, *, memory_limit=PDF_MEMORY, tenant_mode=False):
+    from . import pdf_worker as pw
+    raw = pw.extract_pdf_structured(
+        path,
+        memory_limit=memory_limit,
+        timeout=PDF_TIMEOUT,
+        isolated_public=True,
+    )
+    return _structured_to_inbox_result(raw)
 
 
-def extract_file(path, filename, *, pdf_memory_limit=PDF_MEMORY):
+def extract_file(path, filename, *, pdf_memory_limit=PDF_MEMORY, tenant_mode=False):
     suffix = Path(filename).suffix.lower()
     if suffix == '.pdf':
-        return extract_pdf(path, memory_limit=pdf_memory_limit)
+        return extract_pdf(path, memory_limit=pdf_memory_limit, tenant_mode=tenant_mode)
     if suffix == '.docx':
         return extract_docx(path.read_bytes())
     if suffix in TEXT_SUFFIXES:
@@ -314,7 +316,104 @@ class Inbox:
                   quick_next_step TEXT NOT NULL DEFAULT '',
                   frozen_reply TEXT,
                   created_at TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS inbox_pdf_meta (
+                  entry_id TEXT PRIMARY KEY REFERENCES inbox_entries(id),
+                  total_pages INTEGER NOT NULL,
+                  pages_parsed INTEGER NOT NULL,
+                  nonempty_pages INTEGER NOT NULL,
+                  sparse_pages INTEGER NOT NULL,
+                  total_chars INTEGER NOT NULL,
+                  stop_reason TEXT NOT NULL,
+                  updated_at TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS inbox_pdf_pages (
+                  entry_id TEXT NOT NULL REFERENCES inbox_entries(id),
+                  page_num INTEGER NOT NULL,
+                  char_count INTEGER NOT NULL,
+                  truncated INTEGER NOT NULL DEFAULT 0,
+                  text TEXT NOT NULL,
+                  PRIMARY KEY (entry_id, page_num));
             ''')
+
+    def _save_pdf_index_in_tx(self, entry_id, pdf_meta, pdf_pages, now_str):
+        if not isinstance(pdf_meta, dict) or not isinstance(pdf_pages, list):
+            return
+        self.store.db.execute(
+            '''INSERT OR REPLACE INTO inbox_pdf_meta(
+                 entry_id, total_pages, pages_parsed, nonempty_pages, sparse_pages,
+                 total_chars, stop_reason, updated_at
+               ) VALUES (?,?,?,?,?,?,?,?)''',
+            (
+                entry_id,
+                int(pdf_meta.get('total_pages') or 0),
+                int(pdf_meta.get('pages_parsed') or 0),
+                int(pdf_meta.get('nonempty_pages') or 0),
+                int(pdf_meta.get('sparse_pages') or 0),
+                int(pdf_meta.get('total_chars') or 0),
+                str(pdf_meta.get('stop_reason') or 'complete'),
+                now_str,
+            ),
+        )
+        self.store.db.execute('DELETE FROM inbox_pdf_pages WHERE entry_id=?', (entry_id,))
+        for p in pdf_pages:
+            if not isinstance(p, dict):
+                continue
+            pg = int(p.get('page') or 0)
+            if pg <= 0:
+                continue
+            txt = str(p.get('text') or '')
+            self.store.db.execute(
+                '''INSERT OR REPLACE INTO inbox_pdf_pages(entry_id, page_num, char_count, truncated, text)
+                   VALUES (?,?,?,?,?)''',
+                (entry_id, pg, len(txt), 1 if p.get('truncated') else 0, txt),
+            )
+
+    def get_pdf_index(self, entry_id, *, rebuild_if_missing=True):
+        """Return (meta_dict, pages_list) for a PDF inbox entry, rebuilding on demand for legacy entries."""
+        from .store import now_iso
+
+        with self.store.read_connection() as conn:
+            meta_row = conn.execute('SELECT * FROM inbox_pdf_meta WHERE entry_id=?', (entry_id,)).fetchone()
+            if meta_row is not None:
+                page_rows = conn.execute(
+                    'SELECT page_num, char_count, truncated, text FROM inbox_pdf_pages WHERE entry_id=? ORDER BY page_num',
+                    (entry_id,),
+                ).fetchall()
+                meta = {k: meta_row[k] for k in ('total_pages', 'pages_parsed', 'nonempty_pages', 'sparse_pages', 'total_chars', 'stop_reason')}
+                pages = [
+                    {'page': r['page_num'], 'chars': r['char_count'], 'truncated': bool(r['truncated']), 'text': r['text']}
+                    for r in page_rows
+                ]
+                if len(pages) == meta['pages_parsed']:
+                    return meta, pages
+            entry_row = conn.execute(
+                'SELECT filename, content_type, private_file FROM inbox_entries WHERE id=?',
+                (entry_id,),
+            ).fetchone()
+        if not rebuild_if_missing or entry_row is None:
+            return None, []
+        if not is_pdf_filename(entry_row['filename'], entry_row['content_type']) or not entry_row['private_file']:
+            return None, []
+        if Path(entry_row['private_file']).name != entry_row['private_file']:
+            return None, []
+        orig_path = self.files / entry_row['private_file']
+        if not orig_path.is_file() or orig_path.is_symlink():
+            return None, []
+        tenant_mode = getattr(self.app, 'tenant_mode', False)
+        rebuilt = extract_pdf(
+            orig_path,
+            memory_limit=(TENANT_PDF_MEMORY if tenant_mode else PDF_MEMORY),
+            tenant_mode=tenant_mode,
+        )
+        pdf_meta = rebuilt.get('pdf_meta')
+        pdf_pages = rebuilt.get('pdf_pages')
+        if not isinstance(pdf_meta, dict) or not isinstance(pdf_pages, list):
+            return None, []
+        try:
+            with self.store.transaction():
+                self._save_pdf_index_in_tx(entry_id, pdf_meta, pdf_pages, now_iso())
+        except Exception:
+            pass
+        return pdf_meta, pdf_pages
 
     def _entry(self, conn, row, detail=True):
         if row is None:
@@ -324,6 +423,13 @@ class Inbox:
         data['suggested_tasks'] = json.loads(row['suggested_tasks'])
         if detail:
             data['extracted_text'] = row['extracted_text']
+        pdf_meta = conn.execute(
+            '''SELECT total_pages, pages_parsed, nonempty_pages, sparse_pages, total_chars, stop_reason
+               FROM inbox_pdf_meta WHERE entry_id=?''',
+            (row['id'],),
+        ).fetchone()
+        if pdf_meta is not None:
+            data['pdf_coverage'] = {k: pdf_meta[k] for k in pdf_meta.keys()}
         link = conn.execute(
             'SELECT quick_summary, quick_summary_status, quick_next_step FROM inbox_bridge_links WHERE entry_id=?',
             (row['id'],),
@@ -469,14 +575,19 @@ class Inbox:
             filename = ''.join(c for c in filename if ord(c) >= 32).strip() or '上传文件'
             content_type = string(file['content_type'], 'content_type', 200)
             encoded = file['data_base64']
-            if not isinstance(encoded, str) or len(encoded) > ((MAX_FILE + 2) // 3) * 4:
-                raise OverflowError('文件不能超过8 MiB')
+            pdf_candidate = is_pdf_filename(filename, content_type)
+            file_limit = MAX_PDF_FILE if pdf_candidate else MAX_FILE
+            limit_mib = file_limit // (1024 * 1024)
+            if not isinstance(encoded, str) or len(encoded) > ((file_limit + 2) // 3) * 4:
+                raise OverflowError(f'文件不能超过{limit_mib} MiB')
             try:
                 data = base64.b64decode(encoded, validate=True)
             except (ValueError, UnicodeEncodeError):
                 raise ValueError('文件的 base64 编码无效')
-            if len(data) > MAX_FILE:
-                raise OverflowError('文件不能超过8 MiB')
+            if len(data) > file_limit:
+                raise OverflowError(f'文件不能超过{limit_mib} MiB')
+            if len(data) > MAX_FILE and not data.startswith(b'%PDF-'):
+                raise OverflowError('非 PDF 文件不能超过8 MiB')
             title = payload.get('title') or filename[:160]
         title = string(title, 'title', 160)
         fingerprint = hashlib.sha256(json.dumps([source, title, filename, content_type, hashlib.sha256(data).hexdigest()], ensure_ascii=False).encode()).hexdigest()
@@ -573,20 +684,27 @@ class Inbox:
                 os.chmod(temporary, 0o600)
                 os.replace(temporary, target)
                 try:
+                    # A MIME-identified PDF can have an extensionless display name.
+                    parse_name = (filename + '.pdf' if filename and is_pdf_filename(filename, content_type)
+                                  and data.startswith(b'%PDF-') and Path(filename).suffix.lower() != '.pdf'
+                                  else filename)
                     if filename is None:
                         parsed = extracted(text, '已保存导入文本。')
                     elif getattr(self.app, 'tenant_mode', False):
-                        parsed = extract_file(target, filename, pdf_memory_limit=TENANT_PDF_MEMORY)
+                        parsed = extract_file(target, parse_name, pdf_memory_limit=TENANT_PDF_MEMORY, tenant_mode=True)
                     else:
-                        parsed = extract_file(target, filename)
+                        parsed = extract_file(target, parse_name)
                 except Exception:
                     # An unsupported parser edge case must not discard a received original.
                     parsed = parse_failure('error', '提取过程未完成；原文件已保存，可以稍后重试或换一种格式。')
                 try:
+                    ts_now = now_iso()
                     with self.store.transaction():
                         self.store.db.execute('INSERT INTO inbox_entries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                            (new_entry_id, request_id, fingerprint, title, source, filename, content_type, len(data), now_iso(),
+                            (new_entry_id, request_id, fingerprint, title, source, filename, content_type, len(data), ts_now,
                              parsed['parse_status'], parsed['parse_message'], parsed['extracted_text'], '', '[]', target.name))
+                        if parsed.get('pdf_meta') and parsed.get('pdf_pages') is not None:
+                            self._save_pdf_index_in_tx(new_entry_id, parsed['pdf_meta'], parsed['pdf_pages'], ts_now)
                         if bridge_ctx is not None:
                             bound_row = self.store.db.execute("SELECT value FROM meta WHERE key='wechat_sender'").fetchone()
                             if bound_row and bound_row['value'] and bound_row['value'] != bridge_ctx['sender_id']:
@@ -716,12 +834,23 @@ class Inbox:
     def _quick_summary_worker(self, row, done):
         from .store import string
         entry_id = row['id']
-        document = {
-            'title': row['title'],
-            'filename': row['filename'],
-            'text_truncated': len(row['extracted_text']) > MAX_QUICK_SUMMARY_TEXT,
-            'text': row['extracted_text'][:MAX_QUICK_SUMMARY_TEXT],
-        }
+        pdf_meta, pdf_pages = self.get_pdf_index(entry_id, rebuild_if_missing=False)
+        if pdf_meta and pdf_pages:
+            sampled_text, cov_note, is_trunc = sample_pdf_pages_for_budget(pdf_meta, pdf_pages, MAX_QUICK_SUMMARY_TEXT)
+            document = {
+                'title': row['title'],
+                'filename': row['filename'],
+                'text_truncated': is_trunc,
+                'pdf_coverage': cov_note,
+                'text': sampled_text,
+            }
+        else:
+            document = {
+                'title': row['title'],
+                'filename': row['filename'],
+                'text_truncated': len(row['extracted_text']) > MAX_QUICK_SUMMARY_TEXT,
+                'text': row['extracted_text'][:MAX_QUICK_SUMMARY_TEXT],
+            }
         try:
             try:
                 result = self.app.agent._request_model(
@@ -808,9 +937,21 @@ class Inbox:
             if not self.app.agent.model_configured():
                 raise ModelError('请先配置并测试模型连接；资料原件和提取文本已保留。',
                                  stage='backend', kind='proxy_config', upstream_status='none')
-            truncated = len(entry['extracted_text']) > MAX_ANALYSIS_TEXT
-            document = {'title': entry['title'], 'filename': entry['filename'], 'text_truncated': truncated,
-                        'text': entry['extracted_text'][:MAX_ANALYSIS_TEXT]}
+            pdf_meta, pdf_pages = self.get_pdf_index(entry_id, rebuild_if_missing=True)
+            cov_note = ''
+            if pdf_meta and pdf_pages:
+                doc_text, cov_note, truncated = sample_pdf_pages_for_budget(pdf_meta, pdf_pages, MAX_ANALYSIS_TEXT)
+                document = {
+                    'title': entry['title'],
+                    'filename': entry['filename'],
+                    'text_truncated': truncated,
+                    'pdf_coverage': cov_note,
+                    'text': doc_text,
+                }
+            else:
+                truncated = len(entry['extracted_text']) > MAX_ANALYSIS_TEXT
+                document = {'title': entry['title'], 'filename': entry['filename'], 'text_truncated': truncated,
+                            'text': entry['extracted_text'][:MAX_ANALYSIS_TEXT]}
             result = self.app.agent._request_model([{'role': 'system', 'content': ANALYSIS_PROMPT},
                 {'role': 'user', 'content': json.dumps({'untrusted_document': document}, ensure_ascii=False)}])
             try:
@@ -824,7 +965,9 @@ class Inbox:
                 self.app.agent._commit_pending_failover(validated=False)
                 raise ModelError('模型分析结果格式不正确，未修改资料、事项或记忆；可以重试。',
                                  stage='model', kind='bad_json', upstream_status='200') from exc
-            if truncated:
+            if cov_note and truncated:
+                summary = f'分析范围说明：{cov_note}。\n' + summary
+            elif truncated:
                 summary = '分析仅基于前20,000字符，后续内容未发送给模型。\n' + summary
             with self.app.agent.result_transaction():
                 self.store.db.execute('UPDATE inbox_entries SET summary=?,suggested_tasks=? WHERE id=?',
