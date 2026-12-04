@@ -1133,7 +1133,7 @@ class TestMemorySensitivitySecurityAndHygiene(unittest.TestCase):
                 self.assertEqual(app.store.db.execute('SELECT COUNT(*) FROM memory_versions').fetchone()[0], 0)
 
                 # Confirm dirty-question hygiene draft -> cleans text & records version history (0 forgotten terms)!
-                conf_hyg1 = app.store.confirm_proactive_action(hyg1[0]['id'])
+                conf_hyg1 = app.store.confirm_proactive_action(hyg1[0]['id'], now_iso=clock().isoformat())
                 self.assertIn('已按确认修订', conf_hyg1['message'])
                 self.assertEqual(
                     app.store.db.execute("SELECT text FROM memories WHERE id=?", (dirty_mem['id'],)).fetchone()['text'],
@@ -1153,7 +1153,7 @@ class TestMemorySensitivitySecurityAndHygiene(unittest.TestCase):
                 # Revision guard: manually editing target memory invalidates stale hygiene draft confirmation!
                 app.store.update_memory(short_mem['id'], '我在做 AI Agent 平台（含多模态）')
                 with self.assertRaises(ValueError):
-                    app.store.confirm_proactive_action(hyg2[0]['id'])
+                    app.store.confirm_proactive_action(hyg2[0]['id'], now_iso=clock().isoformat())
             finally:
                 app.close()
 

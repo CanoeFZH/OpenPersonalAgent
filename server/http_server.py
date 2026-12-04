@@ -510,6 +510,7 @@ class Application:
             agent=self.agent,
             web=shared_web,
             harnesses=self.harnesses,
+            gemini_api=self.gemini_api,
             now=self.agent.now,
             metrics=self.metrics,
         )
@@ -518,6 +519,7 @@ class Application:
             proactive_engine=self.proactive,
             web=self.proactive.web,
             harnesses=self.harnesses,
+            gemini_api=self.gemini_api,
             now=self.agent.now,
             metrics=self.metrics,
             route_resolver=route_resolver,

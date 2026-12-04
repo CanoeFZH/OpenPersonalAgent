@@ -5,6 +5,7 @@ import ipaddress
 import json
 from pathlib import Path
 import re
+import time
 from urllib.parse import urlsplit
 import urllib.error
 import urllib.request
@@ -490,3 +491,190 @@ class Harnesses:
         if not isinstance(result, dict):
             raise HarnessError('Harness 没有返回有效的 JSON 对象。', stage='worker', kind='bad_json')
         return result
+
+
+def _read_active_target(harnesses_ref):
+    """Read active harness target read-only without mutating metadata or breaking simple mocks."""
+    snap = getattr(harnesses_ref, 'active_snapshot', None)
+    if callable(snap):
+        try:
+            res = snap()
+            if isinstance(res, tuple) and len(res) >= 1 and isinstance(res[0], str):
+                return res[0]
+        except Exception:
+            return None
+    val = getattr(harnesses_ref, 'active', None)
+    return val if isinstance(val, str) else None
+
+
+def _gemini_origin_env(origin):
+    """Classify a validated proxy origin without following an external host."""
+    if not isinstance(origin, str) or not origin:
+        return None
+    try:
+        parsed = urlsplit(origin)
+        host = (parsed.hostname or '').strip()
+    except ValueError:
+        return None
+    if not host:
+        return None
+    if parsed.netloc == 'pa-gemini-proxy:8784':
+        return 'cloud'
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return 'local'
+    except ValueError:
+        if host.lower() == 'localhost':
+            return 'local'
+    return None
+
+
+def _background_gemini_route(gemini_api, *, env, deadline, check_health):
+    if gemini_api is None:
+        return None
+    try:
+        if not gemini_api.configured() or gemini_api.in_cooldown('chat') > 0:
+            return None
+        origin = gemini_api.origin_url()
+        if _gemini_origin_env(origin) != env:
+            return None
+    except Exception:
+        return None
+    route = {'kind': 'gemini_api', 'env': env, 'origin': origin}
+    if not check_health:
+        return route
+    now = time.monotonic()
+    rem = (deadline - now) if deadline is not None else 6.0
+    if rem < 2.0:
+        return None
+    probe_timeout = min(2.0, max(0.5, rem - 1.5))
+    try:
+        health = gemini_api.health(timeout=probe_timeout, expected_origin=origin)
+    except Exception:
+        return None
+    if not isinstance(health, dict):
+        return None
+    if health.get('ready') is not True or health.get('background_chat') is not True:
+        return None
+    cooled = health.get('cooling_down_models', [])
+    if not isinstance(cooled, list) or health.get('model') in cooled:
+        return None
+    if deadline is not None and (deadline - time.monotonic()) < 1.0:
+        return None
+    return route
+
+
+def _probe_background_harness(harnesses_ref, target, *, reg, deadline, check_health):
+    if target not in reg:
+        return False
+    if not check_health:
+        return True
+    now = time.monotonic()
+    rem = (deadline - now) if deadline is not None else 12.0
+    if rem < 2.0:
+        return False
+    probe_timeout = min(2.0, max(0.5, rem - 1.5))
+    try:
+        harnesses_ref.check(target, timeout=probe_timeout)
+    except Exception:
+        return False
+    if deadline is not None and (deadline - time.monotonic()) < 1.0:
+        return False
+    return True
+
+
+def resolve_background_target(*, entry, tenant_mode, harnesses=None, gemini_api=None,
+                              pinned_target='', deadline=None, check_health=True):
+    """Shared read-only background target selector for watch (6s), proactive (14s), and case_review (12s).
+
+    Guarantees:
+    - Tenant isolation checked FIRST: tenant_mode=True NEVER touches host harnesses or gemini_api.
+    - NEVER mutates active_harness or active_harness_version.
+    - Keeps Watch/Proactive `default` inactive even if host has Gemini configured.
+    - Never dispatches short background work to 15s-minimum Antigravity targets.
+    - Counts health probes inside the shared caller deadline.
+    """
+    if tenant_mode:
+        return {'kind': 'tenant_default'}
+
+    pin = str(pinned_target or '').strip() if entry == 'case_review' else ''
+    if pin:
+        if pin == 'default':
+            return {'kind': 'default'}
+        if pin not in TARGETS:
+            return {'kind': 'invalid_pin', 'reason': f'无效的后台评审目标：{pin}'}
+        if harnesses is None:
+            return {'kind': 'unavailable', 'reason': '指定的后台 Harness 暂不可用'}
+
+    if harnesses is None:
+        return {'kind': 'default'} if entry == 'case_review' else {'kind': 'none', 'reason': 'no_harnesses'}
+
+    try:
+        reg = harnesses.registry() if hasattr(harnesses, 'registry') else {}
+        if not isinstance(reg, dict):
+            raise ValueError('invalid registry')
+    except Exception:
+        return {'kind': 'unavailable' if entry == 'case_review' else 'none', 'reason': 'registry_unavailable'}
+
+    if pin:
+        if pin not in reg:
+            return {'kind': 'unavailable', 'reason': '指定的后台 Harness 尚未注册'}
+        return {'kind': 'harness', 'target': pin}
+    active = _read_active_target(harnesses)
+    if active == 'default':
+        if entry in ('watch', 'proactive'):
+            return {'kind': 'none', 'reason': 'active_default'}
+        # Case Review preserves existing `default` semantics: prefer registered DS if available,
+        # falling back to same-env background Gemini if registered DS is unready, or `default` if no DS.
+        ds_cand = next((t for t in ('deepseekharness-cloud', 'deepseekharness-local') if t in reg), None)
+        if ds_cand is None:
+            return {'kind': 'default'}
+        env = ds_cand.rsplit('-', 1)[-1]
+        if _probe_background_harness(harnesses, ds_cand, reg=reg, deadline=deadline, check_health=check_health):
+            return {'kind': 'harness', 'target': ds_cand}
+        route = _background_gemini_route(gemini_api, env=env, deadline=deadline, check_health=check_health)
+        if route:
+            return route
+        return {'kind': 'unavailable', 'reason': '后台评分目标暂不可用'}
+
+    if active not in TARGETS:
+        return {'kind': 'unavailable' if entry == 'case_review' else 'none', 'reason': 'unknown_target'}
+
+    active_kind, env = TARGETS[active]
+    ds_target = f'deepseekharness-{env}'
+    if entry in ('watch', 'proactive') and active_kind != 'antigravity' and active not in reg:
+        return {'kind': 'none', 'reason': 'unregistered_target'}
+
+    if entry == 'watch':
+        if active_kind == 'antigravity':
+            route = _background_gemini_route(gemini_api, env=env, deadline=deadline, check_health=check_health)
+            if route:
+                return route
+            return {'kind': 'none', 'reason': 'no_fast_background_target'}
+        return {'kind': 'harness', 'target': active}
+
+    if entry == 'proactive':
+        if active_kind == 'antigravity':
+            route = _background_gemini_route(gemini_api, env=env, deadline=deadline, check_health=check_health)
+            if route:
+                return route
+            if _probe_background_harness(harnesses, ds_target, reg=reg, deadline=deadline, check_health=check_health):
+                return {'kind': 'harness', 'target': ds_target}
+            return {'kind': 'none', 'reason': 'no_background_target'}
+        return {'kind': 'harness', 'target': active}
+
+    if entry == 'case_review':
+        if ds_target in reg and _probe_background_harness(
+            harnesses, ds_target, reg=reg, deadline=deadline, check_health=check_health,
+        ):
+            return {'kind': 'harness', 'target': ds_target}
+        route = _background_gemini_route(gemini_api, env=env, deadline=deadline, check_health=check_health)
+        if route:
+            return route
+        if active_kind not in ('antigravity', 'deepseekharness') and active in reg and _probe_background_harness(
+            harnesses, active, reg=reg, deadline=deadline, check_health=check_health,
+        ):
+            return {'kind': 'harness', 'target': active}
+        return {'kind': 'unavailable', 'reason': '后台评分目标暂不可用'}
+
+    return {'kind': 'none', 'reason': 'unknown_entry'}

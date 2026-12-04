@@ -721,6 +721,9 @@ class TestProactiveAndWatchIM(unittest.TestCase):
             def active_snapshot(self):
                 return 'deepseekharness-local', {}
 
+            def registry(self):
+                return {'deepseekharness-local': {}}
+
             def run(self, target, payload, **kwargs):
                 called_kwargs.append((target, kwargs))
                 return {'decisions': [{'event_ids': ['ev1'], 'action': 'hold_l0', 'headline': 'h', 'why_it_matters': 'w'}]}

@@ -17,7 +17,9 @@ import hashlib
 import json
 import re
 import threading
+import time
 
+from . import harnesses as harnesses_mod
 from . import memory as personal
 from . import proactive_commands as pcmd
 from . import proactive_policy as policy
@@ -28,6 +30,7 @@ EXTENDED_SCAN_WINDOW_DAYS = 14
 LEASE_TTL_SECONDS = 180
 ACTION_EXPIRY_HOURS = 36
 BRIEF_EXPIRY_HOURS = 72
+POLISH_TIMEOUT_SECONDS = 14.0
 
 # High-confidence stable preference / workflow / project patterns for verified owner utterances.
 _AUTO_MEM_PATTERNS = (
@@ -354,12 +357,13 @@ def _extract_research_and_thread_candidates(snapshot, now):
 class ProactiveEngine:
     """Orchestrates behavior synthesis, bounded research/capture, selective delivery, and opt-in scheduling."""
 
-    def __init__(self, store, *, agent=None, web=None, harnesses=None, now=None, metrics=None,
-                 summarizer=None):
+    def __init__(self, store, *, agent=None, web=None, harnesses=None, gemini_api=None, now=None,
+                 metrics=None, summarizer=None):
         self.store = store
         self.agent = agent
         self.web = web
         self.harnesses = harnesses
+        self.gemini_api = gemini_api
         self.now = now or (lambda: datetime.now(policy.SHANGHAI))
         self.metrics = metrics
         self._summarizer = summarizer
@@ -445,6 +449,19 @@ class ProactiveEngine:
             'content_hash': _dedupe_hash(spec['topic_key'], raw_summary),
         }
 
+    def _is_tenant_mode(self):
+        return bool(
+            (self.agent is not None and getattr(self.agent, 'tenant_mode', False))
+            or (self.store is not None and getattr(self.store, 'tenant_mode', False))
+        )
+
+    def _bg_gemini_api(self):
+        if self._is_tenant_mode():
+            return None
+        if self.gemini_api is not None:
+            return self.gemini_api
+        return getattr(self.agent, 'gemini_api', None) if self.agent is not None else None
+
     def _maybe_polish_public_research(self, query, sources, raw_summary):
         """Optional background-priority polish that NEVER starves foreground chat and NEVER receives private data."""
         public_payload = {
@@ -461,8 +478,24 @@ class ProactiveEngine:
                 return None
             return None
 
-        # Only invoke a background-isolated harness target (or tenant's own pinned model) with strict short deadline and NO failover.
-        harnesses_ref = self.harnesses or (getattr(self.agent, 'harnesses', None) if self.agent is not None else None)
+        # Only invoke a background-isolated target (or tenant's own pinned model) with strict 14s total deadline and NO failover.
+        tenant_mode = self._is_tenant_mode()
+        h_ref = None if tenant_mode else (
+            self.harnesses or (getattr(self.agent, 'harnesses', None) if self.agent is not None else None)
+        )
+        gapi = None if tenant_mode else self._bg_gemini_api()
+        call_deadline = time.monotonic() + POLISH_TIMEOUT_SECONDS
+        route = harnesses_mod.resolve_background_target(
+            entry='proactive',
+            tenant_mode=tenant_mode,
+            harnesses=h_ref,
+            gemini_api=gapi,
+            deadline=call_deadline,
+            check_health=True,
+        )
+        post_rem = call_deadline - time.monotonic()
+        if post_rem < 1.0:
+            return None
         msgs = [
             {
                 'role': 'system',
@@ -473,27 +506,22 @@ class ProactiveEngine:
             },
             {'role': 'user', 'content': json.dumps(public_payload, ensure_ascii=False)},
         ]
-        if harnesses_ref is None:
-            if (self.agent is not None and getattr(self.agent, 'tenant_mode', False)
-                    and self.agent.model_configured()):
-                try:
-                    plan = self.agent._default_model_request(msgs, timeout=14.0)
-                except Exception:
-                    return None
-                if isinstance(plan, dict) and isinstance(plan.get('reply'), str) and plan['reply'].strip():
-                    return plan['reply'].strip()[:500]
-            return None
+        plan = None
         try:
-            target, _ = harnesses_ref.active_snapshot()
+            if route['kind'] == 'tenant_default':
+                if getattr(self.agent, 'tenant_mode', False) and self.agent.model_configured():
+                    plan = self.agent._default_model_request(msgs, timeout=post_rem)
+            elif route['kind'] == 'gemini_api' and gapi is not None:
+                plan = gapi.chat(msgs, timeout=post_rem, priority='background', no_fallback=True,
+                                 expected_origin=route['origin'])
+            elif route['kind'] == 'harness' and h_ref is not None:
+                plan = h_ref.run(
+                    route['target'], msgs, timeout=post_rem, priority='background', no_fallback=True,
+                )
         except Exception:
             return None
-        if not target or target == 'default':
-            return None
-        try:
-            plan = harnesses_ref.run(target, msgs, timeout=14.0, priority='background')
-        except Exception:
-            return None
-        if isinstance(plan, dict) and isinstance(plan.get('reply'), str) and plan['reply'].strip():
+        if (time.monotonic() < call_deadline and isinstance(plan, dict)
+                and isinstance(plan.get('reply'), str) and plan['reply'].strip()):
             return plan['reply'].strip()[:500]
         return None
 

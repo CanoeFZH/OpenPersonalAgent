@@ -248,6 +248,55 @@ for _p in DEFAULT_WATCH_PRESETS:
     for _alias in _p['aliases']:
         _ALIAS_TO_PRESET[_alias.casefold()] = _p
 
+# Explicit subject + topic semantics for the 7 built-in News RSS preset queries.
+# Keyed by canonical whitespace-collapsed query so existing SQLite watch_sources rows
+# benefit immediately without re-seeding, schema migration, or baseline churn.
+PRESET_NEWS_MATCH_SPECS = {
+    'DeepSeek release OR model OR API': {
+        'subject': 'DeepSeek',
+        'topics': ('release', 'model', 'API'),
+        'recall_query': 'DeepSeek',
+    },
+    'OpenAI GPT OR Codex release OR API': {
+        'subject': 'OpenAI',
+        'topics': ('GPT', 'Codex release', 'API'),
+        'recall_query': 'OpenAI',
+    },
+    'Anthropic Claude release OR model OR pricing': {
+        'subject': 'Anthropic',
+        'topics': ('Claude release', 'model', 'pricing'),
+        'recall_query': 'Anthropic',
+    },
+    'Qwen model OR release OR Alibaba': {
+        'subject': 'Qwen',
+        'topics': ('model', 'release', 'Alibaba'),
+        'recall_query': 'Qwen',
+    },
+    'MiniMax AI model OR release OR API': {
+        'subject': 'MiniMax',
+        'topics': ('AI model', 'release', 'API'),
+        'recall_query': 'MiniMax',
+    },
+    '智谱 GLM OR Zhipu AI release OR model': {
+        'subject': '智谱',
+        'topics': ('GLM', 'release', 'model'),
+        'recall_query': '智谱',
+    },
+    'AMD AI OR Instinct OR ROCm OR earnings': {
+        'subject': 'AMD',
+        'topics': ('AI', 'Instinct', 'ROCm', 'earnings'),
+        'recall_query': 'AMD',
+    },
+}
+
+
+def lookup_news_match_spec(query):
+    """Return canonical subject+topics match spec for one of the 7 built-in News RSS preset queries."""
+    if not isinstance(query, str) or not query.strip():
+        return None
+    norm = ' '.join(query.split())
+    return PRESET_NEWS_MATCH_SPECS.get(norm)
+
 _GH_REPO_RE = re.compile(r'([a-z0-9][a-z0-9-]{0,38})/([a-z0-9_.-]{1,100})/?', re.I)
 _FEED_URL_HINT_RE = re.compile(r'(?:\.xml|\.atom|\.rss|/rss/?|/feed/?|/atom/?|/releases\.atom)(?:\?|$)', re.I)
 _COMPANY_HINT_RE = re.compile(r'财报|营收|股价|季报|年报|业绩|earnings|quarter|sec|ipo|并购|发布会|芯片|gpu', re.I)

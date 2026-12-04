@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import selectors
 import shutil
 import signal
@@ -52,6 +53,9 @@ MAX_OUTPUT = 512 * 1024
 MAX_MOA_OUTPUT = 2 * 1024 * 1024
 RUN_TIMEOUT = 100
 MOA_RUN_TIMEOUT = 300
+OFFLINE_CHECK_TIMEOUT = 30
+OFFLINE_RETRY_BACKOFF = (30.0, 60.0, 120.0, 300.0)
+OFFLINE_RETRY_MAX_BACKOFF = 300.0
 CODEX_MOA_NAMESPACES = {'subagents': 'multi_agent_v1', 'swarm': 'collaboration'}
 SYSTEM_PATH = os.pathsep.join(('/usr/local/bin', '/opt/homebrew/bin', '/usr/bin', '/bin'))
 PROMPT = 'Read this conversation in role order. Return the JSON object requested by its instructions. Do not call tools.\n'
@@ -548,28 +552,82 @@ class ToolProbe(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    @staticmethod
+    def _unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError('ambiguous probe payload')
+        return fields
+
+    @staticmethod
+    def _reject_constant(value):
+        raise ValueError('invalid JSON constant')
+
     def do_POST(self):
-        try:
-            size = int(self.headers.get('Content-Length', '0'))
-            if self.path.split('?')[0] == self.server.api_path and 0 < size <= MAX_BODY:
-                payload = json.loads(self.rfile.read(size))
-                tools = payload['tools']
-                # Some Codex versions expose a non-executing clarification function.
-                self.server.safe = (isinstance(tools, list) and all(
-                    self.server.api_path == '/v1/responses' and tool.get('type') == 'function'
-                    and tool.get('name') == 'request_user_input'
-                    for tool in tools))
-        except (ValueError, KeyError, AttributeError, TypeError):
-            pass
+        if self.path.split('?')[0] == self.server.api_path:
+            observed_valid = False
+            observed_unsafe = False
+            observed_invalid = False
+            try:
+                lengths = self.headers.get_all('Content-Length', [])
+                size = int(lengths[0]) if len(lengths) == 1 else 0
+                if not (0 < size <= MAX_BODY) or self.headers.get('Transfer-Encoding') is not None:
+                    observed_invalid = True
+                else:
+                    raw = self.rfile.read(size)
+                    if len(raw) != size:
+                        raise ValueError('incomplete probe payload')
+                    payload = json.loads(raw, object_pairs_hook=self._unique_fields,
+                                         parse_constant=self._reject_constant)
+                    if not isinstance(payload, dict) or 'tools' not in payload:
+                        observed_invalid = True
+                    else:
+                        tools = payload['tools']
+                        if not isinstance(tools, list) or not all(isinstance(tool, dict) for tool in tools):
+                            observed_invalid = True
+                        else:
+                            # Some Codex versions expose a non-executing clarification function.
+                            allowed = all(
+                                self.server.api_path == '/v1/responses'
+                                and tool.get('type') == 'function'
+                                and tool.get('name') == 'request_user_input'
+                                for tool in tools
+                            )
+                            if allowed:
+                                observed_valid = True
+                            else:
+                                observed_unsafe = True
+            except (ValueError, RecursionError, OSError):
+                observed_invalid = True
+            with self.server.lock:
+                self.server.seen_request = True
+                if observed_unsafe:
+                    self.server.unsafe_observed = True
+                if observed_invalid:
+                    self.server.invalid_payload = True
+                if observed_valid and not self.server.unsafe_observed and not self.server.invalid_payload:
+                    self.server.safe_observed = True
+                self.server.safe = bool(
+                    self.server.safe_observed
+                    and not self.server.unsafe_observed
+                    and not self.server.invalid_payload
+                )
         self.send_error(400)
 
 
-def check_toolset(kind, binary, model, cwd, env):
+def check_toolset(kind, binary, model, cwd, env, *, timeout=None, outcome=None):
+    probe_timeout = OFFLINE_CHECK_TIMEOUT if (timeout is None and kind == 'cc') else (15 if timeout is None else timeout)
     with HTTPServer(('127.0.0.1', 0), ToolProbe) as probe:
+        probe.lock = threading.Lock()
         probe.safe = False
+        probe.seen_request = False
+        probe.safe_observed = False
+        probe.unsafe_observed = False
+        probe.invalid_payload = False
         probe.api_path = '/v1/responses' if kind == 'codex' else '/v1/messages'
         thread = threading.Thread(target=probe.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True)
         thread.start()
+        timed_out = False
         try:
             base = 'http://127.0.0.1:%d' % probe.server_port
             if kind == 'codex':
@@ -580,13 +638,32 @@ def check_toolset(kind, binary, model, cwd, env):
                 env = dict(env, ANTHROPIC_BASE_URL=base, ANTHROPIC_API_KEY='sk-ant-offline-probe',
                            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1', DISABLE_AUTOUPDATER='1')
             try:
-                run_process(args, cwd, env, b'Return an empty JSON object.', timeout=15)
-            except WorkerError:
-                pass  # The local endpoint deliberately rejects the synthetic request.
-            return probe.safe
+                run_process(args, cwd, env, b'Return an empty JSON object.', timeout=probe_timeout)
+            except WorkerError as exc:
+                # The local endpoint deliberately rejects the synthetic request; preserve timeout signal.
+                timed_out = (exc.kind == 'worker_timeout')
         finally:
             probe.shutdown()
             thread.join()
+        with probe.lock:
+            unsafe = probe.unsafe_observed or probe.invalid_payload
+            safe = bool(probe.safe)
+            seen = bool(probe.seen_request)
+        if unsafe:
+            status = 'definitive_failure'
+        elif safe:
+            status = 'passed'
+        elif timed_out and not seen:
+            status = 'retryable_timeout'
+        else:
+            status = 'definitive_failure'
+        if isinstance(outcome, dict):
+            outcome['status'] = status
+            outcome['seen_request'] = seen
+            outcome['unsafe_observed'] = probe.unsafe_observed
+            outcome['invalid_payload'] = probe.invalid_payload
+            outcome['timed_out'] = timed_out
+        return status == 'passed'
 
 
 CC_FLAGS = ['--print', '--safe-mode', '--tools', '', '--strict-mcp-config', '--mcp-config',
@@ -614,7 +691,16 @@ class Harness:
         self.agy_effort = None
         self.agy_lock_timeout = 15.0
         self.agy_auth_cooldown = 300.0
+        self.offline_check_timeout = OFFLINE_CHECK_TIMEOUT
+        self._retry_backoff_schedule = OFFLINE_RETRY_BACKOFF
+        self._retry_jitter_ratio = 0.1
         self._check_lock = threading.Lock()
+        self._install_lock = threading.Lock()
+        self._install_state = 'definitive_failure'
+        self._install_retry_in_flight = False
+        self._install_retry_attempts = 0
+        self._install_next_retry_at = 0.0
+        self._install_retry_thread = None
         self._bin_stat = None
         self._auth_lock = threading.Lock()
         self._auth_failed_until = 0.0
@@ -734,19 +820,42 @@ class Harness:
         self._bin_stat = bin_sig
         return None
 
-    def prepare(self):
+    def _compute_retry_backoff(self, attempt_idx):
+        schedule = self._retry_backoff_schedule or OFFLINE_RETRY_BACKOFF
+        idx = min(max(0, int(attempt_idx)), len(schedule) - 1)
+        base = float(schedule[idx])
+        jitter_ratio = max(0.0, float(self._retry_jitter_ratio))
+        jitter = random.uniform(0.0, min(3.0, base * jitter_ratio)) if jitter_ratio > 0 else 0.0
+        return min(OFFLINE_RETRY_MAX_BACKOFF, base + jitter)
+
+    def _probe_install_status(self):
+        """Return (state, error) where state is 'passed', 'retryable_timeout', or 'definitive_failure'."""
         if self.provider == 'agy-oauth':
             with self._check_lock:
-                return self._check_agy_cli()
+                err = self._check_agy_cli()
+            return ('passed', None) if err is None else ('definitive_failure', err)
         path = self.executable
         if not path or not path.is_absolute() or not path.is_file():
-            return '尚未安装或指定此 Harness 的执行程序'
+            return 'definitive_failure', '尚未安装或指定此 Harness 的执行程序'
+        if self.kind in ('cc', 'deepseekharness') and not self.secret:
+            return 'definitive_failure', '服务未配置独立的 ' + CREDENTIALS[self.kind]
         try:
             with tempfile.TemporaryDirectory(prefix='pa-check-') as directory:
                 cwd, env = private_env(Path(directory))
-                if self.kind in ('codex', 'cc'):
+                if self.kind == 'cc':
+                    outcome = {}
+                    ok = check_toolset(
+                        self.kind, str(path), self.model, cwd, env,
+                        timeout=self.offline_check_timeout, outcome=outcome,
+                    )
+                    status = outcome.get('status') or ('passed' if ok else 'definitive_failure')
+                    if status == 'retryable_timeout':
+                        return 'retryable_timeout', 'CLI 的工具隔离检查未通过'
+                    if status != 'passed':
+                        return 'definitive_failure', 'CLI 的工具隔离检查未通过'
+                elif self.kind == 'codex':
                     if not check_toolset(self.kind, str(path), self.model, cwd, env):
-                        return 'CLI 的工具隔离检查未通过'
+                        return 'definitive_failure', 'CLI 的工具隔离检查未通过'
                 elif self.kind == 'grokbot':
                     for key_name in GROKBOT_ENV_ALLOWLIST:
                         if key_name in os.environ:
@@ -759,15 +868,86 @@ class Harness:
                         )
                     except WorkerError as exc:
                         if exc.kind == 'proxy_config':
-                            return str(exc)
-                        raise
+                            return 'definitive_failure', str(exc)
+                        return 'definitive_failure', '此 Harness 的离线安装检查未通过'
+                elif self.kind == 'deepseekharness':
+                    try:
+                        run_process([sys.executable, str(path), '--check'], cwd, env, timeout=self.offline_check_timeout)
+                    except WorkerError as exc:
+                        if exc.kind == 'worker_timeout':
+                            return 'retryable_timeout', '此 Harness 的离线安装检查未通过'
+                        return 'definitive_failure', '此 Harness 的离线安装检查未通过'
                 else:
                     run_process([sys.executable, str(path), '--check'], cwd, env, timeout=12)
-        except (OSError, WorkerError, UnicodeError):
-            return '此 Harness 的离线安装检查未通过'
+        except (OSError, WorkerError, UnicodeError, TypeError):
+            return 'definitive_failure', '此 Harness 的离线安装检查未通过'
         if not self.secret:
-            return '服务未配置独立的 ' + CREDENTIALS[self.kind]
-        return None
+            return 'definitive_failure', '服务未配置独立的 ' + CREDENTIALS[self.kind]
+        return 'passed', None
+
+    def prepare(self):
+        state, err = self._probe_install_status()
+        done_at = time.monotonic()
+        with self._install_lock:
+            self._install_state = state
+            if self.kind in ('deepseekharness', 'cc') and state == 'retryable_timeout':
+                self._install_next_retry_at = done_at + self._compute_retry_backoff(0)
+                self._install_retry_attempts = 1
+            else:
+                self._install_next_retry_at = 0.0
+                self._install_retry_attempts = 0
+        return err
+
+    def _run_install_retry_worker(self):
+        default_err = 'CLI 的工具隔离检查未通过' if self.kind == 'cc' else '此 Harness 的离线安装检查未通过'
+        state, err = 'definitive_failure', default_err
+        try:
+            state, err = self._probe_install_status()
+        except Exception:
+            state, err = 'definitive_failure', default_err
+        finally:
+            done_at = time.monotonic()
+            with self._install_lock:
+                self._install_retry_in_flight = False
+                self._install_state = state
+                self.install_error = err
+                if self.kind == 'deepseekharness':
+                    self.moa_install_error = err
+                if state == 'passed':
+                    self._install_retry_attempts = 0
+                    self._install_next_retry_at = 0.0
+                elif state == 'retryable_timeout':
+                    delay = self._compute_retry_backoff(self._install_retry_attempts)
+                    self._install_retry_attempts += 1
+                    self._install_next_retry_at = done_at + delay
+                else:
+                    self._install_next_retry_at = 0.0
+
+    def _maybe_schedule_install_retry(self):
+        """Trigger at most one non-blocking background re-check after backoff for retryable timeouts."""
+        if self.kind not in ('deepseekharness', 'cc'):
+            return
+        now = time.monotonic()
+        with self._install_lock:
+            if (self._install_state != 'retryable_timeout'
+                    or self._install_retry_in_flight
+                    or now < self._install_next_retry_at):
+                return
+            self._install_retry_in_flight = True
+        try:
+            t = threading.Thread(
+                target=self._run_install_retry_worker,
+                name=f'pa-install-retry-{self.kind}',
+                daemon=True,
+            )
+            self._install_retry_thread = t
+            t.start()
+        except Exception:
+            with self._install_lock:
+                self._install_retry_in_flight = False
+                delay = self._compute_retry_backoff(self._install_retry_attempts)
+                self._install_retry_attempts += 1
+                self._install_next_retry_at = time.monotonic() + delay
 
     def _record_agy_auth_failure(self):
         if self.provider != 'agy-oauth':
@@ -850,7 +1030,9 @@ class Harness:
     def health(self):
         if self.provider == 'agy-oauth':
             return self._oauth_health()
-        error = self.install_error
+        self._maybe_schedule_install_retry()
+        with self._install_lock:
+            error = self.install_error
         if not error and self.proxy_address:
             error = self.proxy_health_error()
         reason = {'gemini': 'Gemini 代理已配置', 'deepseek': 'DeepSeek 代理已配置',
@@ -862,9 +1044,11 @@ class Harness:
         base = self.health()
         if self.kind not in ('codex', 'deepseekharness'):
             return {**base, 'moa_ready': False, 'moa_reason': '此 Harness 不支持 Worker 原生 MOA', 'moa_modes': {}}
+        with self._install_lock:
+            moa_install_error = self.moa_install_error
         moa_err = None if base.get('ready') else base.get('reason')
-        if not moa_err and self.moa_install_error:
-            moa_err = self.moa_install_error
+        if not moa_err and moa_install_error:
+            moa_err = moa_install_error
         ready_flag = moa_err is None
         if self.kind == 'codex':
             sub_ok = ready_flag and self.moa_mode_errors.get('subagents') is None

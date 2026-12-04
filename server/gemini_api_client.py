@@ -103,7 +103,9 @@ class GeminiAPIClient:
             except (TypeError, ValueError):
                 dur = base
         with self._cooldown_lock:
-            self._cooldowns[scope] = (time.monotonic() + dur, exc.kind)
+            expires = time.monotonic() + dur
+            if expires >= self._cooldowns.get(scope, (0.0, ''))[0]:
+                self._cooldowns[scope] = (expires, exc.kind)
 
     def _clear_cooldown(self, scope: str) -> None:
         with self._cooldown_lock:
@@ -115,6 +117,19 @@ class GeminiAPIClient:
     def configured(self) -> bool:
         path = self.config_path()
         return path.is_file() and not path.is_symlink()
+
+    def origin_url(self) -> str | None:
+        """Return validated proxy origin from gemini_api.json without exposing tokens, or None."""
+        path = self.config_path()
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
+                return None
+            cfg = json.loads(path.read_bytes())
+            if not isinstance(cfg, dict):
+                return None
+            return validate_proxy_origin(cfg.get('origin'))
+        except (GeminiAPIClientError, OSError, ValueError, TypeError):
+            return None
 
     def _endpoint(self) -> tuple[str, str]:
         path = self.config_path()
@@ -131,9 +146,14 @@ class GeminiAPIClient:
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             raise GeminiAPIClientError('Gemini API 私有配置或令牌不可用。', stage='backend', kind='proxy_config') from None
 
-    def _request(self, method: str, route: str, payload=None, *, timeout: float = 90.0) -> dict:
+    def _request(self, method: str, route: str, payload=None, *, timeout: float = 90.0,
+                 extra_headers: dict | None = None, expected_origin: str | None = None) -> dict:
         origin, token = self._endpoint()
+        if expected_origin is not None and origin != expected_origin:
+            raise GeminiAPIClientError('后台评分期间代理地址已变更。', stage='worker', kind='worker_not_ready')
         headers = {'Authorization': 'Bearer ' + token}
+        if extra_headers:
+            headers.update(extra_headers)
         data = None
         if payload is not None:
             headers['Content-Type'] = 'application/json'
@@ -190,25 +210,39 @@ class GeminiAPIClient:
         except (urllib.error.URLError, OSError, ValueError, TypeError):
             raise GeminiAPIClientError('无法连接 Gemini API 私有服务。', stage='worker', kind='network') from None
 
-    def health(self, *, timeout: float = 5.0) -> dict:
+    def health(self, *, timeout: float = 5.0, expected_origin: str | None = None) -> dict:
         if not self.configured():
             return {'ready': False, 'reason': '未配置 gemini_api.json'}
         try:
-            res = self._request('GET', '/v1/gemini-api/health', timeout=timeout)
+            res = self._request('GET', '/v1/gemini-api/health', timeout=timeout, expected_origin=expected_origin)
             return res
         except GeminiAPIClientError as exc:
             return {'ready': False, 'reason': str(exc), 'kind': exc.kind}
 
-    def chat(self, messages: list[dict], *, timeout: float = 90.0) -> dict:
+    def chat(self, messages: list[dict], *, timeout: float = 90.0,
+             priority: str | None = None, no_fallback: bool = False, expected_origin: str | None = None) -> dict:
+        extra_headers = {}
+        is_bg = (priority == 'background')
+        if is_bg:
+            extra_headers['X-Personal-Agent-Priority'] = 'background'
+        if is_bg or no_fallback:
+            extra_headers['X-Personal-Agent-No-Fallback'] = '1'
         try:
-            res = self._request('POST', '/v1/gemini-api/chat', {'messages': messages}, timeout=timeout)
+            res = self._request(
+                'POST', '/v1/gemini-api/chat', {'messages': messages},
+                timeout=timeout, extra_headers=extra_headers or None, expected_origin=expected_origin,
+            )
         except GeminiAPIClientError as exc:
-            self._record_cooldown('chat', exc)
+            # Background short slices must not poison foreground cooldown on timeout/busy;
+            # real upstream quota limits remain respected.
+            if (not is_bg) or exc.kind in ('provider_quota', 'provider_overloaded'):
+                self._record_cooldown('chat', exc)
             raise
         plan = res.get('result')
         if not isinstance(plan, dict):
             raise GeminiAPIClientError('Gemini API 未返回有效规划结果。', stage='worker', kind='bad_json')
-        self._clear_cooldown('chat')
+        if not is_bg:
+            self._clear_cooldown('chat')
         return plan
 
     @staticmethod

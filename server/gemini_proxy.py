@@ -400,7 +400,7 @@ class Handler(BaseHTTPRequestHandler):
         self.server.metrics.inc('pa_media_requests_total', {'media_kind': media_kind, 'result': 'ok'})
         return self.send_json(200, {'result': analysis})
 
-    def handle_gemini_api(self, route_path, length):
+    def handle_gemini_api(self, route_path, length, *, is_background=False):
         budgets = self.headers.get_all('X-Personal-Agent-Timeout', [])
         try:
             if len(budgets) > 1:
@@ -410,7 +410,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
         except ValueError:
             return self.fail(400, '调用超时参数无效。', stage='proxy', kind='invalid_input')
-        deadline = time.monotonic() + min(120.0, seconds)
+        max_cap = 30.0 if is_background else 120.0
+        deadline = time.monotonic() + min(max_cap, seconds)
         if seconds <= 0:
             return self.fail(504, 'Gemini API 请求时间已用尽。', stage='provider', kind='provider_timeout')
         try:
@@ -429,16 +430,23 @@ class Handler(BaseHTTPRequestHandler):
         req_timeout = deadline - time.monotonic()
         if req_timeout <= 0:
             return self.fail(504, 'Gemini API 请求时间已用尽。', stage='provider', kind='provider_timeout')
+        no_fallback = (self.headers.get('X-Personal-Agent-No-Fallback') or '').strip() == '1'
         try:
             if route_path == '/v1/gemini-api/chat':
                 try:
                     msgs = messages_from(payload)
                 except ValueError:
                     return self.fail(400, '对话消息格式无效。', stage='proxy', kind='invalid_input')
-                res = gemini_api_cli.chat_plan(
-                    msgs, api_key=key, model=model, fallback_model=fallback,
-                    timeout=req_timeout, binary=self.server.gemini_api_bin,
-                )
+                chat_kwargs = {
+                    'api_key': key, 'model': model, 'fallback_model': fallback,
+                    'timeout': req_timeout, 'binary': self.server.gemini_api_bin,
+                }
+                if is_background:
+                    chat_kwargs['background'] = True
+                    chat_kwargs['no_fallback'] = True
+                elif no_fallback:
+                    chat_kwargs['no_fallback'] = True
+                res = gemini_api_cli.chat_plan(msgs, **chat_kwargs)
                 return self.send_json(200, {'result': res})
             if route_path == '/v1/gemini-api/media':
                 res = gemini_api_cli.media_analyze(
@@ -575,17 +583,23 @@ class Handler(BaseHTTPRequestHandler):
         max_len = MAX_MEDIA_BODY if (is_media or route_path in ('/v1/gemini-api/media', '/v1/gemini-api/tool')) else MAX_BODY
         if not 0 < length <= max_len:
             return self.fail(413 if length > max_len else 400, '请求长度无效。', stage='proxy', kind='invalid_input')
-        slot_sem = self.server.moa_calls if is_moa_codex else self.server.calls
+        is_bg_chat = False
+        if route_path == '/v1/gemini-api/chat':
+            priorities = self.headers.get_all('X-Personal-Agent-Priority', [])
+            priority = priorities[0].strip().lower() if priorities else 'interactive'
+            if len(priorities) > 1 or priority not in ('interactive', 'background'):
+                return self.fail(400, '请求优先级无效。', stage='proxy', kind='invalid_input')
+            is_bg_chat = priority == 'background'
         if is_moa_codex:
             if not self.server.moa_waiters.acquire(blocking=False):
                 self.server.metrics.inc('pa_proxy_busy_rejected_total')
                 return self.fail(429, '模型代理繁忙，请稍后重试。', stage='proxy', kind='proxy_busy', upstream_status='none')
             try:
-                acquired = slot_sem.acquire(timeout=12.0)
+                acquired = self.server.moa_calls.acquire(timeout=12.0)
             finally:
                 self.server.moa_waiters.release()
         else:
-            acquired = slot_sem.acquire(blocking=False)
+            acquired = self.server.acquire_call_slot(is_background=is_bg_chat)
         if not acquired:
             self.server.metrics.inc('pa_proxy_busy_rejected_total')
             return self.fail(429, '模型代理繁忙，请稍后重试。', stage='proxy', kind='proxy_busy', upstream_status='none')
@@ -593,7 +607,7 @@ class Handler(BaseHTTPRequestHandler):
             if is_moa_codex:
                 return self.handle_moa_responses(length)
             if is_gemini_api:
-                return self.handle_gemini_api(route_path, length)
+                return self.handle_gemini_api(route_path, length, is_background=is_bg_chat)
             if is_media:
                 return self.handle_media(length)
             if native_match:
@@ -667,7 +681,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_body(200, 'text/event-stream', events.encode())
             self.send_json(200, reply)
         finally:
-            slot_sem.release()
+            if is_moa_codex:
+                self.server.moa_calls.release()
+            else:
+                self.server.release_call_slot(is_background=is_bg_chat)
 
 
 class GeminiServer(ThreadingHTTPServer):
@@ -684,6 +701,7 @@ class GeminiServer(ThreadingHTTPServer):
         self.breaker = breaker or CircuitBreaker(threshold=3, default_cooldown=30.0, min_cooldown=5.0, max_cooldown=120.0)
         self.breaker.metrics = self.metrics
         self.calls = threading.BoundedSemaphore(2)
+        self._background_slot = threading.BoundedSemaphore(1)
         self.moa_calls = threading.BoundedSemaphore(6)
         self.moa_waiters = threading.BoundedSemaphore(4)
         self.moa_sig_cache = ThoughtSignatureCache()
@@ -691,17 +709,34 @@ class GeminiServer(ThreadingHTTPServer):
         self.connections = threading.BoundedSemaphore(24)
         super().__init__(address, Handler)
 
+    def acquire_call_slot(self, *, is_background=False):
+        """Enforce max 2 total calls, max 1 background call, and >=1 reserved interactive slot."""
+        if is_background and not self._background_slot.acquire(blocking=False):
+            return False
+        if self.calls.acquire(blocking=False):
+            return True
+        if is_background:
+            self._background_slot.release()
+        return False
+
+    def release_call_slot(self, *, is_background=False):
+        self.calls.release()
+        if is_background:
+            self._background_slot.release()
+
     def gemini_api_health(self):
         try:
             gemini = self.gemini_configuration()
         except (ValueError, OSError):
-            return {'ready': False, 'reason': '模型代理私有配置无效'}
-        return gemini_api_cli.health(
+            return {'ready': False, 'background_chat': False, 'reason': '模型代理私有配置无效'}
+        res = gemini_api_cli.health(
             binary=self.gemini_api_bin,
             api_key=gemini['api_key'],
             model=gemini['model'],
             fallback_model=gemini.get('fallback_model') or '',
         )
+        res['background_chat'] = True
+        return res
 
     def call_upstream(self, provider, model, role, fn):
         key = (sanitize_label('provider', provider), str(model or ''))

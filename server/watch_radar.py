@@ -18,6 +18,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
+from . import harnesses as harnesses_mod
 from . import proactive_commands as pcmd
 from . import proactive_policy as policy
 from . import watch_presets as presets
@@ -237,13 +238,14 @@ def _format_hf_items(data, expected_org):
 class WatchRadarEngine:
     """Generalized Watch Radar orchestrator sharing ProactiveEngine's single run lease and L2 quota."""
 
-    def __init__(self, store, *, proactive_engine=None, web=None, harnesses=None, now=None, metrics=None,
-                 editor=None, route_resolver=None, agent=None):
+    def __init__(self, store, *, proactive_engine=None, web=None, harnesses=None, gemini_api=None,
+                 now=None, metrics=None, editor=None, route_resolver=None, agent=None):
         self.store = store
         self.proactive = proactive_engine
         self.agent = agent if agent is not None else getattr(proactive_engine, 'agent', None)
         self.web = web
         self.harnesses = harnesses
+        self.gemini_api = gemini_api
         self.now = now or (lambda: datetime.now(policy.SHANGHAI))
         self.metrics = metrics
         self._editor = editor
@@ -265,20 +267,33 @@ class WatchRadarEngine:
             except Exception:
                 pass
 
+    def _is_tenant_mode(self):
+        return bool(
+            (self.agent is not None and getattr(self.agent, 'tenant_mode', False))
+            or (self.store is not None and getattr(self.store, 'tenant_mode', False))
+        )
+
+    def _bg_gemini_api(self):
+        if self._is_tenant_mode():
+            return None
+        if self.gemini_api is not None:
+            return self.gemini_api
+        return getattr(self.agent, 'gemini_api', None) if self.agent is not None else None
+
     def editorial_available(self):
         if self._editor is not None:
             return True
-        if self.harnesses is None:
-            return bool(
-                self.agent is not None
-                and getattr(self.agent, 'tenant_mode', False)
-                and self.agent.model_configured()
-            )
-        try:
-            target, _ = self.harnesses.active_snapshot()
-            return bool(target and target != 'default')
-        except Exception:
-            return False
+        tenant_mode = self._is_tenant_mode()
+        route = harnesses_mod.resolve_background_target(
+            entry='watch',
+            tenant_mode=tenant_mode,
+            harnesses=None if tenant_mode else self.harnesses,
+            gemini_api=None if tenant_mode else self._bg_gemini_api(),
+            check_health=False,
+        )
+        if route['kind'] == 'tenant_default':
+            return bool(getattr(self.agent, 'tenant_mode', False) and self.agent.model_configured())
+        return route['kind'] in ('gemini_api', 'harness')
 
     def enqueue_run(self, *, mode='run', trigger='chat', topic_key=None, run_id=None,
                     force_ignore_interval=True, max_sources=None):
@@ -489,8 +504,10 @@ class WatchRadarEngine:
             return {'mode': 'empty', 'groups': []}
         batch = candidates[:MAX_EDITORIAL_CANDIDATES]
         by_id = {c['id']: c for c in batch}
-        rem = (deadline - time.monotonic()) if deadline is not None else EDITORIAL_TIMEOUT_SECONDS
-        timeout_s = max(2.0, min(EDITORIAL_TIMEOUT_SECONDS, rem))
+        now_m = time.monotonic()
+        rem = (deadline - now_m) if deadline is not None else EDITORIAL_TIMEOUT_SECONDS
+        timeout_s = max(0.0, min(EDITORIAL_TIMEOUT_SECONDS, rem))
+        call_deadline = now_m + timeout_s
 
         public_payload = {
             'remaining_daily_l2_budget': max(0, min(int(remaining_daily_budget), pcmd.MAX_ALLOWED_L2_PER_DAY)),
@@ -533,24 +550,38 @@ class WatchRadarEngine:
                 raw_out = self._editor(public_payload)
             except Exception:
                 raw_out = None
-        elif self.harnesses is not None and rem >= 2.0:
-            try:
-                target, _ = self.harnesses.active_snapshot()
-            except Exception:
-                target = None
-            if target and target != 'default':
+        elif rem >= 2.0:
+            tenant_mode = self._is_tenant_mode()
+            h_ref = None if tenant_mode else self.harnesses
+            gapi = None if tenant_mode else self._bg_gemini_api()
+            route = harnesses_mod.resolve_background_target(
+                entry='watch',
+                tenant_mode=tenant_mode,
+                harnesses=h_ref,
+                gemini_api=gapi,
+                deadline=call_deadline,
+                check_health=True,
+            )
+            post_rem = call_deadline - time.monotonic()
+            if post_rem >= 1.0:
                 try:
-                    raw_out = self.harnesses.run(
-                        target, editorial_msgs, timeout=timeout_s, priority='background', no_fallback=True,
-                    )
+                    if route['kind'] == 'gemini_api' and gapi is not None:
+                        raw_out = gapi.chat(
+                            editorial_msgs, timeout=post_rem, priority='background', no_fallback=True,
+                            expected_origin=route['origin'],
+                        )
+                    elif route['kind'] == 'harness' and h_ref is not None:
+                        raw_out = h_ref.run(
+                            route['target'], editorial_msgs, timeout=post_rem,
+                            priority='background', no_fallback=True,
+                        )
+                    elif (route['kind'] == 'tenant_default' and getattr(self.agent, 'tenant_mode', False)
+                          and self.agent.model_configured()):
+                        raw_out = self.agent._default_model_request(editorial_msgs, timeout=post_rem)
                 except Exception:
                     raw_out = None
-        elif (self.harnesses is None and rem >= 2.0 and self.agent is not None
-              and getattr(self.agent, 'tenant_mode', False) and self.agent.model_configured()):
-            try:
-                raw_out = self.agent._default_model_request(editorial_msgs, timeout=timeout_s)
-            except Exception:
-                raw_out = None
+                if time.monotonic() >= call_deadline:
+                    raw_out = None
 
         validated = self._validate_editorial_output(raw_out, by_id, remaining_daily_budget)
         if validated is not None:

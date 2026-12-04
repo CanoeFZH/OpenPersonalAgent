@@ -109,7 +109,7 @@ USER_AGENT = 'PersonalAgent/0.3 (public-web-reader; no-login)'
 FRESH_QUERY_RE = re.compile(
     r'最近|最新|新出|新发|刚发|发布|更新|新闻|动态|热点|评测|对比|定价|价格|收费|天气|股价|市值|汇率|金价|财报|政策|新规|发布会|榜单|排名|'
     r'202[5-9]|'
-    r'\b(?:latest|newest|recent|release|released|update|updated|news|announce|announced|launch|launched|pricing|price|benchmark|vs|weather)\b|'
+    r'\b(?:latest|newest|recent|release|released|update|updated|news|announce|announced|launch|launched|pricing|price|benchmark|vs|weather|earnings)\b|'
     r'\b(?:gemini|gpt|claude|deepseek|qwen|llama|grok|iphone|ios|android|chrome)\s*[3-9]\b',
     re.I,
 )
@@ -144,18 +144,23 @@ _WMO_ZH = {
 
 
 def _compact_news_query(query):
+    preset_spec = _lookup_preset_news_match_spec(query)
+    if preset_spec and preset_spec.get('recall_query'):
+        return preset_spec['recall_query']
     cleaned = re.sub(r'[？?。！!;；，,、]+', ' ', query)
     cleaned = re.sub(
         r'(?:帮我|请你|请|对比一下|对比|比较一下|比较|差异|区别|不同|有什么|有没有|是什么|哪些|什么|怎么|如何|一下|最近|吗|么|呢|呀|啊|上的|里的|中的|的|了|和|与|及|在)(?=\s|$|[\u3400-\u9fffA-Za-z])',
         ' ',
         cleaned,
     )
-    compact = ' '.join(cleaned.split())[:200]
-    # If still long/conversational, extract Latin entities + high-signal Chinese topic terms.
+    # Remove whole operators before the length cap can cut one into a bare "O".
+    compact = ' '.join(token for token in cleaned.split() if token != 'OR')[:200].rstrip()
+    # Avoid emitting broken boolean OR fragments when compacting long/conversational queries.
     if len(compact) > 28:
-        entities = re.findall(r'[A-Za-z][A-Za-z0-9.+-]{1,20}', query)
+        cjk_terms = [t for t in re.findall(r'[\u3400-\u9fff]{2,8}', compact) if t not in _CN_WEAK_TOKENS]
+        entities = [e for e in re.findall(r'[A-Za-z][A-Za-z0-9.+-]{1,20}', query) if e != 'OR']
         topics = re.findall(r'定价|价格|收费|资费|模型|版本|发布|更新|评测|跑分|财报|股价|新规|政策', query)
-        focused = ' '.join(dict.fromkeys(entities[:4] + topics[:3]))
+        focused = ' '.join(dict.fromkeys(cjk_terms[:2] + entities[:4] + topics[:3]))
         if len(focused) >= 4:
             return focused[:120]
     return compact
@@ -495,6 +500,8 @@ _BILINGUAL_ALIAS_CLUSTERS = (
     ('apple', '苹果'),
     ('microsoft', '微软'),
     ('deepseek', '深度求索'),
+    ('zhipu', '智谱', 'zhipuai', 'zhipu ai'),
+    ('qwen', '千问', '通义千问'),
     ('bytedance', '字节跳动', '字节'),
     ('alibaba', '阿里巴巴', '阿里'),
     ('tencent', '腾讯'),
@@ -524,6 +531,8 @@ _BILINGUAL_ALIAS_CLUSTERS = (
     ('price', 'prices', 'pricing', '定价', '价格', '收费'),
     ('weather', '天气', '气象'),
     ('model', 'models', '模型'),
+    ('release', 'releases', 'released', '发布'),
+    ('earnings', '财报'),
     ('critical thinking', '批判性思维'),
     ('critical', '批判性'),
     ('thinking', '思维'),
@@ -764,13 +773,166 @@ def _group_matches(group, title_low, snippet_low, url_low):
     return False, False, 0
 
 
+_MAX_OR_BRANCHES = 8
+
+
+def _lookup_preset_news_match_spec(query):
+    if not isinstance(query, str) or not query.strip():
+        return None
+    norm = ' '.join(unicodedata.normalize('NFKC', query).split())
+    try:
+        from . import watch_presets
+    except Exception:
+        return None
+    return watch_presets.lookup_news_match_spec(norm)
+
+
+def _split_boolean_or_branches(raw_query):
+    """Split ONLY unquoted, standalone uppercase `OR` operators into validated non-empty branches.
+
+    Returns a list of branch query strings (2.._MAX_OR_BRANCHES), or None if the query has no
+    explicit OR operator or contains unsupported syntax (nesting, unmatched quotes, empty/vacuous
+    branches, or branch count overflow), which conservatively falls back to single-query matching.
+    """
+    if not raw_query or 'OR' not in raw_query:
+        return None
+    quotes = {'"': '"', "'": "'", '“': '”', '‘': '’', '「': '」', '『': '』'}
+    closing_quote = None
+    has_unquoted_parens = False
+    split_spans = []
+    n = len(raw_query)
+    i = 0
+    while i < n:
+        ch = raw_query[i]
+        if closing_quote:
+            if ch == '\\':
+                i += 2
+                continue
+            if ch == closing_quote:
+                closing_quote = None
+            i += 1
+            continue
+        if ch in quotes and not (ch == "'" and i and raw_query[i - 1].isalnum()):
+            closing_quote = quotes[ch]
+        elif ch in '()':
+            has_unquoted_parens = True
+        elif raw_query[i:i + 2] == 'OR':
+            before_ok = (i == 0) or raw_query[i - 1].isspace()
+            after_ok = (i + 2 == n) or raw_query[i + 2].isspace()
+            if before_ok and after_ok:
+                split_spans.append((i, i + 2))
+                i += 2
+                continue
+        i += 1
+    if not split_spans:
+        return None
+    if closing_quote or has_unquoted_parens:
+        return None
+    branches = []
+    pos = 0
+    for start, end in split_spans:
+        seg = raw_query[pos:start].strip()
+        if not seg:
+            return None
+        branches.append(seg)
+        pos = end
+    tail = raw_query[pos:].strip()
+    if not tail:
+        return None
+    branches.append(tail)
+    if len(branches) < 2 or len(branches) > _MAX_OR_BRANCHES:
+        return None
+    return branches
+
+
+def _evaluate_query_groups(strong_groups, weak_groups, meta, title_low, snippet_low, url_low,
+                           *, require_all_weak_non_year=False):
+    """Evaluate one compiled group set against a candidate.
+
+    Returns (accepted: bool, matched_strong: int, score: int).
+    """
+    matched_strong = 0
+    matched_high_spec = False
+    score = 0
+    for g in strong_groups:
+        ok, in_t, pts = _group_matches(g, title_low, snippet_low, url_low)
+        if ok:
+            matched_strong += 1
+            if g['specificity'] >= 3:
+                matched_high_spec = True
+            score += pts
+
+    matched_weak_non_year = 0
+    total_weak_non_year = 0
+    missing_subject = False
+    for g in weak_groups:
+        is_year = all(re.fullmatch(r'20[0-3]\d', t) for t in g['tokens'])
+        if not is_year:
+            total_weak_non_year += 1
+        ok, in_t, pts = _group_matches(g, title_low, snippet_low, url_low)
+        if ok:
+            if not is_year:
+                matched_weak_non_year += 1
+            score += 1 if not in_t else 2
+        elif g['tokens'] & _LOCATION_TERMS or (not strong_groups and g['tokens'] & {'天气', '模型'}):
+            missing_subject = True
+
+    # Japanese kana guard for non-Japanese queries
+    if (meta['has_cjk'] and not meta['has_kana'] and not meta['mentions_japan']
+            and _HIRAGANA_KATAKANA_RE.search(title_low)):
+        required_matches = matched_strong + (matched_weak_non_year if require_all_weak_non_year else 0)
+        if required_matches < 2 and not matched_high_spec:
+            return False, 0, 0
+
+    n_strong = len(strong_groups)
+    if n_strong == 0:
+        if total_weak_non_year == 0:
+            accepted = False
+        elif require_all_weak_non_year:
+            accepted = matched_weak_non_year == total_weak_non_year and not missing_subject
+        else:
+            accepted = matched_weak_non_year >= 1 and not missing_subject
+    else:
+        # A shared region, date or topical phrase cannot stand in for a missing merchant,
+        # person or model version. Generic search words only affect ranking unless explicitly required.
+        accepted = matched_strong == n_strong and not missing_subject
+        if accepted and require_all_weak_non_year and total_weak_non_year > 0:
+            accepted = matched_weak_non_year == total_weak_non_year
+    return accepted, matched_strong, score
+
+
+def _compile_query_matcher(raw_query):
+    """Compile query into either a preset subject+topics matcher, OR branch list, or single matcher."""
+    preset_spec = _lookup_preset_news_match_spec(raw_query)
+    if preset_spec is not None:
+        # Evaluate the language guard on the whole subject/topic pair.
+        return 'preset', [_extract_query_groups(f"{preset_spec['subject']} {topic}")
+                          for topic in preset_spec['topics']]
+    branches = _split_boolean_or_branches(raw_query)
+    if branches is not None:
+        compiled = []
+        valid = True
+        for b in branches:
+            sg, wg, meta = _extract_query_groups(b)
+            non_year_weak = sum(
+                1 for g in wg if not all(re.fullmatch(r'20[0-3]\d', t) for t in g['tokens'])
+            )
+            if not sg and non_year_weak == 0:
+                valid = False
+                break
+            compiled.append((sg, wg, meta))
+        if valid and compiled:
+            return 'or', compiled
+    return 'single', _extract_query_groups(raw_query)
+
+
 def filter_search_results(query, items, *, limit=5, deadline=None):
     """Filter and rank search candidates against the original query BEFORE truncating to limit."""
     if not items:
         return []
-    raw_query = ' '.join(str(query or '').split())
+    raw_query = ' '.join(unicodedata.normalize('NFKC', str(query or '')).split())
     query_low = raw_query.lower()
-    strong_groups, weak_groups, meta = _extract_query_groups(raw_query)
+    mode, compiled = _compile_query_matcher(raw_query)
 
     scored = []
     for idx, item in enumerate(items):
@@ -791,41 +953,26 @@ def filter_search_results(query, items, *, limit=5, deadline=None):
         except ValueError:
             url_low = ''
 
-        matched_strong = 0
-        matched_high_spec = False
-        score = 0
-        for g in strong_groups:
-            ok, in_t, pts = _group_matches(g, title_low, snippet_low, url_low)
-            if ok:
-                matched_strong += 1
-                if g['specificity'] >= 3:
-                    matched_high_spec = True
-                score += pts
-
-        matched_weak_non_year = 0
-        missing_subject = False
-        for g in weak_groups:
-            ok, in_t, pts = _group_matches(g, title_low, snippet_low, url_low)
-            if ok:
-                if not all(re.fullmatch(r'20[0-3]\d', t) for t in g['tokens']):
-                    matched_weak_non_year += 1
-                score += 1 if not in_t else 2
-            elif g['tokens'] & _LOCATION_TERMS or (not strong_groups and g['tokens'] & {'天气', '模型'}):
-                missing_subject = True
-
-        # Japanese kana guard for non-Japanese queries
-        if (meta['has_cjk'] and not meta['has_kana'] and not meta['mentions_japan']
-                and _HIRAGANA_KATAKANA_RE.search(title)):
-            if matched_strong < 2 and not matched_high_spec:
-                continue
-
-        n_strong = len(strong_groups)
-        if n_strong == 0:
-            accepted = matched_weak_non_year >= 1 and not missing_subject
+        if mode == 'single':
+            sg, wg, meta = compiled
+            accepted, matched_strong, score = _evaluate_query_groups(
+                sg, wg, meta, title_low, snippet_low, url_low,
+            )
         else:
-            # A shared region, date or topical phrase cannot stand in for a missing merchant,
-            # person or model version. Generic search words only affect ranking.
-            accepted = matched_strong == n_strong and not missing_subject
+            accepted, matched_strong, score = False, 0, 0
+            best = None
+            for b_sg, b_wg, b_meta in compiled:
+                b_ok, b_strong, b_score = _evaluate_query_groups(
+                    b_sg, b_wg, b_meta, title_low, snippet_low, url_low,
+                    require_all_weak_non_year=True,
+                )
+                if b_ok:
+                    cand_rank = (b_strong, b_score)
+                    if best is None or cand_rank > best:
+                        best = cand_rank
+            if best is not None:
+                accepted = True
+                matched_strong, score = best
 
         if not accepted:
             continue
@@ -2129,20 +2276,22 @@ class WebAccess:
         compact = _compact_news_query(query)
         if compact and len(compact) >= 2 and compact != query:
             attempts.append(compact)
-        for candidate in attempts:
+        for a_idx, candidate in enumerate(attempts):
             if time.monotonic() >= deadline:
                 break
+            attempt_slots = len(attempts) - a_idx
+            attempt_deadline = self._source_deadline(deadline, 4.5, attempt_slots)
             if not bing_items:
                 try:
-                    bing_deadline = self._source_deadline(deadline, 4.5, 2 if not google_items else 1)
+                    bing_deadline = self._source_deadline(attempt_deadline, 4.5, 2 if not google_items else 1)
                     bing_items = self._bing_news(candidate, bing_deadline, orig_query=query)
                 except Exception:
                     pass
             if time.monotonic() >= deadline:
                 break
-            if not google_items:
+            if not google_items and time.monotonic() < attempt_deadline:
                 try:
-                    google_items = self._google_news(candidate, self._source_deadline(deadline, 4.5), orig_query=query)
+                    google_items = self._google_news(candidate, self._source_deadline(attempt_deadline, 4.5), orig_query=query)
                 except Exception:
                     pass
             if bing_items or google_items:
@@ -2159,7 +2308,7 @@ class WebAccess:
             chosen.append(item)
         for item, _, _ in tagged:
             chosen.append(item)
-        return self._clean_results(chosen, limit=5, query=query, preserve_order=True)
+        return self._clean_results(chosen, limit=5, query=query, preserve_order=True, deadline=deadline)
 
     def _duck(self, query, deadline):
         _, headers, body = self._download('https://html.duckduckgo.com/html/?' + urlencode({'q': query}), deadline)
@@ -2257,7 +2406,16 @@ class WebAccess:
             if time.monotonic() >= deadline:
                 break
             try:
-                results = operation(query, self._source_deadline(deadline, seconds, len(providers) - i + 1))
+                if fresh and i == 0:
+                    # News RSS is the primary path for fresh queries; on short Watch budgets (<=6.5s)
+                    # keep News RSS from being quartered into sub-second slices across 2 attempts x 2 feeds.
+                    now_m = time.monotonic()
+                    rem_total = max(0.0, deadline - now_m - 0.05)
+                    news_slice = min(seconds, rem_total * 0.85) if rem_total <= 6.5 else min(seconds, rem_total / 2)
+                    op_deadline = now_m + news_slice
+                else:
+                    op_deadline = self._source_deadline(deadline, seconds, len(providers) - i + 1)
+                results = operation(query, op_deadline)
                 if results:
                     result.update(status='ok', results=results, provider=provider)
                     return result

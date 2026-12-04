@@ -95,7 +95,9 @@ def _record_model_cooldown(binary: str, target: str, exc: 'GeminiCLIError') -> N
             pass
     expires = time.monotonic() + duration
     with _COOLDOWN_LOCK:
-        _MODEL_COOLDOWNS[(binary, target)] = (expires, exc.kind, str(exc))
+        key = (binary, target)
+        if expires >= _MODEL_COOLDOWNS.get(key, (0.0, '', ''))[0]:
+            _MODEL_COOLDOWNS[key] = (expires, exc.kind, str(exc))
 
 
 def _clear_model_cooldown(binary: str, target: str) -> None:
@@ -539,8 +541,28 @@ def _attempt_timeout(remaining: float, *, has_more_candidates: bool) -> float:
     return min(remaining, cap)
 
 
+def _chat_generation(binary, body_file, *, api_key, model, background, timeout, deadline):
+    """Both initial generation and JSON repair charge the same deadline and cooldown policy."""
+    try:
+        rc, stdout, stderr = _run_cli(
+            binary, ['generate', '--output-format', 'json', '--body', '@' + str(body_file)],
+            api_key=api_key, cwd=body_file.parent, timeout=timeout,
+        )
+        if rc != 0:
+            raise _classify_cli_failure(rc, stdout, stderr)
+        _remaining(deadline)
+    except GeminiCLIError as exc:
+        if not background or exc.kind in ('provider_quota', 'provider_overloaded'):
+            _record_model_cooldown(binary, model, exc)
+        raise
+    if not background:
+        _clear_model_cooldown(binary, model)
+    return extract_text_from_cli_json(stdout)[0]
+
+
 def chat_plan(messages: list[dict], *, api_key: str, model: str = DEFAULT_TEXT_MODEL,
-              fallback_model: str = '', timeout: float = 90.0, binary: str | None = None) -> dict:
+              fallback_model: str = '', timeout: float = 90.0, binary: str | None = None,
+              background: bool = False, no_fallback: bool = False) -> dict:
     """Run one backend chat/planning turn through `gemini-api generate` and return a parsed JSON object."""
     deadline = time.monotonic() + float(timeout)
     _remaining(deadline)
@@ -550,7 +572,10 @@ def chat_plan(messages: list[dict], *, api_key: str, model: str = DEFAULT_TEXT_M
     if not api_key:
         raise GeminiCLIError('未配置 GEMINI_API_KEY。', status=503, stage='worker', kind='proxy_config')
     system_text, user_prompt = _build_conversation_prompt(messages)
-    all_candidates = _model_candidates(model, fallback_model, allow_builtin_fallbacks=True)
+    fixed_only = bool(background or no_fallback)
+    all_candidates = _model_candidates(
+        model, '' if fixed_only else fallback_model, allow_builtin_fallbacks=not fixed_only,
+    )
     models_to_try, cooled_info = _select_healthy_models(resolved, all_candidates)
     if not models_to_try:
         _raise_all_cooled(cooled_info)
@@ -578,29 +603,17 @@ def chat_plan(messages: list[dict], *, api_key: str, model: str = DEFAULT_TEXT_M
             body_file.write_text(json.dumps(body, ensure_ascii=False), encoding='utf-8')
             # Do NOT also pass `--stream=false` when `stream` is set inside `--body`:
             # `gemini-api v0.5.0` rejects duplicate keys across flags and `--body` with exit code 2.
-            args = [
-                'generate',
-                '--output-format', 'json',
-                '--body', '@' + str(body_file),
-            ]
             per_try = _attempt_timeout(_remaining(deadline), has_more_candidates=(idx + 1 < len(models_to_try)))
             try:
-                rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=per_try)
+                reply_text = _chat_generation(
+                    resolved, body_file, api_key=api_key, model=chosen_model,
+                    background=background, timeout=per_try, deadline=deadline,
+                )
             except GeminiCLIError as exc:
-                _record_model_cooldown(resolved, chosen_model, exc)
                 last_err = exc
                 if exc.retryable and idx + 1 < len(models_to_try):
                     continue
                 raise
-            if rc != 0:
-                err = _classify_cli_failure(rc, stdout, stderr)
-                _record_model_cooldown(resolved, chosen_model, err)
-                last_err = err
-                if err.retryable and idx + 1 < len(models_to_try):
-                    continue
-                raise err
-            _clear_model_cooldown(resolved, chosen_model)
-            reply_text, _ = extract_text_from_cli_json(stdout)
             try:
                 return parse_plan(reply_text)
             except AdapterOutputError:
@@ -623,19 +636,15 @@ def chat_plan(messages: list[dict], *, api_key: str, model: str = DEFAULT_TEXT_M
                 rep_file = tmp / f'repair-{idx}.json'
                 rep_file.write_text(json.dumps(repair_body, ensure_ascii=False), encoding='utf-8')
                 rem_repair = deadline - time.monotonic()
-                if rem_repair <= 1.0:
+                if rem_repair <= (1.5 if background else 1.0):
                     raise GeminiCLIError(
                         'Gemini API CLI 剩余时间不足，未继续执行 JSON 修复。',
                         status=504, stage='provider', kind='provider_timeout',
                     )
-                rc2, stdout2, stderr2 = _run_cli(
-                    resolved,
-                    ['generate', '--output-format', 'json', '--body', '@' + str(rep_file)],
-                    api_key=api_key, cwd=tmp, timeout=min(40.0, rem_repair),
+                repaired_text = _chat_generation(
+                    resolved, rep_file, api_key=api_key, model=chosen_model,
+                    background=background, timeout=min(40.0, rem_repair), deadline=deadline,
                 )
-                if rc2 != 0:
-                    raise _classify_cli_failure(rc2, stdout2, stderr2)
-                repaired_text, _ = extract_text_from_cli_json(stdout2)
                 try:
                     return parse_plan(repaired_text)
                 except AdapterOutputError:
