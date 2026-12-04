@@ -43,6 +43,8 @@ FORBIDDEN_EXACT_FILES = frozenset({
     'server/pay_http.py',
     'server/tenant_boundary.py',
     'server/pdf_worker.py',
+    'server/case_review_policy.py',
+    'server/test_case_review_policy.py',
     'tests/test_security_and_backup.py',
     'tests/test_multi_tenant.py',
     'tests/test_qr_render.py',
