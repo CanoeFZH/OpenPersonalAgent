@@ -9,18 +9,22 @@ import stat
 _ROLE_FILES = ('admin.token', 'metrics.token', 'runner.token', 'mcp.token')
 _RESERVED_FILES = {
     *_ROLE_FILES, 'model.json', 'harnesses.json',
-    'gemini_api.json', 'mcp_policy.json', 'state.sqlite3', 'state.sqlite3-wal',
+    'gemini_api.json', 'mcp_policy.json', 'search_provider.json', 'state.sqlite3', 'state.sqlite3-wal',
     'state.sqlite3-shm', 'backup.key',
 }
 
 
 def _read_token_file(path):
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-    with os.fdopen(os.open(path, flags), 'rb') as stream:
-        info = os.fstat(stream.fileno())
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
             raise ValueError('Invalid service token file')
-        raw = stream.read(4097)
+        with open(fd, 'rb', closefd=False) as stream:
+            raw = stream.read(4097)
+    finally:
+        os.close(fd)
     if len(raw) > 4096:
         raise ValueError('Invalid service token file')
     return raw.strip(), info

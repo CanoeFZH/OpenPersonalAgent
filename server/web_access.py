@@ -487,12 +487,19 @@ _CN_WEAK_TOKENS = frozenset({
     '查一下', '搜一下', '看看', '解释', '调研', '公开', '特价', '信息', '内容', '资料',
     '测试', '餐厅', '饭店', '酒店', '旅游', '购物', '天气', '特性', '新特性', '版本',
 })
-_LOCATION_GROUPS = (
+_COUNTRY_LOCATION_GROUPS = (
     ('china', 'chinese', '中国'), ('us', 'usa', '美国'), ('japan', '日本'), ('singapore', '新加坡'),
+)
+_CITY_LOCATION_GROUPS = (
     ('beijing', '北京'), ('shanghai', '上海'), ('tokyo', '东京'), ('shenzhen', '深圳'),
     ('guangzhou', '广州'), ('hangzhou', '杭州'), ('chengdu', '成都'),
 )
+_LOCATION_GROUPS = _COUNTRY_LOCATION_GROUPS + _CITY_LOCATION_GROUPS
 _LOCATION_TERMS = frozenset(token for group in _LOCATION_GROUPS for token in group)
+_COMMERCIAL_TIER1_SEMANTIC_CUES = {
+    '毛利': ('赚钱', '盈利'),
+}
+_STANDALONE_OR_RE = re.compile(r'(?:^|\s)OR(?:\s|$)')
 _BILINGUAL_ALIAS_CLUSTERS = (
     ('nvidia', '英伟达', '辉达'),
     ('amd', '超威'),
@@ -926,13 +933,128 @@ def _compile_query_matcher(raw_query):
     return 'single', _extract_query_groups(raw_query)
 
 
-def filter_search_results(query, items, *, limit=5, deadline=None):
+def _location_group_in_text(group, text_low):
+    return any(_token_in_text(tok, text_low, '') for tok in group)
+
+
+def _commercial_location_conflict(targets, peers, title_low, snippet_low):
+    if not targets:
+        return False
+    # A location-bearing title takes precedence. A neutral title leaves the
+    # decision to the snippet. In either field a comparison may include the target.
+    for field in (title_low, snippet_low):
+        mentioned = {group for group in peers if _location_group_in_text(group, field)}
+        if mentioned:
+            return mentioned.isdisjoint(targets)
+    return False
+
+
+def _evaluate_commercial_single(strong_groups, weak_groups, meta, raw_query, title_low, snippet_low, url_low,
+                                *, require_all_weak_non_year=False):
+    """Two-tier bounded relevance gate for commercial semantic search (PA-143).
+
+    Returns (tier: int, matched_strong: int, score: int) where tier=2 is strict match,
+    tier=1 is bounded semantic recall, and tier=0 is rejected.
+    """
+    query_tokens = {token for group in strong_groups + weak_groups for token in group['tokens']}
+    query_countries = [g for g in _COUNTRY_LOCATION_GROUPS if not query_tokens.isdisjoint(g)]
+    query_cities = [g for g in _CITY_LOCATION_GROUPS if not query_tokens.isdisjoint(g)]
+    visible_low = title_low + ' ' + snippet_low
+
+    if (_commercial_location_conflict(query_countries, _COUNTRY_LOCATION_GROUPS, title_low, snippet_low)
+            or _commercial_location_conflict(query_cities, _CITY_LOCATION_GROUPS, title_low, snippet_low)):
+        return 0, 0, 0
+
+    n_strong = len(strong_groups)
+    strict_location_only = bool(query_cities or len(query_countries) > 1 or (query_countries and n_strong <= 1))
+    if strict_location_only:
+        all_targets = query_countries + query_cities
+        if not all(_location_group_in_text(g, visible_low) for g in all_targets):
+            return 0, 0, 0
+
+    # Tier 2 uses the original strict match for the single query or OR/preset branch.
+    strict_ok, strict_strong, strict_score = _evaluate_query_groups(
+        strong_groups, weak_groups, meta, title_low, snippet_low, url_low,
+        require_all_weak_non_year=require_all_weak_non_year,
+    )
+    if strict_ok:
+        return 2, strict_strong, strict_score
+
+    # Tier 1 is reserved for ordinary single queries with at least two strong groups.
+    if require_all_weak_non_year or strict_location_only or n_strong < 2 or _STANDALONE_OR_RE.search(raw_query):
+        return 0, 0, 0
+    if (meta['has_cjk'] and not meta['has_kana'] and not meta['mentions_japan']
+            and _HIRAGANA_KATAKANA_RE.search(title_low) and strict_strong == strict_score == 0):
+        return 0, 0, 0
+
+    # Check strong-group hits strictly on visible title/snippet (URL-only hits never qualify for Tier 1)
+    vis_matched = 0
+    vis_score = 0
+    missed_groups = []
+    for g in strong_groups:
+        ok, _, pts = _group_matches(g, title_low, snippet_low, '')
+        if ok:
+            vis_matched += 1
+            vis_score += pts
+        else:
+            missed_groups.append(g)
+    for wg in weak_groups:
+        ok, in_t, _ = _group_matches(wg, title_low, snippet_low, '')
+        if ok:
+            vis_score += 2 if in_t else 1
+
+    # Tier 1 Case A: all strong groups matched visibly; only a single country term was omitted
+    if vis_matched == n_strong:
+        return 1, vis_matched, vis_score
+
+    # Tier 1 Case B: at most 1 strong group missed (>=2 matched) WITH explicit semantic cue + location evidence
+    if vis_matched >= max(2, n_strong - 1) and len(missed_groups) == 1:
+        missed_tokens = missed_groups[0]['tokens']
+        cue_hit = False
+        for key_tok, cues in _COMMERCIAL_TIER1_SEMANTIC_CUES.items():
+            if key_tok in missed_tokens and any(_token_in_text(c, visible_low, '') for c in cues):
+                cue_hit = True
+                break
+        if not cue_hit:
+            return 0, 0, 0
+        if query_countries and not _location_group_in_text(query_countries[0], visible_low):
+            # '国内' acts as weak evidence ONLY when query explicitly has both '中国' and '国内'
+            # and visible text has no conflicting country (already verified above).
+            query_has_cn_domestic = (
+                '中国' in query_countries[0]
+                and any('国内' in wg['tokens'] for wg in weak_groups)
+            )
+            if not (query_has_cn_domestic and _token_in_text('国内', visible_low, '')):
+                return 0, 0, 0
+        return 1, vis_matched, vis_score
+
+    return 0, 0, 0
+
+
+def _unique_search_results(rows, limit):
+    chosen, seen_urls, seen_titles = [], set(), set()
+    if limit <= 0:
+        return chosen
+    for row in rows:
+        title_key = re.sub(r'\s+', '', str(row.get('title') or '')).casefold()
+        if not title_key or row['url'] in seen_urls or title_key in seen_titles:
+            continue
+        chosen.append(row)
+        seen_urls.add(row['url'])
+        seen_titles.add(title_key)
+        if len(chosen) == limit:
+            break
+    return chosen
+
+
+def filter_search_results(query, items, *, limit=5, deadline=None, commercial=False):
     """Filter and rank search candidates against the original query BEFORE truncating to limit."""
     if not items:
         return []
     raw_query = ' '.join(unicodedata.normalize('NFKC', str(query or '')).split())
     query_low = raw_query.lower()
     mode, compiled = _compile_query_matcher(raw_query)
+    branches = (compiled,) if mode == 'single' else compiled
 
     scored = []
     for idx, item in enumerate(items):
@@ -953,35 +1075,33 @@ def filter_search_results(query, items, *, limit=5, deadline=None):
         except ValueError:
             url_low = ''
 
-        if mode == 'single':
-            sg, wg, meta = compiled
-            accepted, matched_strong, score = _evaluate_query_groups(
-                sg, wg, meta, title_low, snippet_low, url_low,
-            )
-        else:
-            accepted, matched_strong, score = False, 0, 0
-            best = None
-            for b_sg, b_wg, b_meta in compiled:
-                b_ok, b_strong, b_score = _evaluate_query_groups(
-                    b_sg, b_wg, b_meta, title_low, snippet_low, url_low,
-                    require_all_weak_non_year=True,
+        best = None
+        for sg, wg, meta in branches:
+            if commercial:
+                tier, matched_strong, score = _evaluate_commercial_single(
+                    sg, wg, meta, raw_query, title_low, snippet_low, url_low,
+                    require_all_weak_non_year=(mode != 'single'),
                 )
-                if b_ok:
-                    cand_rank = (b_strong, b_score)
-                    if best is None or cand_rank > best:
-                        best = cand_rank
-            if best is not None:
-                accepted = True
-                matched_strong, score = best
+            else:
+                accepted, matched_strong, score = _evaluate_query_groups(
+                    sg, wg, meta, title_low, snippet_low, url_low,
+                    require_all_weak_non_year=(mode != 'single'),
+                )
+                tier = 2 if accepted else 0
+            rank = (tier, matched_strong, score)
+            if tier and (best is None or rank > best):
+                best = rank
 
-        if not accepted:
+        if best is None:
             continue
         is_direct = 0 if (urlsplit(url).hostname or '').lower() == 'news.google.com' else 1
         pub_key = str(item.get('published_at') or '')
-        scored.append((matched_strong, score, is_direct, pub_key, -idx, item))
+        scored.append((*best, is_direct, pub_key, -idx, item))
 
-    scored.sort(key=lambda row: (row[0], row[1], row[2], row[3], row[4]), reverse=True)
-    return [row[5] for row in scored[:limit]]
+    scored.sort(key=lambda row: row[:-1], reverse=True)
+    if commercial:
+        return _unique_search_results((row[-1] for row in scored), limit)
+    return [row[-1] for row in scored[:limit]]
 
 
 def _sanitize_validator(value):
@@ -2169,7 +2289,7 @@ class WebAccess:
             raw = urljoin('https://html.duckduckgo.com', raw)
         return _search_target_url(raw)
 
-    def _clean_results(self, items, *, limit=5, query=None, preserve_order=False, deadline=None):
+    def _clean_results(self, items, *, limit=5, query=None, preserve_order=False, deadline=None, commercial=False):
         results = []
         for item in items:
             if deadline is not None:
@@ -2196,22 +2316,18 @@ class WebAccess:
                 entry['snippet_only'] = True
             results.append(entry)
         if query is not None:
-            filtered = filter_search_results(query, results, limit=len(results), deadline=deadline)
+            filtered = filter_search_results(
+                query, results, limit=limit if commercial else len(results), deadline=deadline, commercial=commercial,
+            )
+            if commercial:
+                # Commercial rank determines which duplicate survives, even for RSS-style callers.
+                return filtered
             if preserve_order:
                 allowed = {id(r) for r in filtered}
                 results = [r for r in results if id(r) in allowed]
             else:
                 results = filtered
-        chosen, seen, seen_titles = [], set(), set()
-        for row in results:
-            title_key = re.sub(r'\s+', '', row['title']).casefold()
-            if row['url'] not in seen and title_key not in seen_titles:
-                chosen.append(row)
-                seen.add(row['url'])
-                seen_titles.add(title_key)
-                if len(chosen) >= limit:
-                    break
-        return chosen
+        return _unique_search_results(results, limit)
 
     def _parse_rss(self, body):
         try:
@@ -2364,7 +2480,7 @@ class WebAccess:
         prov_names = list(dict.fromkeys(str(item.get('provider') or 'Public API') for item in cleaned))
         return cleaned, ' + '.join(prov_names[:3])
 
-    def search(self, query, *, timeout=None):
+    def search(self, query, *, timeout=None, allow_commercial=True):
         result = {'status': 'error', 'query': '', 'results': [], 'provider': '', 'retrieved_at': timestamp()}
         if not isinstance(query, str) or not query.strip() or len(query) > 500:
             result['error'] = '请输入不超过500字符的明确搜索内容。'
@@ -2373,7 +2489,7 @@ class WebAccess:
         deadline = _read_deadline(self.timeout, timeout)
 
         # 0) Optional configured commercial search provider (host-only, OFF by default, zero requests without key)
-        if not self.strict_tenant_egress and isinstance(self.search_config, dict) and self.search_config.get('api_key'):
+        if allow_commercial and not self.strict_tenant_egress and isinstance(self.search_config, dict) and self.search_config.get('api_key'):
             from . import search_providers
             try:
                 raw_commercial = search_providers.search_commercial(
@@ -2383,7 +2499,9 @@ class WebAccess:
                     resolver=self.resolver,
                     requester=self.commercial_requester,
                 )
-                cleaned_comm = self._clean_results(raw_commercial, limit=5, query=query, deadline=deadline)
+                cleaned_comm = self._clean_results(
+                    raw_commercial, limit=5, query=query, deadline=deadline, commercial=True,
+                )
                 if cleaned_comm:
                     result.update(
                         status='ok',

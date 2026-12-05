@@ -468,7 +468,9 @@ class WatchRadarEngine:
                 q = policy.sanitize_outbound_query(source.get('query') or '')
                 if not q:
                     return {'source': source, 'status': 'error', 'error': 'invalid_query', 'items': [], 'http_status': 400}
-                resp = self._call_with_timeout(self.web.search, q, timeout_s=call_timeout)
+                resp = self._call_with_timeout(
+                    self.web.search, q, timeout_s=call_timeout, allow_commercial=False,
+                )
                 if not isinstance(resp, dict) or resp.get('status') != 'ok':
                     return {'source': source, 'status': 'error', 'error': (resp or {}).get('error') or 'search_error', 'items': [], 'http_status': 502}
                 items = []

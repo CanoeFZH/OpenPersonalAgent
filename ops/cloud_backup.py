@@ -104,6 +104,7 @@ PROHIBITED_SERVICE_TOKEN_NAMES = frozenset({
     'model.json',
     'harnesses.json',
     'gemini_api.json',
+    'search_provider.json',
     'upstream.json',
     'alipay.json',
     'plans.json',
@@ -135,7 +136,9 @@ RUNTIME_OPTIONAL_FILES = frozenset({
     'runtime/mcp.token',
     'runtime/mcp_policy.json',
     'runtime/gemini_api.json',
+    'runtime/search_provider.json',
 })
+SEARCH_PROVIDERS = frozenset({'tavily', 'brave', 'serper', 'bocha', 'exa'})
 CUSTOM_SERVICE_TOKEN_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 INBOX_BLOB_RE = re.compile(r'^runtime/inbox-files/[0-9a-f]{32}\.bin$')
 INBOX_BASENAME_RE = re.compile(r'^[0-9a-f]{32}\.bin$')
@@ -367,6 +370,7 @@ def is_allowed_archive_member(name, *, tenant=False):
         name in REQUIRED_FILES
         or name == WECHAT_STATE_RELPATH
         or name in RUNTIME_OPTIONAL_FILES
+        or name == 'runtime/search.key'
         or name == MANIFEST_NAME
         or INBOX_BLOB_RE.fullmatch(name) is not None
         or WECHAT_CACHE_RE.fullmatch(name) is not None
@@ -1496,6 +1500,42 @@ def _staged_service_config(runtime_dir):
     return sorted(referenced), targets.keys()
 
 
+def _staged_search_key_ref(runtime_dir):
+    spath = Path(runtime_dir) / 'search_provider.json'
+    if not os.path.lexists(spath):
+        return None
+    raw, info = read_regular_bytes(spath, max_bytes=4096)
+    if info.st_nlink != 1 or (os.name != 'nt' and stat.S_IMODE(info.st_mode) != 0o600):
+        raise BackupError('runtime/search_provider.json 必须为独立文件且权限 0600')
+    scfg = _strict_json(raw, 'runtime/search_provider.json')
+    if not isinstance(scfg, dict) or set(scfg.keys()) != {'provider', 'key_file'}:
+        raise BackupError('runtime/search_provider.json 结构无效')
+    provider = scfg['provider']
+    key_file = scfg['key_file']
+    if not isinstance(provider, str) or provider != provider.strip() or provider not in SEARCH_PROVIDERS:
+        raise BackupError('runtime/search_provider.json 的 provider 不受支持')
+    if (not isinstance(key_file, str)
+            or CUSTOM_SERVICE_TOKEN_NAME_RE.fullmatch(key_file) is None
+            or key_file.casefold() in PROHIBITED_SERVICE_TOKEN_NAMES
+            or not is_allowed_archive_member('runtime/' + key_file)):
+        raise BackupError('runtime/search_provider.json 引用了不受支持或禁止的密钥文件')
+    return 'runtime/' + key_file
+
+
+def _verify_search_key_token(root, disk_files, rel, role_tokens):
+    if rel not in disk_files:
+        raise BackupError(f'商业搜索配置引用的密钥文件缺失：{rel}')
+    raw, info = read_regular_bytes(root / rel, max_bytes=4096)
+    if info.st_nlink != 1 or (os.name != 'nt' and stat.S_IMODE(info.st_mode) != 0o600):
+        raise BackupError(f'商业搜索密钥文件必须为独立文件且权限 0600：{rel}')
+    token = raw.strip()
+    if not re.fullmatch(rb'[!-~]{16,512}', token):
+        raise BackupError('商业搜索配置引用的密钥文件格式无效')
+    if any(hmac.compare_digest(token, role_token.encode('ascii')) for role_token in role_tokens.values()):
+        raise BackupError('商业搜索密钥与角色令牌冲突')
+    return token.decode('ascii')
+
+
 def _verify_runtime_token(root, disk_files, rel, role_tokens):
     if rel not in disk_files:
         raise BackupError(f'运行配置引用的令牌文件缺失：{rel}')
@@ -1854,8 +1894,17 @@ def verify_staged_state(
     # Optional runtime config-to-token reference checks (including custom operator-named service tokens!)
     optional_present = sorted(f for f in disk_files if f in RUNTIME_OPTIONAL_FILES)
     referenced_tokens, harness_targets = _staged_service_config(root / 'runtime')
+    search_key_rel = _staged_search_key_ref(root / 'runtime')
+    if search_key_rel is not None and expected_tid is not None:
+        raise BackupError('租户归档禁止包含宿主商业搜索配置')
+    all_referenced_tokens = set(referenced_tokens)
+    search_key_token = None
+    if search_key_rel is not None:
+        all_referenced_tokens.add(search_key_rel)
+        search_key_token = _verify_search_key_token(root, disk_files, search_key_rel, role_tokens)
     for rel in referenced_tokens:
-        _verify_runtime_token(root, disk_files, rel, role_tokens)
+        if rel != search_key_rel:
+            _verify_runtime_token(root, disk_files, rel, role_tokens)
 
     if 'runtime/mcp_policy.json' in disk_files:
         policy_doc = _read_config_json(root / 'runtime/mcp_policy.json', 32 * 1024)
@@ -1873,13 +1922,13 @@ def verify_staged_state(
             mcfg = json.loads(read_regular_bytes(root / 'runtime/model.json', max_bytes=65536)[0].decode('utf-8'))
             _validate_model_json(mcfg, tenant_mode=False)
 
-    # Reject any non-standard file under runtime/ that is NOT explicitly referenced by harnesses.json/gemini_api.json!
+    # Reject any non-standard file under runtime/ that is NOT explicitly referenced by harnesses.json/gemini_api.json/search_provider.json!
     for rel in disk_files:
         if (rel.startswith('runtime/')
                 and rel not in REQUIRED_FILES
                 and rel not in RUNTIME_OPTIONAL_FILES
                 and INBOX_BLOB_RE.fullmatch(rel) is None
-                and rel not in referenced_tokens):
+                and rel not in all_referenced_tokens):
             raise BackupError(f'归档包含未在运行配置中引用的非白名单文件：{rel}')
 
     # Optional WeChat state validation (pure JSON, NEVER instantiate Bridge)
@@ -1935,6 +1984,8 @@ def verify_staged_state(
         for rname, rtok in role_tokens.items():
             if hashlib.sha256(rtok.encode('utf-8')).hexdigest() in device_hashes:
                 raise BackupError(f'runtime/{rname}.token 与已配对设备令牌冲突')
+        if search_key_token is not None and hashlib.sha256(search_key_token.encode('ascii')).hexdigest() in device_hashes:
+            raise BackupError('商业搜索密钥与已配对设备令牌冲突')
 
         # Check the application's SHA-256 fingerprint for every referenced inbox blob.
         rows = db.execute(
@@ -2047,11 +2098,13 @@ def _estimate_source_bytes(runtime_dir, wechat_dir=None):
     return total
 
 
-def _copy_private_regular(src_path, dst_path, *, service_token=False):
+def _copy_private_regular(src_path, dst_path, *, service_token=False, require_private_single_link=False):
     fd, st = open_regular_nofollow(src_path)
     with os.fdopen(fd, 'rb') as reader:
-        if service_token and st.st_nlink != 1:
-            raise BackupError(f'服务令牌文件不能有其他硬链接：{src_path}')
+        if (service_token or require_private_single_link) and st.st_nlink != 1:
+            raise BackupError(f'服务配置或令牌文件不能有其他硬链接：{src_path}')
+        if require_private_single_link and os.name != 'nt' and stat.S_IMODE(st.st_mode) != 0o600:
+            raise BackupError(f'文件权限必须严格为 0600：{src_path}')
         dst = Path(dst_path)
         dst.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         os.chmod(dst.parent, 0o700)
@@ -2300,14 +2353,43 @@ def capture_hot_consistent_stage(
                 _copy_private_regular(runtime / 'admin.token', attempt_dir / 'runtime/admin.token')
                 for rel in sorted(RUNTIME_OPTIONAL_FILES):
                     src_opt = runtime / Path(rel).name
-                    if src_opt.exists() or src_opt.is_symlink():
-                        _copy_private_regular(src_opt, attempt_dir / rel)
+                    if expected_tid is not None and rel == 'runtime/search_provider.json':
+                        if os.path.lexists(src_opt):
+                            raise BackupError(f'租户 runtime 包含禁止的宿主文件：{rel}')
+                        continue
+                    if os.path.lexists(src_opt):
+                        _copy_private_regular(
+                            src_opt,
+                            attempt_dir / rel,
+                            require_private_single_link=(rel == 'runtime/search_provider.json'),
+                        )
                 referenced_service_tokens, harness_targets = _staged_service_config(attempt_dir / 'runtime')
+                search_key_rel = _staged_search_key_ref(attempt_dir / 'runtime')
+                if search_key_rel is not None and expected_tid is not None:
+                    raise BackupError('租户备份禁止包含宿主商业搜索配置')
+                copied_tokens = set()
                 for rel in referenced_service_tokens:
+                    strict = (rel == search_key_rel)
                     try:
-                        _copy_private_regular(runtime / Path(rel).name, attempt_dir / rel, service_token=True)
+                        _copy_private_regular(
+                            runtime / Path(rel).name,
+                            attempt_dir / rel,
+                            service_token=True,
+                            require_private_single_link=strict,
+                        )
                     except FileNotFoundError as exc:
                         raise BackupError(f'运行配置引用的服务令牌文件不存在：{rel}') from exc
+                    copied_tokens.add(rel)
+                if search_key_rel is not None and search_key_rel not in copied_tokens:
+                    try:
+                        _copy_private_regular(
+                            runtime / Path(search_key_rel).name,
+                            attempt_dir / search_key_rel,
+                            service_token=True,
+                            require_private_single_link=True,
+                        )
+                    except FileNotFoundError as exc:
+                        raise BackupError(f'商业搜索配置引用的密钥文件不存在：{search_key_rel}') from exc
 
                 # Inspect staged DB: table counts, tenant identity, inbox blobs, and WeChat scope reconciliation!
                 with closing(sqlite3.connect(dst_db_path.as_uri() + '?mode=ro&immutable=1', uri=True)) as staged_ro:

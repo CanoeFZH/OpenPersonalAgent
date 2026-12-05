@@ -662,14 +662,16 @@ def _read_db_device_hashes(db_path: Path) -> set[str]:
         raise TenantError(f'读取设备令牌哈希失败（{db_path}）：{exc}') from exc
 
 
-def _collect_state_dir_credentials(runtime_dir: Path, *, tenant: bool) -> tuple[set[str], set[str]]:
+def _collect_state_dir_credentials(
+    runtime_dir: Path, *, tenant: bool, peer_hashes: set[str] | None = None,
+) -> tuple[set[str], set[str]]:
     """Collect every configured role and device credential before issuing a new token."""
     tokens: set[str] = set()
     hashes: set[str] = set()
     if runtime_dir.is_symlink() or not runtime_dir.is_dir():
         raise TenantError(f'状态目录无效或为符号链接：{runtime_dir}')
     if tenant:
-        for name in ('harnesses.json', 'gemini_api.json', 'runner.token', 'metrics.token'):
+        for name in ('harnesses.json', 'gemini_api.json', 'search_provider.json', 'runner.token', 'metrics.token'):
             if os.path.lexists(runtime_dir / name):
                 raise TenantError(f'租户运行目录含有主实例配置：{name}')
     for fname in ('admin.token', 'mcp.token', 'bridge.token', 'billing.key', 'runner.token', 'metrics.token'):
@@ -683,7 +685,9 @@ def _collect_state_dir_credentials(runtime_dir: Path, *, tenant: bool) -> tuple[
         if tenant and tok in tokens:
             raise TenantError('租户角色凭据重复')
         tokens.add(tok)
+    search_hash = None
     if not tenant:
+        role_tokens = tokens.copy()
         for config, limit in (('harnesses.json', 256 * 1024), ('gemini_api.json', 64 * 1024)):
             try:
                 raw = read_regular_file_bounded(runtime_dir / config, max_bytes=limit, label=config)
@@ -706,11 +710,51 @@ def _collect_state_dir_credentials(runtime_dir: Path, *, tenant: bool) -> tuple[
                 if not re.fullmatch(rb'[!-~]{16,4096}', raw):
                     raise TenantError(f'{config} 服务凭据格式无效')
                 tokens.add(raw.decode('ascii'))
+        sp_path = runtime_dir / 'search_provider.json'
+        if os.path.lexists(sp_path):
+            sp_raw = read_regular_file_bounded(sp_path, max_bytes=4096, label='search_provider.json', mode=0o600)
+            sp_doc = parse_strict_json(sp_raw, 'search_provider.json')
+            if not isinstance(sp_doc, dict) or set(sp_doc.keys()) != {'provider', 'key_file'}:
+                raise TenantError('search_provider.json 商业搜索配置无效')
+            provider = sp_doc['provider']
+            key_file = sp_doc['key_file']
+            if (not isinstance(provider, str) or provider != provider.strip()
+                    or provider not in ('tavily', 'brave', 'serper', 'bocha', 'exa')):
+                raise TenantError('search_provider.json 的 provider 不受支持')
+            prohibited_search_names = {
+                'admin.token', 'metrics.token', 'runner.token', 'mcp.token', 'bridge.token',
+                'billing.key', 'backup.key', 'claim_seal.key',
+                'mcp_policy.json', 'model.json', 'harnesses.json', 'gemini_api.json', 'search_provider.json',
+                'upstream.json', 'alipay.json', 'plans.json', 'capacity.json', 'registry.json', 'applied.json',
+                'state.sqlite3', 'state.sqlite3-wal', 'state.sqlite3-shm',
+                'billing.sqlite3', 'billing.sqlite3-wal', 'billing.sqlite3-shm',
+            }
+            if (not isinstance(key_file, str)
+                    or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', key_file)
+                    or key_file.casefold() in prohibited_search_names):
+                raise TenantError('search_provider.json 引用的商业搜索密钥路径无效')
+            key_path = runtime_dir / key_file
+            _check_no_symlink_components(key_path, '商业搜索凭据')
+            try:
+                raw_skey = read_regular_file_bounded(
+                    key_path, max_bytes=4096, label='商业搜索凭据', mode=0o600,
+                ).strip()
+            except FileNotFoundError as exc:
+                raise TenantError(f'search_provider.json 引用的商业搜索密钥缺失：{key_file}') from exc
+            if not re.fullmatch(rb'[!-~]{16,512}', raw_skey):
+                raise TenantError('search_provider.json 商业搜索凭据格式无效')
+            search_key = raw_skey.decode('ascii')
+            search_hash = sha256_text(search_key)
+            if search_key in role_tokens or (peer_hashes and search_hash in peer_hashes):
+                raise TenantError('宿主商业搜索密钥与角色或租户设备凭据冲突')
+            tokens.add(search_key)
     hashes.update(sha256_text(token) for token in tokens)
     db_path = runtime_dir / 'state.sqlite3'
     if tenant and not db_path.is_file():
         raise TenantError(f'租户缺少数据库：{db_path}')
     device_hashes = _read_db_device_hashes(db_path)
+    if search_hash in device_hashes:
+        raise TenantError('宿主商业搜索密钥与已配对设备令牌冲突')
     if tenant and device_hashes & hashes:
         raise TenantError('租户设备与角色凭据重复')
     hashes.update(device_hashes)
@@ -1223,7 +1267,8 @@ def _collect_all_forbidden_credentials(
     tenants_root: Path,
     reg: dict[str, Any],
     *,
-    exclude_tenant: str | None = None,
+    target_tenant: str | None = None,
+    replacing_file: str | None = None,
     owner_state_dir: Path | None = None,
 ) -> tuple[set[str], set[str], bool]:
     """Collect credentials across peers + owner for collision checks."""
@@ -1232,27 +1277,32 @@ def _collect_all_forbidden_credentials(
     # The previous gateway configuration remains live between delete and apply.
     applied = load_applied(tenants_root)
     peer_ids = set(reg['tenants']) | set(applied.get('active_tenants', [])) | set(applied.get('managed_subnets', {}))
+    retained_hashes = set()
     for tid in peer_ids:
-        if tid == exclude_tenant:
-            continue
         rdir = tenant_runtime_dir(tenants_root, tid)
         ptoks, phashes = _collect_state_dir_credentials(rdir, tenant=True)
+        if tid == target_tenant and replacing_file and os.path.lexists(rdir / replacing_file):
+            # The collector already rejected duplicate roles and paired devices in this tenant.
+            replaced = read_strict_token_file(rdir / replacing_file, replacing_file, mode=0o600)
+            phashes = phashes - {sha256_text(replaced)}
+            ptoks = ptoks - {replaced}
+        retained_hashes.update(phashes)
         tokens.update(ptoks)
         hashes.update(phashes)
         hashes.update(reg['tenants'].get(tid, {}).get('revoked_token_hashes', ()))
     owner_checked = False
     owner_rt = _resolve_owner_runtime_dir(owner_state_dir)
     if owner_rt is not None:
-        otoks, ohashes = _collect_state_dir_credentials(owner_rt, tenant=False)
+        otoks, ohashes = _collect_state_dir_credentials(owner_rt, tenant=False, peer_hashes=retained_hashes)
         tokens.update(otoks)
         hashes.update(ohashes)
         owner_checked = True
     return tokens, hashes, owner_checked
 
 
-def _generate_unique_token(forbidden_tokens: set[str], forbidden_hashes: set[str]) -> str:
+def _generate_unique_token(forbidden_tokens: set[str], forbidden_hashes: set[str], *, prefix: str = '') -> str:
     for _ in range(32):
-        cand = secrets.token_urlsafe(32)
+        cand = prefix + secrets.token_urlsafe(32)
         if cand not in forbidden_tokens and sha256_text(cand) not in forbidden_hashes:
             return cand
     raise TenantError('无法生成全局唯一的随机令牌')
@@ -2227,22 +2277,18 @@ def billing_enable(
         bk_path = rdir / 'billing.key'
         reuse_key = bool(keep_existing_key and os.path.lexists(bk_path))
         vkey = ''
+        forbidden_tokens, forbidden_hashes, _ = _collect_all_forbidden_credentials(
+            root, reg, target_tenant=tid, replacing_file=None if reuse_key else 'billing.key',
+            owner_state_dir=owner_state_dir,
+        )
         if not reuse_key:
-            forbidden_tokens, forbidden_hashes, _ = _collect_all_forbidden_credentials(
-                root, reg, exclude_tenant=tid, owner_state_dir=owner_state_dir,
-            )
-            self_tokens, self_hashes = _collect_state_dir_credentials(rdir, tenant=True)
-            forbidden_tokens.update(self_tokens)
-            forbidden_hashes.update(self_hashes)
-            forbidden_hashes.update(entry.get('revoked_token_hashes', ()))
-
             if os.path.lexists(bk_path):
                 old_k = read_strict_token_file(bk_path, f'{tid}/billing.key', mode=0o600)
                 entry['revoked_token_hashes'] = sorted(set(entry['revoked_token_hashes']) | {sha256_text(old_k)})
                 forbidden_tokens.add(old_k)
                 forbidden_hashes.add(sha256_text(old_k))
 
-            vkey = 'pa-vk-' + _generate_unique_token(forbidden_tokens, forbidden_hashes)
+            vkey = _generate_unique_token(forbidden_tokens, forbidden_hashes, prefix='pa-vk-')
 
         args = ['upsert-account', tid, '--currency', bcfg['currency'], '--rpm', str(rpm), '--note', note]
         if entry.get('instance_id'):
@@ -2429,17 +2475,14 @@ def billing_rotate_key(
             raise TenantError(f'租户 {tid} 未启用托管计费')
         rdir = tenant_runtime_dir(root, tid)
         forbidden_tokens, forbidden_hashes, _ = _collect_all_forbidden_credentials(
-            root, reg, exclude_tenant=tid, owner_state_dir=owner_state_dir,
+            root, reg, target_tenant=tid, replacing_file='billing.key', owner_state_dir=owner_state_dir,
         )
-        self_tokens, self_hashes = _collect_state_dir_credentials(rdir, tenant=True)
-        forbidden_tokens.update(self_tokens)
-        forbidden_hashes.update(self_hashes)
-        forbidden_hashes.update(entry.get('revoked_token_hashes', ()))
         bk_path = rdir / 'billing.key'
         if os.path.lexists(bk_path):
             old_k = read_strict_token_file(bk_path, f'{tid}/billing.key', mode=0o600)
+            forbidden_hashes.add(sha256_text(old_k))
             entry['revoked_token_hashes'] = sorted(set(entry['revoked_token_hashes']) | {sha256_text(old_k)})
-        new_k = 'pa-vk-' + _generate_unique_token(forbidden_tokens, forbidden_hashes)
+        new_k = _generate_unique_token(forbidden_tokens, forbidden_hashes, prefix='pa-vk-')
         _run_billing_cli(
             billing_state_dir(root), ['rotate-key', tid],
             uid=bcfg['uid'], gid=bcfg['gid'], image=bcfg['image'],
@@ -2599,26 +2642,14 @@ def _ensure_bridge_token_locked(
     entry = reg['tenants'][tid]
     rdir = tenant_runtime_dir(root, tid)
     forbidden_tokens, forbidden_hashes, owner_checked = _collect_all_forbidden_credentials(
-        root, reg, exclude_tenant=tid, owner_state_dir=owner_state_dir,
+        root, reg, target_tenant=tid, replacing_file='bridge.token', owner_state_dir=owner_state_dir,
     )
-    self_tokens, self_hashes = _collect_state_dir_credentials(rdir, tenant=True)
     bpath = rdir / 'bridge.token'
-    existing_tok = read_strict_token_file(bpath, f'{tid}/bridge.token', mode=0o600) if os.path.lexists(bpath) else None
-
-    if existing_tok is not None and not force_rotate:
-        ehash = sha256_text(existing_tok)
-        other_self_hashes = self_hashes - {ehash}
-        if (existing_tok not in forbidden_tokens
-                and ehash not in forbidden_hashes
-                and ehash not in other_self_hashes
-                and ehash not in entry['revoked_token_hashes']):
-            return existing_tok, False, owner_checked
-
-    forbidden_tokens.update(self_tokens)
-    forbidden_hashes.update(self_hashes)
-    forbidden_hashes.update(entry.get('revoked_token_hashes', ()))
-    if existing_tok is not None:
+    if os.path.lexists(bpath):
+        existing_tok = read_strict_token_file(bpath, f'{tid}/bridge.token', mode=0o600)
         old_hash = sha256_text(existing_tok)
+        if not force_rotate and old_hash not in forbidden_hashes:
+            return existing_tok, False, owner_checked
         forbidden_tokens.add(existing_tok)
         forbidden_hashes.add(old_hash)
         entry['revoked_token_hashes'] = sorted(set(entry['revoked_token_hashes']) | {old_hash})
@@ -3554,14 +3585,8 @@ def rotate_tenant_mcp_token(
         verify_sqlite_tenant_marker(rdir / 'state.sqlite3', tid)
         container_id = _running_tenant_container(tid, rdir, docker_bin=docker_bin) if restart_if_running else None
         forbidden_tokens, forbidden_hashes, owner_checked = _collect_all_forbidden_credentials(
-            root, reg, exclude_tenant=tid, owner_state_dir=owner_state_dir,
+            root, reg, target_tenant=tid, replacing_file='mcp.token', owner_state_dir=owner_state_dir,
         )
-        # Also exclude same-tenant admin.token, paired device hashes, and existing mcp.token!
-        self_tokens, self_hashes = _collect_state_dir_credentials(rdir, tenant=True)
-        forbidden_tokens.update(self_tokens)
-        forbidden_hashes.update(self_hashes)
-        forbidden_hashes.update(entry.get('revoked_token_hashes', ()))
-
         mpath = rdir / 'mcp.token'
         old_token = read_strict_token_file(mpath, 'mcp.token') if os.path.lexists(mpath) else None
         if old_token:
@@ -5016,6 +5041,19 @@ def apply_tenants(
     with tenants_lock(tenants_root) as root:
         reg = load_registry(root)
         applied = load_applied(root)
+        # Recovery can edit an old registry or stop a sidecar. Check search-key isolation first.
+        eff_owner_state_dir = owner_state_dir or data_dir
+        candidate_ids = {tid for tid, entry in reg['tenants'].items() if entry['status'] == 'active'}
+        if _provision_target:
+            candidate_ids.add(_provision_target[0])
+        if candidate_ids:
+            owner_rt = _resolve_owner_runtime_dir(eff_owner_state_dir)
+            if os.path.lexists(owner_rt / 'search_provider.json'):
+                peer_hashes = set()
+                for tid in candidate_ids:
+                    _, hashes = _collect_state_dir_credentials(tenant_runtime_dir(root, tid), tenant=True)
+                    peer_hashes.update(hashes)
+                _collect_state_dir_credentials(owner_rt, tenant=False, peer_hashes=peer_hashes)
         _backfill_missing_instance_ids_locked(root, reg)
         bcfg_initial: dict[str, Any] = reg.get('billing') or {}
         pending_commit_intents = _reconcile_commit_intents_before_apply_locked(
@@ -5038,8 +5076,6 @@ def apply_tenants(
         wechat_active_ids = [t['id'] for t in wechat_active]
         managed_active = [t for t in active if t.get('billing_mode') == 'managed']
         managed_active_ids = [t['id'] for t in managed_active]
-        eff_owner_state_dir = owner_state_dir or data_dir
-
         bcfg: dict[str, Any] = reg.get('billing') or {}
         pay_enabled = bool(bcfg.get('enabled') and bcfg.get('pay_enabled'))
         need_billing_gateway = bool(managed_active) or pay_enabled

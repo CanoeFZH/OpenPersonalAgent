@@ -36,6 +36,7 @@ from .proactive_commands import normalize_action_id
 from .proactive_engine import ProactiveEngine
 from .watch_radar import WatchRadarEngine
 from .web_access import WebAccess
+from .search_providers import load_commercial_search_config
 from .wechat_media import WechatMedia
 from .im_gateway import IMGateway
 from .mcp_server import MAX_MCP_BODY, McpServer, load_mcp_policy, parse_config_json
@@ -143,7 +144,7 @@ def _read_optional_service_config(path, limit, *, require_private=False):
 def _referenced_service_tokens(state_dir, role_file, *, tenant_mode=False):
     directory = Path(state_dir).resolve()
     if tenant_mode:
-        for forbidden in ('harnesses.json', 'gemini_api.json'):
+        for forbidden in ('harnesses.json', 'gemini_api.json', 'search_provider.json'):
             if os.path.lexists(directory / forbidden):
                 raise ValueError(f'租户模式禁止存在宿主服务配置文件 {forbidden}')
         return set()
@@ -188,7 +189,7 @@ def _paired_device_uses_token(state_dir, token):
         return bool(db.execute('SELECT 1 FROM devices WHERE token_hash=?', (digest(token),)).fetchone())
 
 
-def _collect_other_tokens(state_dir, exclude_name, *, tenant_mode=False):
+def _collect_other_tokens(state_dir, exclude_name, *, tenant_mode=False, search_config=UNSET):
     sdir = Path(state_dir)
     others = set()
     for name in ('admin.token', 'metrics.token', 'runner.token', 'mcp.token', 'bridge.token', 'billing.key'):
@@ -201,7 +202,17 @@ def _collect_other_tokens(state_dir, exclude_name, *, tenant_mode=False):
             if not path.is_file():
                 raise ValueError(f'{name} 必须是普通文件')
             others.add(path.read_text(encoding='utf-8').strip())
-    others.update(_referenced_service_tokens(sdir, exclude_name, tenant_mode=tenant_mode))
+    service_tokens = _referenced_service_tokens(sdir, exclude_name, tenant_mode=tenant_mode)
+    if search_config is UNSET:
+        search_config = load_commercial_search_config(state_dir=sdir, tenant_mode=tenant_mode, check_role_tokens=False)
+    if search_config is not None:
+        key = search_config['api_key']
+        if key in others:
+            raise ValueError('商业搜索密钥与其他角色令牌冲突')
+        if _paired_device_uses_token(sdir, key):
+            raise ValueError('商业搜索密钥与已配对设备令牌冲突')
+        service_tokens.add(key)
+    others.update(service_tokens)
     return others
 
 
@@ -333,7 +344,7 @@ class Application:
             for name in ('admin.token', 'bridge.token', 'model.json', 'inbox-files', '.dispatch-locks'):
                 if (self.state_dir / name).is_symlink():
                     raise ValueError(f'{name} 不能是符号链接')
-            for forbidden_file in ('harnesses.json', 'gemini_api.json', 'runner.token', 'metrics.token'):
+            for forbidden_file in ('harnesses.json', 'gemini_api.json', 'search_provider.json', 'runner.token', 'metrics.token'):
                 if os.path.lexists(self.state_dir / forbidden_file):
                     raise ValueError(f'租户模式禁止存在宿主配置文件或令牌：{forbidden_file}')
             if not self.tenant_wechat_enabled and os.path.lexists(self.state_dir / 'bridge.token'):
@@ -349,6 +360,9 @@ class Application:
                 raise ValueError('非租户模式禁止启用 bridge_token')
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.state_dir.chmod(0o700)
+        self.commercial_search_config = load_commercial_search_config(
+            state_dir=self.state_dir, tenant_mode=self.tenant_mode,
+        )
         token_path = self.state_dir / 'admin.token'
         if self.tenant_mode:
             if allow_tenant_bootstrap:
@@ -468,16 +482,23 @@ class Application:
                 raise ValueError('本机模型配置文件无效，请检查 model.json') from None
         self.store.db.execute('CREATE TABLE IF NOT EXISTS devices(token_hash TEXT PRIMARY KEY,created_at TEXT NOT NULL)')
         try:
-            for role, token in (
+            active_roles = (
                 ('admin', self.admin_token),
                 ('metrics', self.metrics_token),
                 ('runner', self.runner_token),
                 ('mcp', self.mcp_token),
                 ('bridge', self.bridge_token),
-            ):
+            )
+            for role, token in active_roles:
                 if token:
                     self._reject_paired_token(role, token)
-        except ValueError:
+            if self.commercial_search_config is not None:
+                skey = self.commercial_search_config['api_key']
+                for role, token in active_roles:
+                    if token and hmac.compare_digest(skey, token):
+                        raise ValueError(f'{role}.token 不能与商业搜索密钥使用相同凭据')
+                self._reject_paired_token('商业搜索密钥', skey)
+        except Exception:
             self.store.close()
             raise
         self.agent.configure_external_concurrency(self.mcp_policy.max_concurrency)
@@ -489,7 +510,8 @@ class Application:
             self.im_gateway = None
             tenant_web = WebAccess(timeout=10, strict_tenant_egress=True)
             self.agent.web = tenant_web
-            shared_web = tenant_web
+            proactive_web = tenant_web
+            watch_web = tenant_web
             if self.tenant_wechat_enabled:
                 route_resolver = lambda action, delivery: ('wechat' if (self.meta_get('wechat_sender') or '').strip() else None)
             else:
@@ -501,14 +523,16 @@ class Application:
             )
             self.agent.wechat_media = self.wechat_media
             self.im_gateway = IMGateway(self)
-            shared_web = self.agent.web or WebAccess()
+            self.agent.web = WebAccess(timeout=10, search_config=self.commercial_search_config)
+            proactive_web = WebAccess(search_config=self.commercial_search_config)
+            watch_web = WebAccess(search_config=None)
             route_resolver = self.im_gateway._proactive_route_resolver
         self.mcp_server = McpServer(self, server_version=VERSION)
         self.grokbot_compat = GrokBotCompatHandler(self)
         self.proactive = ProactiveEngine(
             self.store,
             agent=self.agent,
-            web=shared_web,
+            web=proactive_web,
             harnesses=self.harnesses,
             gemini_api=self.gemini_api,
             now=self.agent.now,
@@ -517,7 +541,7 @@ class Application:
         self.watch = WatchRadarEngine(
             self.store,
             proactive_engine=self.proactive,
-            web=self.proactive.web,
+            web=watch_web,
             harnesses=self.harnesses,
             gemini_api=self.gemini_api,
             now=self.agent.now,
@@ -550,7 +574,11 @@ class Application:
         with self.store.read_connection() as conn:
             paired = conn.execute('SELECT 1 FROM devices WHERE token_hash=?', (digest(token),)).fetchone()
         if paired:
-            raise ValueError(f'{role}.token 与已配对设备令牌冲突')
+            label = role if (role.endswith('.token') or role == '商业搜索密钥') else f'{role}.token'
+            raise ValueError(f'{label} 与已配对设备令牌冲突')
+
+    def _search_forbidden_tokens(self):
+        return (self.commercial_search_config['api_key'],) if self.commercial_search_config else ()
 
     def ensure_metrics_token(self):
         if self.tenant_mode:
@@ -833,6 +861,7 @@ class Application:
                 state['attempts'] += 1
                 if isinstance(code, str) and hmac.compare_digest(digest(code), state['hash']):
                     role_tokens = {self.admin_token, self.metrics_token, self.runner_token, self.mcp_token, self.bridge_token}
+                    role_tokens.update(self._search_forbidden_tokens())
                     for _ in range(16):
                         token = secrets.token_urlsafe(32)
                         if token not in role_tokens and self.store.db.execute(

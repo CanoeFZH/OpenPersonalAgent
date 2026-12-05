@@ -7,7 +7,7 @@ import socket
 import tempfile
 import unittest
 from unittest import mock
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 from . import web_access as web
 
 
@@ -1139,6 +1139,332 @@ class PA132To134WebAccessTests(unittest.TestCase):
         self.assertEqual(res_syn['x_meta']['source_provider'], 'x_syndication')
         self.assertIn('SYN-FACT-555', res_syn['text'])
         self.assertIn('https://example.org/expanded', res_syn['text'])
+
+
+class PA143CommercialSearchFilterTests(unittest.TestCase):
+    def test_pa143_commercial_two_tier_recall_ranking_dedup_and_default_isolation(self):
+        key = 'tvly-synthetic-pa143-key-0001'
+        query = '中国国内 AI 中转站 毛利'
+        raw_items = [
+            # 0: RAW[0] - Tier 1 Case B (2/3 strong + 赚钱 cue + 国内 weak evidence)
+            {
+                'title': '一夜爆火的 AI 中转站，到底有多赚钱？',
+                'url': 'https://news.example.org/raw0',
+                'content': '国内用户调用 Claude 与大模型接口，中转站按折扣分销。',
+            },
+            # 1: RAW[1] - Tier 1 Case A (3/3 strong, missing only literal 中国, no conflicting country)
+            {
+                'title': 'AI API 中转站灰色经济分析：暴利、注水与跑路链条',
+                'url': 'https://blog.example.org/raw1',
+                'content': '正常运营毛利率 15%–40% 是常态，头部月入百万人民币。',
+            },
+            # 2: RAW[3] - Rejected (2/3 strong + 中国/国内, but NO profitability/margin cue)
+            {
+                'title': '什么是 AI 中转站？为什么国内用户更需要它',
+                'url': 'https://docs.example.org/raw3',
+                'content': '对大量中国个人用户和开发者来说，AI 中转站解决了接入问题。',
+            },
+            # 3: Duplicate URL of strict #7 with weaker Tier 1 text (must lose to Tier 2 #7)
+            {
+                'title': '一夜爆火的 AI 中转站，到底有多赚钱？',
+                'url': 'https://strict.example.org/exact',
+                'content': '国内用户调用 AI 中转站。',
+            },
+            # 4..6: Unrelated neutral items
+            {'title': 'Global Cloud Storage Pricing Guide', 'url': 'https://other.example.org/1', 'content': 'Object storage tiers.'},
+            {'title': 'Keanu Reeves Quotes Collection', 'url': 'https://other.example.org/2', 'content': 'Famous movie quotes.'},
+            {'title': 'Gardening Tips for Spring', 'url': 'https://other.example.org/3', 'content': 'Soil moisture advice.'},
+            # 7: Strict Tier 2 match placed LAST (index 7 -> must rank #1!)
+            {
+                'title': '中国 AI 中转站毛利率深度拆解',
+                'url': 'https://strict.example.org/exact',
+                'content': '中国国内 AI 中转站行业毛利结构与成本核算。',
+            },
+        ]
+        comm_mock = mock.Mock(return_value={'status': 200, 'body': json.dumps({'results': raw_items}).encode('utf-8')})
+        free_mock = mock.Mock(side_effect=AssertionError('Commercial hit must not invoke free search'))
+        client = web.WebAccess(
+            resolver=mock.Mock(return_value=['93.184.216.34']),
+            requester=free_mock,
+            search_config={'provider': 'tavily', 'api_key': key},
+            commercial_requester=comm_mock,
+        )
+        res = client.search(query)
+        self.assertEqual(res['status'], 'ok')
+        self.assertEqual(res['provider'], 'Commercial (tavily)')
+        self.assertEqual(comm_mock.call_count, 1)
+        self.assertEqual(free_mock.call_count, 0)
+        # Strict (#7) > RAW[1] (3/3 strong) > RAW[0] (2/3 + 赚钱 + 国内); RAW[3] excluded; duplicate URL kept at Tier 2!
+        self.assertEqual(
+            [r['url'] for r in res['results']],
+            ['https://strict.example.org/exact', 'https://blog.example.org/raw1', 'https://news.example.org/raw0'],
+        )
+        self.assertEqual(res['results'][0]['title'], '中国 AI 中转站毛利率深度拆解')
+
+        # Default (non-commercial) cleaning of RAW[0..2] MUST remain strictly []!
+        non_comm_candidates = [
+            {'title': row['title'], 'url': row['url'], 'snippet': row['content']}
+            for row in raw_items[:3]
+        ]
+        self.assertEqual(client._clean_results(non_comm_candidates, limit=5, query=query), [])
+
+    def test_pa143_commercial_location_conflict_strong_group_and_url_only_boundaries(self):
+        def _comm_filter(query, items):
+            return web.filter_search_results(query, items, limit=5, commercial=True)
+
+        # 1) City & low-strong-group location queries MUST reject cross-city / missing-location
+        self.assertEqual(
+            _comm_filter('北京天气', [{'title': '上海天气预报', 'url': 'https://example.org/beijing', 'snippet': '上海今日晴'}]),
+            [],
+        )
+        self.assertEqual(
+            _comm_filter('北京 餐厅', [{'title': '上海餐厅推荐榜', 'url': 'https://example.org/beijing', 'snippet': '上海美食指南'}]),
+            [],
+        )
+        self.assertEqual(
+            _comm_filter('新加坡 咖啡', [{'title': '精品手冲咖啡指南', 'url': 'https://example.org/sg', 'snippet': '咖啡冲煮比例'}]),
+            [],
+        )
+
+        # 2) Explicit sibling country conflict in title beats /china URL spoof BEFORE Tier 2
+        self.assertEqual(
+            _comm_filter('中国 AI 政策', [{'title': '日本 AI 政策最新进展', 'url': 'https://example.org/china', 'snippet': '日本政府发布 AI 政策'}]),
+            [],
+        )
+        # Dual-country title mentioning BOTH is NOT a conflict
+        dual = _comm_filter('中国 AI 政策', [{'title': '中国与日本 AI 政策对比分析', 'url': 'https://example.org/a', 'snippet': '对比两国 AI 政策'}])
+        self.assertEqual(len(dual), 1)
+
+        for query, title, snippet, path, accepted in (
+            ('中国 AI 政策', 'AI 政策', '日本 AI 政策', '/china', False),
+            ('中国 AI 政策', 'AI 政策', '政策全文', '/china', True),
+            ('中国 AI 政策', 'AI 政策', '中国与日本 AI 政策对比', '/a', True),
+            ('中国 AI 政策', '日本 AI 政策', '另见中国 AI 政策', '/china', False),
+            ('中国与日本 AI 政策', 'AI 政策', '中国与日本 AI 政策对比', '/a', True),
+            ('中国与日本 AI 政策', 'AI 政策', '日本 AI 政策', '/china', False),
+            ('东京 AI 政策', 'AI 政策', '上海 AI 政策', '/tokyo', False),
+            ('东京 AI 政策', 'AI 政策', '东京与上海 AI 政策对比', '/a', True),
+            ('中国 AI 政策 OR 日本 芯片', 'AI 政策', '日本 AI 政策', '/china', False),
+            ('中国 AI 政策 OR 日本 芯片', '日本芯片', '日本 AI 政策', '/china', True),
+        ):
+            with self.subTest(query=query, title=title, snippet=snippet):
+                item = {'title': title, 'snippet': snippet, 'url': 'https://example.org' + path}
+                self.assertEqual(_comm_filter(query, [item]), [item] if accepted else [])
+
+        # 3) "日本国内" cannot serve as China evidence for Tier 1
+        self.assertEqual(
+            _comm_filter(
+                '中国国内 AI 中转站 毛利',
+                [{'title': '日本国内 AI 中转站到底有多赚钱', 'url': 'https://example.org/a', 'snippet': '日本国内中转站盈利情况'}],
+            ),
+            [],
+        )
+
+        # 4) URL-only strong-group matches NEVER qualify for Tier 1
+        self.assertEqual(
+            _comm_filter(
+                '中国国内 AI 中转站 毛利',
+                [{'title': '只看这条资讯', 'url': 'https://example.org/ai/relay/margin', 'snippet': '行业观察快讯'}],
+            ),
+            [],
+        )
+
+        # 5) Ratio alone NEVER admits missing critical terms, wrong model, or wrong person
+        self.assertEqual(
+            _comm_filter(
+                '美国 AI 芯片 出口管制 影响',
+                [
+                    {'title': '美国 AI 芯片行业观察', 'url': 'https://example.org/1', 'snippet': '美国 AI 芯片发展趋势'},
+                    {'title': '美国 AI 芯片行业影响评估', 'url': 'https://example.org/2', 'snippet': '美国 AI 芯片供应链影响分析'},
+                ],
+            ),
+            [],
+        )
+        self.assertEqual(
+            _comm_filter(
+                'iPhone 15 Pro pricing',
+                [{'title': 'iPhone 16 Pro price guide', 'url': 'https://example.org/p', 'snippet': 'iPhone 16 Pro pricing starts at $999'}],
+            ),
+            [],
+        )
+        self.assertEqual(
+            _comm_filter(
+                'John Doe climate policy economics',
+                [{'title': 'John Smith climate policy economics', 'url': 'https://example.org/e', 'snippet': 'Climate policy economics lecture by John Smith'}],
+            ),
+            [],
+        )
+
+    def test_pa143_ranked_unique_results_before_limit(self):
+        query = '中国国内 AI 中转站 毛利'
+
+        def row(title, path, snippet):
+            return {'title': title, 'url': 'https://search.example.org/' + path, 'snippet': snippet}
+
+        rows = [
+            row('AI 中转站毛利比较', 'early', '成本与毛利率'),  # Same title as the last, strict result.
+            row('AI 中转站毛利调查', 'first', '中国国内'),
+            row('AI 中转站毛利概况', 'first', '中国国内'),  # Same URL and rank as its predecessor.
+            row('AI 中转站赚钱吗', 'cue', '国内市场'),
+            row('AI 中转站毛利甲', 'a', '成本与毛利率'),
+            row('AI 中转站毛利乙', 'b', '成本与毛利率'),
+            row('AI 中转站毛利丙', 'c', '成本与毛利率'),
+            row('AI 中转站毛利比较', 'last', '中国国内'),
+        ]
+        ranked = [rows[i] for i in (1, 7, 4, 5, 6, 3)]
+        self.assertEqual(web.filter_search_results(query, rows[:1], commercial=True), rows[:1])
+        self.assertEqual(web.filter_search_results(query, rows[:1]), [])
+        self.assertEqual(web.filter_search_results(query, rows[-1:]), rows[-1:])
+        upstream = [dict(title=r['title'], url=r['url'], content=r['snippet']) for r in rows]
+        send = mock.Mock(return_value=response(json.dumps({'results': upstream}).encode(), 'application/json'))
+        free = mock.Mock(side_effect=AssertionError('unexpected free provider call'))
+        client = web.WebAccess(
+            resolver=mock.Mock(return_value=['93.184.216.34']), requester=free, commercial_requester=send,
+            search_config={'provider': 'tavily', 'api_key': 'synthetic-ranking-key'},
+        )
+        for limit in (0, 1, 5, len(rows)):
+            with self.subTest(limit=limit):
+                self.assertEqual(web.filter_search_results(query, rows, limit=limit, commercial=True), ranked[:limit])
+                for preserve_order in (False, True):
+                    self.assertEqual(
+                        client._clean_results(rows, query=query, limit=limit, commercial=True, preserve_order=preserve_order),
+                        ranked[:limit],
+                    )
+        found = client.search(query)
+        self.assertEqual(found['provider'], 'Commercial (tavily)')
+        self.assertEqual(
+            [(r['url'], r['title']) for r in found['results']],
+            [(r['url'], r['title']) for r in ranked[:5]],
+        )
+        send.assert_called_once()
+        free.assert_not_called()
+
+    def test_pa143_commercial_or_preset_kana_and_all_empty_fallback_boundaries(self):
+        def _comm_filter(query, items):
+            return web.filter_search_results(query, items, limit=5, commercial=True)
+
+        # 1) OR complete branch passes; cross-branch stitching rejected; malformed OR disables Tier 1
+        self.assertEqual(
+            len(_comm_filter(
+                'OpenAI pricing OR Anthropic pricing',
+                [{'title': 'OpenAI API pricing update', 'url': 'https://example.org/1', 'snippet': 'Official pricing table'}],
+            )),
+            1,
+        )
+        self.assertEqual(
+            _comm_filter(
+                'OpenAI pricing OR Anthropic benchmark',
+                [{'title': 'OpenAI benchmark comparison', 'url': 'https://example.org/2', 'snippet': 'Cross-branch words only'}],
+            ),
+            [],
+        )
+        self.assertEqual(
+            _comm_filter(
+                '中国国内 AI 中转站 毛利 OR',
+                [{'title': 'AI API 中转站灰色经济分析', 'url': 'https://example.org/3', 'snippet': '正常运营毛利率 15%–40%'}],
+            ),
+            [],
+        )
+        # Preset subject-only (no topic match) rejected
+        self.assertEqual(
+            _comm_filter(
+                'DeepSeek release OR model OR API OR open source',
+                [{'title': 'DeepSeek 员工食堂菜单分享', 'url': 'https://example.org/4', 'snippet': '日常办公生活分享'}],
+            ),
+            [],
+        )
+        # Kana guard rejects Japanese-kana title for non-Japanese CJK query
+        location = {'url': 'https://example.org/coffee', 'snippet': '中国'}
+        self.assertEqual(_comm_filter('中国 咖啡', [dict(location, title='咖啡の指南')]), [])
+        control = dict(location, title='咖啡指南')
+        self.assertEqual(_comm_filter('中国 咖啡', [control]), [control])
+        self.assertEqual(
+            _comm_filter(
+                '中国国内 AI 中转站 毛利',
+                [{'title': 'AIのまとめ情報', 'url': 'https://example.org/jp', 'snippet': 'AI 情報'}],
+            ),
+            [],
+        )
+
+        # 2) All 8 neutral irrelevant items -> commercial yields [], falls back to empty free -> status=error, results=[]
+        key = 'tvly-synthetic-secret-canary-777'
+        irrelevant = [
+            {'title': f'Neutral Unrelated Topic {i}', 'url': f'https://neutral.example.org/{i}', 'content': 'Unrelated story.'}
+            for i in range(8)
+        ]
+        comm_irrel = mock.Mock(return_value={'status': 200, 'body': json.dumps({'results': irrelevant}).encode('utf-8')})
+        free_empty = mock.Mock(return_value=response(b'', 'text/plain', status=503))
+        c1 = web.WebAccess(
+            resolver=mock.Mock(return_value=['93.184.216.34']),
+            requester=free_empty,
+            search_config={'provider': 'tavily', 'api_key': key},
+            commercial_requester=comm_irrel,
+        )
+        r1 = c1.search('中国国内 AI 中转站 毛利')
+        self.assertEqual(r1['status'], 'error')
+        self.assertEqual(r1['results'], [])
+        self.assertEqual(comm_irrel.call_count, 1)
+        self.assertGreaterEqual(free_empty.call_count, 1)
+
+    def test_pa143_provider_key_echo_and_junk_guards_per_candidate(self):
+        from . import search_providers
+
+        query = '中国国内 AI 中转站 毛利'
+        key = 'synthetic-guard%41+/777'
+        encoded = quote(key, safe='')
+        self.assertNotIn(key, encoded)
+        self.assertEqual(unquote(encoded), key)
+        self.assertNotEqual(unquote(key), key)  # A literal echo also needs the raw-value check.
+        config = {'provider': 'tavily', 'api_key': key}
+        control = {'title': query, 'content': query, 'url': 'https://baike.baidu.com/item/example'}
+        junk = dict(control, url='https://baike.baidu.com/item/1/12345')
+        key_echoes = [
+            dict(control, content=f'{query} {key}'),
+            dict(control, url=f'https://safe.example.org/item?k={encoded}'),
+        ]
+        unsafe_urls = [
+            'https://127.0.0.1/local', 'javascript:alert(1)', 'https://sub.xvideos.com/bad',
+            'https://www.bing.com/ck/a?url=https%3A%2F%2F127.0.0.1%2F', 'http://169.254.169.254/latest/meta-data',
+        ]
+        unsafe_rows = [dict(control, url=url) for url in unsafe_urls] + [junk]
+        resolver = mock.Mock(return_value=['93.184.216.34'])
+        send = mock.Mock()
+        free = mock.Mock(return_value=response(b'', 'text/plain', status=503))
+        client = web.WebAccess(
+            resolver=resolver, requester=free, search_config=config, commercial_requester=send,
+        )
+
+        def reply(rows):
+            return response(json.dumps({'results': rows}).encode(), 'application/json')
+
+        # Inspect the adapter boundary before relevance, URL cleaning, or deduplication can mask a leak.
+        send.return_value = reply([control, *unsafe_rows, *key_echoes])
+        raw = search_providers.search_commercial(
+            config, query, web.time.monotonic() + 5, resolver=resolver, requester=send,
+        )
+        self.assertEqual([r['url'] for r in raw], [r['url'] for r in [control, *unsafe_rows]])
+        clean_control = client._clean_results(raw[:1], query=query, commercial=True)
+        self.assertEqual([r['url'] for r in clean_control], [control['url']])
+        for row in raw[1:]:
+            with self.subTest(url=row['url']):
+                self.assertEqual(client._clean_results([row], query=query, commercial=True), [])
+        junk_row = raw[-1]
+        self.assertEqual(junk_row['url'], junk['url'])
+        # With just the junk predicate disabled, the same numeric entry must reach the result.
+        with mock.patch.object(web, '_is_generic_junk_result', return_value=False) as junk_guard:
+            restored = client._clean_results([junk_row], query=query, commercial=True)
+            junk_guard.assert_called_once_with(query.casefold(), junk['url'], query, query)
+            self.assertEqual([r['url'] for r in restored], [junk['url']])
+
+        send.reset_mock()
+        send.return_value = reply([*unsafe_rows, *key_echoes])
+        result = client.search(query)
+        self.assertEqual(result['status'], 'error')
+        self.assertEqual(result['results'], [])
+        self.assertNotIn(key, json.dumps(result))
+        self.assertNotIn(encoded, json.dumps(result))
+        send.assert_called_once()
+        self.assertGreaterEqual(free.call_count, 1)
 
 
 if __name__ == '__main__':

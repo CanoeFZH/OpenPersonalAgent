@@ -11,6 +11,8 @@ Security invariants:
 """
 from __future__ import annotations
 
+import errno
+import hmac
 import http.client
 import json
 import os
@@ -18,12 +20,40 @@ from pathlib import Path
 import re
 import socket
 import ssl
+import stat
 import threading
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
 from .service_tokens import _read_token_file
 
 COMMERCIAL_PROVIDERS = ('tavily', 'brave', 'serper', 'bocha', 'exa')
+SEARCH_PROVIDER_CONFIG_FILE = 'search_provider.json'
+MAX_SEARCH_CONFIG_BYTES = 4096
+SEARCH_KEY_FILENAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+_DISK_ROLE_TOKEN_FILES = ('admin.token', 'metrics.token', 'runner.token', 'mcp.token', 'bridge.token')
+_RESERVED_SEARCH_KEY_NAMES = frozenset({
+    *_DISK_ROLE_TOKEN_FILES,
+    'billing.key',
+    'backup.key',
+    'claim_seal.key',
+    'mcp_policy.json',
+    'model.json',
+    'harnesses.json',
+    'gemini_api.json',
+    'search_provider.json',
+    'upstream.json',
+    'alipay.json',
+    'plans.json',
+    'capacity.json',
+    'registry.json',
+    'applied.json',
+    'state.sqlite3',
+    'state.sqlite3-wal',
+    'state.sqlite3-shm',
+    'billing.sqlite3',
+    'billing.sqlite3-wal',
+    'billing.sqlite3-shm',
+})
 
 _COMMERCIAL_ENDPOINTS = {
     'tavily': ('POST', 'https://api.tavily.com/search'),
@@ -51,26 +81,143 @@ _HTML_TAG_RE = re.compile(r'<[^>]+>')
 _MAX_PROVIDER_RESPONSE_BYTES = 512 * 1024
 
 
-def load_commercial_search_config(*, state_dir=None, env=None, tenant_mode=False):
-    """Load optional commercial search config. Disabled by default; never inherited by tenants."""
-    if tenant_mode:
-        return None
-    src = env if env is not None else os.environ
-    provider = ''
-    key_file = ''
-    cfg_path = (Path(state_dir) / 'search_provider.json') if state_dir else None
-    if cfg_path and cfg_path.is_file() and not cfg_path.is_symlink():
+def _parse_strict_json(raw_bytes, label):
+    def _reject_constant(_value):
+        raise ValueError(f'{label} 包含非法 JSON 数值')
+
+    def _unique_fields(pairs):
+        out = dict(pairs)
+        if len(out) != len(pairs):
+            raise ValueError(f'{label} 包含重复 JSON 字段')
+        return out
+
+    try:
+        doc = json.loads(
+            raw_bytes.decode('utf-8'),
+            parse_constant=_reject_constant,
+            object_pairs_hook=_unique_fields,
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ValueError(f'{label} JSON 格式无效') from exc
+    if not isinstance(doc, dict):
+        raise ValueError(f'{label} 必须是 JSON 对象')
+    return doc
+
+
+def _read_strict_private_regular(path, *, max_bytes=4096, label):
+    """Open path atomically with O_NOFOLLOW|O_NONBLOCK and verify regular/nlink/0600/size on same fd."""
+    p = Path(path)
+    if not hasattr(os, 'O_NOFOLLOW') and p.is_symlink():
+        raise ValueError(f'{label} 不能是符号链接')
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+    try:
+        fd = os.open(str(p), flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f'{label} 不能是符号链接') from None
+        raise ValueError(f'{label} 无法安全打开') from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f'{label} 必须是普通文件')
+        if info.st_nlink != 1:
+            raise ValueError(f'{label} 不能包含额外硬链接')
+        if os.name != 'nt' and stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError(f'{label} 权限必须为 0600')
+        if info.st_size > max_bytes:
+            raise ValueError(f'{label} 超过大小上限')
+        with os.fdopen(fd, 'rb') as stream:
+            fd = -1
+            raw = stream.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f'{label} 超过大小上限')
+        return raw
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def validate_search_key_filename(key_file):
+    """Validate single-segment ASCII key filename relative to state_dir before joining any path."""
+    if not isinstance(key_file, str) or not SEARCH_KEY_FILENAME_RE.fullmatch(key_file):
+        raise ValueError('search_provider.json 的 key_file 必须为合法单段相对文件名')
+    low = key_file.casefold()
+    if low in _RESERVED_SEARCH_KEY_NAMES:
+        raise ValueError('search_provider.json 的 key_file 使用了保留文件名')
+    return key_file
+
+
+def _check_disk_role_tokens(directory, key):
+    for role_name in _DISK_ROLE_TOKEN_FILES:
         try:
-            raw = json.loads(cfg_path.read_text(encoding='utf-8'))
-            if isinstance(raw, dict):
-                provider = str(raw.get('provider') or '').strip().lower()
-                key_file = str(raw.get('key_file') or '').strip()
-        except Exception:
-            return None
-    if not provider:
-        provider = str(src.get('PA_SEARCH_PROVIDER') or '').strip().lower()
-    if not key_file:
-        key_file = str(src.get('PA_SEARCH_KEY_FILE') or '').strip()
+            role_raw, _ = _read_token_file(directory / role_name)
+        except FileNotFoundError:
+            continue
+        except (ValueError, OSError):
+            raise ValueError(f'无法安全核验商业搜索密钥与 {role_name}') from None
+        if hmac.compare_digest(key, role_raw):
+            raise ValueError(f'商业搜索密钥不能与角色令牌 {role_name} 相同')
+
+
+def load_disk_commercial_search_config(state_dir, *, tenant_mode=False, check_role_tokens=True):
+    """Strictly load host-only <state_dir>/search_provider.json + relative 0600 key_file.
+
+    Returns None ONLY when search_provider.json is absent. Raises ValueError on any
+    invalid config, bad permissions/links, missing/invalid key file, or tenant presence.
+    """
+    directory = Path(state_dir)
+    cfg_path = directory / SEARCH_PROVIDER_CONFIG_FILE
+    if tenant_mode:
+        if os.path.lexists(cfg_path):
+            raise ValueError('租户模式禁止存在宿主商业搜索配置 search_provider.json')
+        return None
+    try:
+        raw_cfg = _read_strict_private_regular(
+            cfg_path, max_bytes=MAX_SEARCH_CONFIG_BYTES, label=SEARCH_PROVIDER_CONFIG_FILE,
+        )
+    except FileNotFoundError:
+        return None
+    doc = _parse_strict_json(raw_cfg, SEARCH_PROVIDER_CONFIG_FILE)
+    if set(doc.keys()) != {'provider', 'key_file'}:
+        raise ValueError('search_provider.json 仅允许且必须包含 provider 与 key_file 字段')
+    provider = doc['provider']
+    if not isinstance(provider, str) or provider != provider.strip() or provider not in COMMERCIAL_PROVIDERS:
+        raise ValueError('search_provider.json 的 provider 不受支持')
+    key_file = validate_search_key_filename(doc['key_file'])
+    try:
+        raw_key_bytes = _read_strict_private_regular(
+            directory / key_file, max_bytes=4096, label=key_file,
+        )
+    except FileNotFoundError:
+        raise ValueError(f'search_provider.json 引用的密钥文件缺失：{key_file}') from None
+    raw_key = raw_key_bytes.strip()
+    if not re.fullmatch(rb'[!-~]{16,512}', raw_key):
+        raise ValueError(f'search_provider.json 引用的密钥文件格式无效：{key_file}')
+    if check_role_tokens:
+        _check_disk_role_tokens(directory, raw_key)
+    return {'provider': provider, 'api_key': raw_key.decode('ascii'), 'key_file': key_file}
+
+
+def load_commercial_search_config(*, state_dir=None, env=None, tenant_mode=False, check_role_tokens=True):
+    """Load optional commercial search config. Disabled by default; never inherited by tenants.
+
+    When <state_dir>/search_provider.json exists on a host, it is validated fail-closed and
+    never merges with or falls back to environment variables. Environment fallback (PA-132)
+    is used only when no disk config file is present.
+    """
+    if tenant_mode:
+        if state_dir is not None and os.path.lexists(Path(state_dir) / SEARCH_PROVIDER_CONFIG_FILE):
+            raise ValueError('租户模式禁止存在宿主商业搜索配置 search_provider.json')
+        return None
+    if state_dir is not None:
+        disk_cfg = load_disk_commercial_search_config(state_dir, check_role_tokens=check_role_tokens)
+        if disk_cfg is not None:
+            return {'provider': disk_cfg['provider'], 'api_key': disk_cfg['api_key']}
+    src = env if env is not None else os.environ
+    provider = str(src.get('PA_SEARCH_PROVIDER') or '').strip().lower()
+    key_file = str(src.get('PA_SEARCH_KEY_FILE') or '').strip()
     if provider not in COMMERCIAL_PROVIDERS:
         return None
     api_key = ''
@@ -93,6 +240,8 @@ def load_commercial_search_config(*, state_dir=None, env=None, tenant_mode=False
         api_key = str(src.get(env_key_map[provider]) or src.get('PA_SEARCH_API_KEY') or '').strip()
     if not re.fullmatch(r'[!-~]{1,512}', api_key):
         return None
+    if state_dir is not None and check_role_tokens:
+        _check_disk_role_tokens(Path(state_dir), api_key.encode('ascii'))
     return {'provider': provider, 'api_key': api_key}
 
 
