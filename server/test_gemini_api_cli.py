@@ -631,6 +631,7 @@ class GeminiAPICLIIntegrationTests(unittest.TestCase):
                     return True
 
             app.agent.harnesses = BudgetCheckHarnesses()
+            app.agent.turn_budget_seconds = 110.0
             # Pre-cool `chat` scope on real GeminiAPIClient (simulating recent 429) -> must make 0 HTTP calls!
             app.gemini_api._record_cooldown(
                 'chat', GeminiAPIClientError('429', kind='provider_quota', http_status=429, retry_after_seconds=120),

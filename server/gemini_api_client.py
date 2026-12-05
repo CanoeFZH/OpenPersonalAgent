@@ -163,8 +163,10 @@ class GeminiAPIClient:
             if not math.isfinite(seconds) or seconds <= 0:
                 raise GeminiAPIClientError('Gemini API 请求时间已用尽。', kind='provider_timeout')
             if method == 'POST':
+                is_bg = headers.get('X-Personal-Agent-Priority') == 'background'
+                cap = 30.0 if is_bg else 180.0
                 inner_budget = (seconds - 1.5) if seconds > 3.0 else seconds * 0.8
-                headers['X-Personal-Agent-Timeout'] = str(min(120.0, inner_budget))
+                headers['X-Personal-Agent-Timeout'] = str(min(cap, inner_budget))
             req = urllib.request.Request(origin + route, data=data, headers=headers, method=method)
             with self.client.open(req, timeout=seconds) as resp:
                 raw = resp.read(MAX_RESPONSE_BYTES + 1)
@@ -217,7 +219,8 @@ class GeminiAPIClient:
             res = self._request('GET', '/v1/gemini-api/health', timeout=timeout, expected_origin=expected_origin)
             return res
         except GeminiAPIClientError as exc:
-            return {'ready': False, 'reason': str(exc), 'kind': exc.kind}
+            return {'ready': False, 'reason': str(exc), 'kind': exc.kind,
+                    'stage': exc.stage, 'http_status': exc.http_status, 'upstream_status': exc.upstream_status}
 
     def chat(self, messages: list[dict], *, timeout: float = 90.0,
              priority: str | None = None, no_fallback: bool = False, expected_origin: str | None = None) -> dict:

@@ -4,17 +4,20 @@ import argparse
 import asyncio
 from importlib import metadata
 import json
+import math
 import os
 from pathlib import Path
 import re
 import sys
 import tempfile
+import time
 from urllib.parse import urlsplit
 
 VERSION = '0.1.24'
 DEFAULT_MODEL = 'gemini-4-hydrogen'
 EXIT_BAD_JSON = 42
 EXIT_PROVIDER_AUTH = 43
+EXIT_WORKER_TIMEOUT = 49
 GEMINI_MODEL_RE = re.compile(r'gemini-[a-z0-9.-]{1,90}')
 ROOT = Path(__file__).resolve().parents[1]
 MAX_INPUT = 256 * 1024
@@ -122,8 +125,26 @@ REPAIR_PROMPT = (
 )
 
 
-def run_turn(runtime, payload, key, directory, base_url=None, *, model=DEFAULT_MODEL):
+DEFAULT_TURN_TIMEOUT = 165.0
+
+
+def _turn_deadline(timeout):
+    timeout = float(timeout)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError('timeout 必须为正有限数值')
+    return time.monotonic() + min(timeout, DEFAULT_TURN_TIMEOUT)
+
+
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise asyncio.TimeoutError('Antigravity 执行超时')
+    return remaining
+
+
+def run_turn(runtime, payload, key, directory, base_url=None, *, model=DEFAULT_MODEL, timeout=DEFAULT_TURN_TIMEOUT):
     """Run one zero-tool conversation turn. base_url is strictly restricted to loopback or Compose proxy."""
+    deadline = _turn_deadline(timeout)
     if not key or not key.strip():
         raise ValueError('缺少显式配置的 GEMINI_API_KEY')
     if not isinstance(model, str) or not GEMINI_MODEL_RE.fullmatch(model):
@@ -159,22 +180,33 @@ def run_turn(runtime, payload, key, directory, base_url=None, *, model=DEFAULT_M
         save_dir=str(savedir),
     )
 
+    async def response_text(agent, message):
+        # Synchronous SDK setup can consume the budget without yielding to
+        # wait_for. Check before issuing either paid request and after reading.
+        _remaining(deadline)
+        response = await agent.chat(message)
+        _remaining(deadline)
+        text = await response.text()
+        _remaining(deadline)
+        return text
+
     async def execute():
         try:
             async with agent_cls(config) as agent:
-                response = await agent.chat(prompt)
-                text = await response.text()
+                text = await response_text(agent, prompt)
                 try:
                     return parse_plan(text)
                 except AdapterOutputError:
-                    repair = await agent.chat(build_repair_prompt(text))
-                    return parse_plan(await repair.text())
+                    return parse_plan(await response_text(agent, build_repair_prompt(text)))
         except SystemExit:
             # Keep SDK process exits inside the task so asyncio cannot expose its traceback.
             raise RuntimeError('Antigravity runtime 意外退出') from None
 
     try:
-        return asyncio.run(asyncio.wait_for(execute(), timeout=85))
+        remaining = _remaining(deadline)
+        result = asyncio.run(asyncio.wait_for(execute(), timeout=remaining))
+        _remaining(deadline)
+        return result
     except AdapterOutputError:
         raise
     except Exception as exc:
@@ -186,6 +218,7 @@ def run_turn(runtime, payload, key, directory, base_url=None, *, model=DEFAULT_M
 def main(*, base_url=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true')
+    parser.add_argument('--timeout', type=float, default=DEFAULT_TURN_TIMEOUT)
     args = parser.parse_args()
     try:
         _run(args, base_url)
@@ -195,6 +228,7 @@ def main(*, base_url=None):
 
 
 def _run(args, base_url):
+    deadline = None if args.check else _turn_deadline(args.timeout)
     runtime = ensure_runtime()
     if args.check:
         print('Google Antigravity SDK/runtime ' + VERSION)
@@ -215,7 +249,8 @@ def _run(args, base_url):
             NO_PROXY='127.0.0.1,localhost,pa-gemini-proxy',
             no_proxy='127.0.0.1,localhost,pa-gemini-proxy',
         )
-        result = run_turn(runtime, json.loads(raw), key, tmp, base_url=proxy_origin, model=model)
+        result = run_turn(runtime, json.loads(raw), key, tmp, base_url=proxy_origin, model=model,
+                          timeout=_remaining(deadline))
         print(json.dumps(result, ensure_ascii=False, separators=(',', ':'), allow_nan=False))
 
 
@@ -228,6 +263,8 @@ if __name__ == '__main__':
     except AdapterAuthError:
         sys.stderr.write('Antigravity 认证失败。\n')
         sys.exit(EXIT_PROVIDER_AUTH)
+    except (asyncio.TimeoutError, TimeoutError):
+        sys.exit(EXIT_WORKER_TIMEOUT)
     except Exception:
         # SDK exceptions can contain runtime diagnostics, user data or credentials.
         sys.exit('Antigravity 适配器未能完成请求。请检查运行时、服务密钥和模型响应。')

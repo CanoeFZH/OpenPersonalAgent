@@ -534,11 +534,22 @@ def _model_candidates(model: str, fallback_model: str = '', *, allow_builtin_fal
     return ordered or [DEFAULT_TEXT_MODEL]
 
 
-def _attempt_timeout(remaining: float, *, has_more_candidates: bool) -> float:
-    cap = 25.0 if has_more_candidates else 45.0
+def _chat_fallback_reserve(remaining: float) -> float:
+    return min(20.0, max(12.0, remaining * 0.25)) if remaining > 45.0 else 0.0
+
+
+def _attempt_timeout(remaining: float, *, has_more_candidates: bool, background: bool = False,
+                     foreground_long: bool = False) -> float:
     if remaining <= 0:
         return 0.0
-    return min(remaining, cap)
+    if not foreground_long or background or remaining <= 45.0:
+        cap = 25.0 if has_more_candidates else 45.0
+        return min(remaining, cap)
+    if has_more_candidates:
+        # Give the foreground primary model (e.g. gemini-4-hydrogen) >25s on generous budgets
+        # while reserving a bounded slice for the configured fast fallback (e.g. gemini-3.5-flash).
+        return min(90.0, remaining - _chat_fallback_reserve(remaining))
+    return min(120.0, remaining)
 
 
 def _chat_generation(binary, body_file, *, api_key, model, background, timeout, deadline):
@@ -603,7 +614,14 @@ def chat_plan(messages: list[dict], *, api_key: str, model: str = DEFAULT_TEXT_M
             body_file.write_text(json.dumps(body, ensure_ascii=False), encoding='utf-8')
             # Do NOT also pass `--stream=false` when `stream` is set inside `--body`:
             # `gemini-api v0.5.0` rejects duplicate keys across flags and `--body` with exit code 2.
-            per_try = _attempt_timeout(_remaining(deadline), has_more_candidates=(idx + 1 < len(models_to_try)))
+            remaining = _remaining(deadline)
+            has_more = idx + 1 < len(models_to_try)
+            fallback_reserve = _chat_fallback_reserve(remaining) if has_more and not background else 0.0
+            per_try = _attempt_timeout(
+                remaining, has_more_candidates=has_more,
+                background=background,
+                foreground_long=(not background),
+            )
             try:
                 reply_text = _chat_generation(
                     resolved, body_file, api_key=api_key, model=chosen_model,
@@ -635,16 +653,27 @@ def chat_plan(messages: list[dict], *, api_key: str, model: str = DEFAULT_TEXT_M
                     repair_body['system_instruction'] = system_text
                 rep_file = tmp / f'repair-{idx}.json'
                 rep_file.write_text(json.dumps(repair_body, ensure_ascii=False), encoding='utf-8')
-                rem_repair = deadline - time.monotonic()
+                # A malformed primary reply shares its time with its repair. Keep the
+                # foreground fallback window intact even if that repair times out.
+                rem_repair = deadline - fallback_reserve - time.monotonic()
                 if rem_repair <= (1.5 if background else 1.0):
-                    raise GeminiCLIError(
+                    last_err = GeminiCLIError(
                         'Gemini API CLI 剩余时间不足，未继续执行 JSON 修复。',
                         status=504, stage='provider', kind='provider_timeout',
                     )
-                repaired_text = _chat_generation(
-                    resolved, rep_file, api_key=api_key, model=chosen_model,
-                    background=background, timeout=min(40.0, rem_repair), deadline=deadline,
-                )
+                    if fallback_reserve:
+                        continue
+                    raise last_err
+                try:
+                    repaired_text = _chat_generation(
+                        resolved, rep_file, api_key=api_key, model=chosen_model,
+                        background=background, timeout=min(40.0, rem_repair), deadline=deadline,
+                    )
+                except GeminiCLIError as exc:
+                    if fallback_reserve and exc.retryable:
+                        last_err = exc
+                        continue
+                    raise
                 try:
                     return parse_plan(repaired_text)
                 except AdapterOutputError:

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """One isolated, conversation-only turn in the official DeepSeek Harness runtime."""
 import argparse
+from contextlib import contextmanager
 import json
+import math
 import os
 from pathlib import Path
+import signal
 import sys
 import tempfile
 import time
@@ -13,6 +16,7 @@ VERSION = '0.2.2rc2'
 DEFAULT_MODEL = 'deepseek-flash'
 EXIT_BAD_JSON = 42
 EXIT_PROVIDER_AUTH = 43
+EXIT_WORKER_TIMEOUT = 49
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -86,15 +90,10 @@ MOA_DEFAULT_TIMEOUT = 240
 MOA_MAX_TIMEOUT = 290
 
 
-def ensure_runtime():
+def select_runtime_interpreter():
     """Select the pinned SDK environment; never install anything at request time."""
     if all(installed(name) == VERSION for name in ('deepseek-harness-sdk', 'deepseek-harness-runtime-bin')):
-        from deepseek_harness import DeepSeekHarness
-        from deepseek_harness_runtime import resolve_bundled_launch_args
-        binary, *_ = resolve_bundled_launch_args()
-        if not Path(binary).is_file() or not os.access(binary, os.X_OK):
-            raise RuntimeError('DeepSeek Harness runtime 不可执行')
-        return DeepSeekHarness
+        return
     for prefix in (ROOT / '.dev/tools/dsh', Path('/opt/personal-agent/dsh')):
         python = prefix / 'bin/python'
         if python.is_file():
@@ -102,6 +101,15 @@ def ensure_runtime():
                 os.execv(str(python), [str(python), '-I', str(Path(__file__).resolve()), *sys.argv[1:]])
             break
     raise RuntimeError('请安装指定版本的 DeepSeek Harness SDK 和 runtime')
+
+
+def ensure_runtime():
+    from deepseek_harness import DeepSeekHarness
+    from deepseek_harness_runtime import resolve_bundled_launch_args
+    binary, *_ = resolve_bundled_launch_args()
+    if not Path(binary).is_file() or not os.access(binary, os.X_OK):
+        raise RuntimeError('DeepSeek Harness runtime 不可执行')
+    return DeepSeekHarness
 
 
 def installed(name):
@@ -163,17 +171,71 @@ def media_prompts(payload):
 media_result = validate_media_analysis
 
 
-def run_turn(harness, payload, key, directory, base_url=None, *, media=False):
+DEFAULT_REQUEST_TIMEOUT = 60.0
+MAX_REQUEST_TIMEOUT = 165.0
+REPAIR_MIN_REMAINING_SECONDS = 5.0
+
+
+def _request_timeout(timeout):
+    seconds = float(timeout)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError('timeout 必须为正有限数值')
+    return min(seconds, MAX_REQUEST_TIMEOUT)
+
+
+@contextmanager
+def _cli_deadline(timeout):
+    # The standalone adapter owns this process. The synchronous SDK applies its
+    # request timeout per RPC; this timer also bounds startup and the second RPC.
+    if timeout is None:
+        yield None
+        return
+    seconds = _request_timeout(timeout)
+
+    def expired(*_):
+        raise TimeoutError('DeepSeek Harness 执行超时')
+
+    old_handler = signal.signal(signal.SIGALRM, expired)
+    try:
+        deadline = time.monotonic() + seconds
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield deadline
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old_handler)
+
+
+def _prepare_runtime_dirs(directory):
+    """Pre-create isolated 0700 workspace/home/XDG/dsh-home dirs under the per-request temp root."""
+    root = Path(directory)
+    workspace = root / 'workspace'
+    home = root / 'home'
+    cache = home / '.cache'
+    config_dir = home / '.config'
+    dsh_home = root / 'dsh-home'
+    for path in (workspace, home, cache, config_dir, dsh_home):
+        path.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(path, 0o700)
+    return workspace, home, cache, config_dir, dsh_home
+
+
+def run_turn(harness, payload, key, directory, base_url=None, *, media=False, timeout=None):
     """base_url is an internal test seam, never taken from a request or CLI option."""
     if not key or not key.strip():
         raise ValueError('缺少显式配置的 DEEPSEEK_API_KEY')
     mode = media_mode(payload) if media else None
     system, prompt = media_prompts(payload) if media else prompts(payload)
     directory = Path(directory)
-    workspace = directory/'workspace'
-    workspace.mkdir(mode=0o700)
+    workspace, home, cache, config_dir, dsh_home = _prepare_runtime_dirs(directory)
     patch = directory/'conversation.patch.yml'
     patch.write_text(''.join(f'- id: {name}\n  disabled: true\n' for name in DISABLED_PLUGINS))
+    if timeout is None:
+        req_timeout = DEFAULT_REQUEST_TIMEOUT
+        init_timeout = 20
+    else:
+        req_timeout = _request_timeout(timeout)
+        init_timeout = min(25.0 if req_timeout > DEFAULT_REQUEST_TIMEOUT else 20.0, req_timeout * 0.4)
+
     def finalize(raw_response):
         plan = parse_plan(raw_response)
         if media:
@@ -187,16 +249,27 @@ def run_turn(harness, payload, key, directory, base_url=None, *, media=False):
     try:
         with harness(profile='sdk-minimal', provider='deepseek-official', model=DEFAULT_MODEL,
                      api_key=key, base_url=base_url,
-                     cwd=str(workspace), runtime_cwd=str(workspace), dsh_home=str(directory/'dsh-home'),
-                     patches=(str(patch),), initialize_timeout_seconds=20, request_timeout_seconds=60,
-                     env={'DSH_SYSTEM_PROMPT': system, 'DSH_TELEMETRY_DISABLED': '1'}) as agent:
+                     cwd=str(workspace), runtime_cwd=str(workspace), dsh_home=str(dsh_home),
+                     patches=(str(patch),), initialize_timeout_seconds=init_timeout,
+                     request_timeout_seconds=req_timeout,
+                     env={
+                         'HOME': str(home),
+                         'XDG_CACHE_HOME': str(cache),
+                         'XDG_CONFIG_HOME': str(config_dir),
+                         'TMPDIR': str(directory),
+                         'DSH_SYSTEM_PROMPT': system,
+                         'DSH_TELEMETRY_DISABLED': '1',
+                     }) as agent:
+            if timeout is not None and time.monotonic() - t_start >= req_timeout:
+                raise TimeoutError('DeepSeek Harness 初始化已用尽执行时间')
             output = agent.run(prompt)
             if output.finish_reason != 'completed':
                 raise RuntimeError('DeepSeek Harness 未完成本轮对话')
             try:
                 return finalize(output.final_response)
             except AdapterOutputError:
-                if time.monotonic() - t_start >= 55.0:
+                remaining = req_timeout - (time.monotonic() - t_start)
+                if remaining <= REPAIR_MIN_REMAINING_SECONDS:
                     raise
                 repair_prompt = build_repair_prompt(output.final_response)
                 session_id = getattr(output, 'session_id', None)
@@ -352,16 +425,7 @@ def run_moa_turn(harness, payload, key, directory, base_url=None):
         timeout_s = float(MOA_DEFAULT_TIMEOUT)
 
     directory = Path(directory)
-    workspace = directory / 'workspace'
-    workspace.mkdir(mode=0o700, exist_ok=True)
-    home = directory / 'home'
-    home.mkdir(mode=0o700, exist_ok=True)
-    cache = home / '.cache'
-    cache.mkdir(mode=0o700, exist_ok=True)
-    config_dir = home / '.config'
-    config_dir.mkdir(mode=0o700, exist_ok=True)
-    dsh_home = directory / 'dsh-home'
-    dsh_home.mkdir(mode=0o700, exist_ok=True)
+    workspace, home, cache, config_dir, dsh_home = _prepare_runtime_dirs(directory)
 
     disabled = list(MOA_DISABLED_PLUGINS)
     if mode != 'swarm':
@@ -404,6 +468,7 @@ def main(*, base_url=None):
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--media', action='store_true', help='分析单份媒体，不读取聊天历史')
     parser.add_argument('--moa', action='store_true', help='在隔离 sdk 环境中运行原生多代理 MOA 任务')
+    parser.add_argument('--timeout', type=float, default=None, help='单次调用预算上限（秒）')
     args = parser.parse_args()
     try:
         _run(args, base_url)
@@ -413,31 +478,40 @@ def main(*, base_url=None):
 
 
 def _run(args, base_url):
-    harness = ensure_runtime()
-    if args.check:
-        print('DeepSeek Harness SDK/runtime ' + VERSION)
-        return
+    select_runtime_interpreter()
     key = os.environ.get('DEEPSEEK_API_KEY')
     limit = MAX_MEDIA_BODY if args.media else MAX_INPUT
-    raw = sys.stdin.buffer.read(limit + 1)
-    if len(raw) > limit:
-        raise ValueError('请求过长')
-    with tempfile.TemporaryDirectory(prefix='pa-dsh-') as tmp:
+    timeout = None if args.check or args.moa else args.timeout
+    with tempfile.TemporaryDirectory(prefix='pa-dsh-') as tmp, _cli_deadline(timeout) as deadline:
         # The CLI is one process per call. SDK subprocesses inherit this private
         # environment, never the user's DSH_HOME, launch patches or provider URLs.
+        _, home, cache, config_dir, _ = _prepare_runtime_dirs(tmp)
         os.environ.clear()
         os.environ.update(
-            HOME=tmp,
-            XDG_CACHE_HOME=str(Path(tmp) / '.cache'),
-            XDG_CONFIG_HOME=str(Path(tmp) / '.config'),
+            HOME=str(home),
+            XDG_CACHE_HOME=str(cache),
+            XDG_CONFIG_HOME=str(config_dir),
             PATH=os.defpath,
             TMPDIR=tmp,
             LANG='en_US.UTF-8',
         )
+        harness = ensure_runtime()
+        if args.check:
+            print('DeepSeek Harness SDK/runtime ' + VERSION)
+            return
+        raw = sys.stdin.buffer.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError('请求过长')
         if args.moa:
             result = run_moa_turn(harness, json.loads(raw), key, tmp, base_url=base_url)
         else:
-            result = run_turn(harness, json.loads(raw), key, tmp, base_url=base_url, media=args.media)
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError('DeepSeek Harness 执行超时')
+            result = run_turn(
+                harness, json.loads(raw), key, tmp, base_url=base_url,
+                media=args.media, timeout=remaining,
+            )
         print(json.dumps(result, ensure_ascii=False, separators=(',', ':'), allow_nan=False))
 
 
@@ -450,6 +524,8 @@ if __name__ == '__main__':
     except AdapterAuthError:
         sys.stderr.write('DeepSeek Harness 认证失败。\n')
         sys.exit(EXIT_PROVIDER_AUTH)
+    except TimeoutError:
+        sys.exit(EXIT_WORKER_TIMEOUT)
     except Exception:
         # SDK exceptions can contain runtime diagnostics, user data or credentials.
         sys.exit('DeepSeek Harness 适配器未能完成请求。请检查运行时、服务密钥和模型响应。')

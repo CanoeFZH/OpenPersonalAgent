@@ -51,7 +51,9 @@ GROKBOT_ENV_ALLOWLIST = GROKBOT_OPTIONS
 MAX_BODY = 512 * 1024
 MAX_OUTPUT = 512 * 1024
 MAX_MOA_OUTPUT = 2 * 1024 * 1024
-RUN_TIMEOUT = 100
+RUN_TIMEOUT = 180
+BACKGROUND_RUN_TIMEOUT = 60
+MEDIA_RUN_TIMEOUT = 100
 MOA_RUN_TIMEOUT = 300
 OFFLINE_CHECK_TIMEOUT = 30
 OFFLINE_RETRY_BACKOFF = (30.0, 60.0, 120.0, 300.0)
@@ -67,12 +69,24 @@ CODEX_OFF = (
 ).split()
 
 
-def _run_timeout_override(raw):
+def _default_run_timeout(*, media=False, is_background=False):
+    if media:
+        return MEDIA_RUN_TIMEOUT
+    if is_background:
+        return BACKGROUND_RUN_TIMEOUT
+    return RUN_TIMEOUT
+
+
+def _run_timeout_override(raw, *, cap=RUN_TIMEOUT):
     try:
         seconds = float(raw)
-        return max(0.0, min(seconds, RUN_TIMEOUT)) if math.isfinite(seconds) else None
+        return max(0.0, min(seconds, cap)) if math.isfinite(seconds) else None
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _adapter_cli_timeout(remaining, *, cap):
+    return min(cap, remaining - min(5.0, remaining * 0.05))
 
 
 class WorkerError(Exception):
@@ -291,15 +305,15 @@ def run_process(args, cwd, env, payload=b'', timeout=RUN_TIMEOUT, *, controlled_
                         raise WorkerError(msg, stage='worker', kind='proxy_config',
                                           upstream_status=(meta_status or 'none') if is_grokbot else 'none',
                                           provider=provider)
+                if controlled_adapter and not is_grokbot and rc == ADAPTER_EXIT_WORKER_TIMEOUT:
+                    raise WorkerError('Harness 执行超时', stage='worker', kind='worker_timeout',
+                                      upstream_status='none', provider=provider)
                 if controlled_adapter and is_oauth:
                     if rc == ADAPTER_EXIT_HOME_BUSY:
                         raise WorkerError('Antigravity OAuth 凭据目录正被其他进程占用，请稍后重试',
                                           stage='worker', kind='home_busy',
                                           upstream_status='none',
                                           retry_after_seconds=meta_ra or 3, provider=provider)
-                    if rc == ADAPTER_EXIT_WORKER_TIMEOUT:
-                        raise WorkerError('Harness 执行超时', stage='worker', kind='worker_timeout',
-                                          upstream_status='none', provider=provider)
                     if rc == ADAPTER_EXIT_VERSION_MISMATCH:
                         raise WorkerError('Antigravity CLI 版本与已审计版本不一致',
                                           stage='worker', kind='proxy_config',
@@ -1193,7 +1207,10 @@ class Harness:
                 )
                 return parse_codex_moa_jsonl(raw, time.monotonic() - t0)
 
-    def run_media(self, payload, *, skip_health=False):
+    def run_media(self, payload, *, skip_health=False, timeout_override=None):
+        requested = _run_timeout_override(timeout_override, cap=MEDIA_RUN_TIMEOUT)
+        media_deadline = time.monotonic() + (MEDIA_RUN_TIMEOUT if requested is None else requested)
+        _remaining_run_budget(media_deadline)
         mode = media_mode(payload)
         media_kind, raw_bytes, _ = decode_media(payload)
         if not supports_media(self.kind, self.provider, media_kind):
@@ -1206,7 +1223,8 @@ class Harness:
                 if not health['ready']:
                     raise WorkerError(health['reason'], stage='worker', kind='worker_not_ready', upstream_status='none')
             body = json.dumps(payload, ensure_ascii=(self.provider != 'agy-oauth'), separators=(',', ':')).encode('utf-8')
-            connection = HTTPConnection(*self.proxy_address, timeout=RUN_TIMEOUT)
+            remaining = _remaining_run_budget(media_deadline)
+            connection = HTTPConnection(*self.proxy_address, timeout=remaining)
             try:
                 connection.request(
                     'POST', '/v1/media', body=body,
@@ -1215,6 +1233,7 @@ class Harness:
                         'Content-Type': 'application/json',
                         'X-Personal-Agent-Upstream': self.provider,
                         'X-Personal-Agent-Client': self.kind,
+                        'X-Personal-Agent-Timeout': str(remaining),
                     },
                 )
                 reply = connection.getresponse()
@@ -1256,11 +1275,20 @@ class Harness:
         if self.kind == 'antigravity' and self.provider != 'agy-oauth':
             raise WorkerError('Antigravity 媒体分析需要已配置的 Gemini 私有代理',
                               stage='worker', kind='worker_not_ready', upstream_status='none')
-        result = (
-            self._execute(payload, media=True, skip_health=skip_health)
-            if self.kind in ('deepseekharness', 'grokbot') or (self.kind == 'antigravity' and self.provider == 'agy-oauth')
-            else self._execute({'messages': voice_transcript_messages(raw_bytes)}, skip_health=skip_health)
-        )
+        if self.kind in ('deepseekharness', 'grokbot') or (self.kind == 'antigravity' and self.provider == 'agy-oauth'):
+            if requested is not None:
+                result = self._execute(
+                    payload, media=True, skip_health=skip_health,
+                    timeout_override=_remaining_run_budget(media_deadline),
+                )
+            else:
+                result = self._execute(payload, media=True, skip_health=skip_health)
+        else:
+            result = self._execute(
+                {'messages': voice_transcript_messages(raw_bytes)},
+                skip_health=skip_health,
+                timeout_override=_remaining_run_budget(media_deadline),
+            )
         try:
             return validate_image_extract(result) if mode == 'extract' else validate_media_analysis(result)
         except ValueError:
@@ -1269,7 +1297,9 @@ class Harness:
                               provider='agy-oauth' if self.provider == 'agy-oauth' else None) from None
 
     def _execute_agy_oauth(self, body, *, media=False, is_background=False, timeout_override=None):
-        deadline = time.monotonic() + (RUN_TIMEOUT if timeout_override is None else timeout_override)
+        cap = _default_run_timeout(media=media, is_background=is_background)
+        requested = _run_timeout_override(timeout_override, cap=cap)
+        deadline = time.monotonic() + (cap if requested is None else requested)
         agy_mod = _agy_oauth_module()
         cancel_ev = None
         done_ev = None
@@ -1336,6 +1366,9 @@ class Harness:
                             env['PA_AGY_MODEL'] = self.agy_model
                         if self.agy_effort:
                             env['PA_AGY_EFFORT'] = self.agy_effort
+                        rem_proc = _remaining_run_budget(deadline)
+                        cli_cap = 85.0 if media else (55.0 if is_background else 165.0)
+                        cli_timeout = _adapter_cli_timeout(rem_proc, cap=cli_cap)
                         err_meta = tmp_dir / 'err-meta.json'
                         args = [
                             sys.executable, str(self.executable),
@@ -1344,6 +1377,7 @@ class Harness:
                             '--lock-fd', str(lock_fd),
                             '--parent-pid', str(os.getpid()),
                             '--error-meta', str(err_meta),
+                            '--timeout', str(cli_timeout),
                         ]
                         if media:
                             args.append('--media')
@@ -1389,8 +1423,9 @@ class Harness:
                     done_ev.set()
 
     def _execute(self, payload, *, media=False, skip_health=False, is_background=False, timeout_override=None):
-        requested = _run_timeout_override(timeout_override)
-        deadline = time.monotonic() + (RUN_TIMEOUT if requested is None else requested)
+        cap = _default_run_timeout(media=media, is_background=is_background)
+        requested = _run_timeout_override(timeout_override, cap=cap)
+        deadline = time.monotonic() + (cap if requested is None else requested)
         _remaining_run_budget(deadline)
         if not skip_health:
             health = self.health()
@@ -1422,7 +1457,12 @@ class Harness:
                         env['ANTHROPIC_CUSTOM_HEADERS'] = 'X-Personal-Agent-Upstream: ' + self.provider
                         env['DISABLE_AUTOUPDATER'] = '1'
                 elif self.kind == 'antigravity':
-                    args = [sys.executable, str(self.executable)]
+                    rem_proc = _remaining_run_budget(deadline)
+                    agy_cap = 55.0 if is_background else 165.0
+                    args = [
+                        sys.executable, str(self.executable),
+                        '--timeout', str(_adapter_cli_timeout(rem_proc, cap=agy_cap)),
+                    ]
                     if self.proxy_origin:
                         env['PA_GEMINI_PROXY_ORIGIN'] = self.proxy_origin
                 elif self.kind == 'grokbot':
@@ -1445,6 +1485,10 @@ class Harness:
                     args = [sys.executable, str(self.executable)]
                     if media:
                         args.append('--media')
+                    if self.kind == 'deepseekharness':
+                        rem_proc = _remaining_run_budget(deadline)
+                        dsh_cap = 95.0 if media else (55.0 if is_background else 165.0)
+                        args.extend(['--timeout', str(_adapter_cli_timeout(rem_proc, cap=dsh_cap))])
                 if self.kind != 'grokbot':
                     if self.kind not in ADAPTER_KINDS:
                         body = PROMPT.encode() + body
@@ -1626,14 +1670,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != '/v1/run' and not media:
             self.reply(404, {'error': '接口不存在'})
             return
+        is_background = (not media and self.headers.get('X-Personal-Agent-Priority') == 'background')
         limits = self.headers.get_all('X-Personal-Agent-Timeout', [])
-        if not media and (len(limits) > 1 or (limits and ',' in limits[0])):
+        if len(limits) > 1 or (limits and ',' in limits[0]):
             self.reply(400, {'error': 'Harness 请求只能指定一个时限', 'stage': 'worker',
                              'kind': 'invalid_input', 'upstream_status': 'none'})
             return
-        run_budget = _run_timeout_override(limits[0]) if limits and not media else None
-        if run_budget is not None and self.headers.get('X-Personal-Agent-Priority') == 'background':
-            run_budget = min(run_budget, 60)
+        hdr_cap = _default_run_timeout(media=media, is_background=is_background)
+        run_budget = _run_timeout_override(limits[0], cap=hdr_cap) if limits else None
         deadline = time.monotonic() + run_budget if run_budget is not None else None
         if run_budget == 0:
             self.reply(502, {'error': 'Harness 请求时间已用尽', 'stage': 'worker',
@@ -1678,7 +1722,6 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(503, {'error': pre_health['reason'], 'stage': 'worker', 'kind': 'proxy_config',
                                      'upstream_status': 'none', 'provider': 'agy-oauth'}, half_close=True)
                     return
-        is_background = (not media and self.headers.get('X-Personal-Agent-Priority') == 'background')
         active_slot = self.server.bg_slot if is_background else self.server.slot
         acquired = active_slot.acquire(blocking=False)
         # Check foreground occupancy while holding the background slot. A foreground
@@ -1754,9 +1797,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError()
             payload = json.loads(raw)
             if media:
-                result = (self.server.harness.run_media(payload, skip_health=True)
-                          if isinstance(self.server.harness, Harness)
-                          else self.server.harness.run_media(payload))
+                if isinstance(self.server.harness, Harness):
+                    if deadline is not None:
+                        result = self.server.harness.run_media(
+                            payload, skip_health=True, timeout_override=_remaining_run_budget(deadline),
+                        )
+                    else:
+                        result = self.server.harness.run_media(payload, skip_health=True)
+                else:
+                    result = self.server.harness.run_media(payload)
             else:
                 msgs = messages_from(payload)
                 if isinstance(self.server.harness, Harness):

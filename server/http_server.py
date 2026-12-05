@@ -477,6 +477,9 @@ class Application:
                     self.model_verified = saved.get('verified') is True
                     if not self.tenant_mode:
                         self.model_path.chmod(0o600)
+                        self.agent.set_saved_host_model_config(
+                            self.agent.base, self.agent.model, self.agent.key,
+                        )
             except (ValueError, KeyError, TypeError, OSError):
                 self.store.close()
                 raise ValueError('本机模型配置文件无效，请检查 model.json') from None
@@ -796,6 +799,8 @@ class Application:
             self._persist_model(base, model, key, verified)
             self.agent.base, self.agent.model, self.agent.key = base, model, key
             self.agent.mode = 'model'
+            if not self.tenant_mode and not self.agent.managed_billing:
+                self.agent.set_saved_host_model_config(base, model, key)
             self.model_verified = verified
             if changed:
                 self._model_revision += 1
@@ -808,6 +813,13 @@ class Application:
             managed = self.agent.managed_billing
             if not managed:
                 self.model_verified = False
+
+        def persist_verification(verified):
+            # An environment-only probe cannot promote credentials to Tier 4.
+            # Check under the commit lock in case the same settings were saved during the probe.
+            if self.tenant_mode or self.agent._tier4_default_model_snapshot() is not None:
+                self._persist_model(*snapshot, verified)
+
         try:
             self.agent.probe(config_override=snapshot)
         except ModelError:
@@ -816,14 +828,14 @@ class Application:
                         and (self.agent.base, self.agent.model, self.agent.key) == snapshot
                         and all(snapshot)):
                     self.model_verified = False
-                    self._persist_model(*snapshot, False)
+                    persist_verification(False)
             raise
         with self.agent.lock:
             if (self._model_revision == rev
                     and (self.agent.base, self.agent.model, self.agent.key) == snapshot):
                 self.model_verified = True
                 if not managed and all(snapshot):
-                    self._persist_model(*snapshot, True)
+                    persist_verification(True)
                 return {'ok': True, 'verified': True, 'model': snapshot[1]}
             return {'ok': True, 'verified': False, 'stale': True, 'model': snapshot[1]}
 

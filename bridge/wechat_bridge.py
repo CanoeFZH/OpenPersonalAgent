@@ -434,9 +434,16 @@ class BackendAPI:
         return value.rstrip("/")
 
     def call(self, method, path, payload=None):
+        upper_method = str(method or "").upper()
+        if path == "/api/wechat/media":
+            timeout = 240
+        elif upper_method == "POST" and path in ("/api/messages", "/api/wechat/image-turn"):
+            timeout = 360
+        else:
+            timeout = 120
         return self.http.request(method, self.baseurl + path,
                                  {"Content-Type": "application/json", "Authorization": "Bearer " + self.token},
-                                 payload, timeout=240 if path == "/api/wechat/media" else 120)
+                                 payload, timeout=timeout)
 
     def push_metrics(self, snapshot):
         if not self.metrics_url:

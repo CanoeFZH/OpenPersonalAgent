@@ -393,6 +393,7 @@ class WebAgentTests(unittest.TestCase):
 
         fh = _FakeHarnesses()
         self.agent.harnesses = fh
+        self.agent.turn_budget_seconds = 110.0
         res = self.agent.chat('测试慢主路切换', 'pa135-slow-primary')
         self.assertIn('备用 DeepSeek', res['reply'])
         # Primary was capped to reserve >= 28s (+ 3s commit), check <= 3s, peer got >= 25s!

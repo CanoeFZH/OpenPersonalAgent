@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import errno
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -36,7 +37,8 @@ MAX_INPUT = 4 * 1024 * 1024
 MAX_RPC_LINE = 1024 * 1024
 MAX_TEXT_CHARS = 512 * 1024
 MAX_UPDATES = 4096
-DEFAULT_TURN_TIMEOUT = 85.0
+DEFAULT_TURN_TIMEOUT = 165.0
+DEFAULT_MEDIA_TIMEOUT = 85.0
 DEFAULT_LOCK_TIMEOUT = 15.0
 
 REQUIRED_DENY_RULES = frozenset({
@@ -1400,7 +1402,10 @@ def run_turn(
                 raise AdapterOutputError(str(exc)) from exc
         return plan
 
-    deadline = time.monotonic() + float(timeout)
+    timeout = float(timeout)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError('timeout 必须为正有限数值')
+    deadline = time.monotonic() + min(timeout, DEFAULT_MEDIA_TIMEOUT if media else DEFAULT_TURN_TIMEOUT)
     worker_managed = isinstance(lock_fd, int) and lock_fd >= 0
 
     def _run_locked(active_lock_fd):
@@ -1415,9 +1420,12 @@ def run_turn(
                 deadline=deadline, own_pgrp=(not worker_managed), lock_fd=active_lock_fd,
             )
             try:
+                session._remaining()
                 session.start()
                 session.initialize(expected_version=expected_version, require_image=require_image)
+                session._remaining()
                 session.new_session(requested_model=model, requested_effort=effort)
+                session._remaining()
                 text = session.prompt(blocks)
                 try:
                     return finalize(text)
@@ -1438,7 +1446,7 @@ def run_turn(
 
     if worker_managed:
         return _run_locked(lock_fd)
-    with acquire_agy_home_lock(agy_home, timeout=min(float(lock_timeout), max(0.1, deadline - time.monotonic()))) as fd:
+    with acquire_agy_home_lock(agy_home, timeout=min(float(lock_timeout), max(0.0, deadline - time.monotonic()))) as fd:
         return _run_locked(fd)
 
 

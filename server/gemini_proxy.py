@@ -85,6 +85,15 @@ class UpstreamError(Exception):
         self.retry_after_seconds = retry_after_seconds
 
 
+def _upstream_timeout(cap, deadline):
+    if deadline is None:
+        return cap
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise UpstreamError(504, '调用时间已用尽。', kind='provider_timeout')
+    return min(cap, remaining)
+
+
 class ProviderHTTP:
     def __init__(self, origin=None):
         # Only tests inject an upstream. A request cannot supply a host or a key.
@@ -161,8 +170,8 @@ class DeepSeekChat(ProviderHTTP):
     official_origin = DEEPSEEK
     name = 'DeepSeek'
 
-    def generate(self, key, model, payload):
-        return self.post('/chat/completions', {'Authorization':'Bearer ' + key}, payload)
+    def generate(self, key, model, payload, *, timeout=65):
+        return self.post('/chat/completions', {'Authorization':'Bearer ' + key}, payload, timeout=timeout)
 
 
 class BedrockConverse(ProviderHTTP):
@@ -173,12 +182,12 @@ class BedrockConverse(ProviderHTTP):
         self._test_origin = origin is not None
         super().__init__(origin)
 
-    def generate(self, key, model, payload, *, region=BEDROCK_DEFAULT_REGION):
+    def generate(self, key, model, payload, *, region=BEDROCK_DEFAULT_REGION, timeout=65):
         if not valid_bedrock_region(region) or not valid_bedrock_model(model):
             raise UpstreamError(502, 'Bedrock 区域或模型标识无效。')
         path = '/model/' + quote(model, safe='') + '/converse'
         origin = None if self._test_origin else f'https://bedrock-runtime.{region}.amazonaws.com'
-        return self.post(path, {'Authorization': 'Bearer ' + key}, payload, origin=origin)
+        return self.post(path, {'Authorization': 'Bearer ' + key}, payload, origin=origin, timeout=timeout)
 
 
 def private_bytes(path, size):
@@ -291,6 +300,16 @@ class Handler(BaseHTTPRequestHandler):
             })
 
     def handle_media(self, length):
+        budgets = self.headers.get_all('X-Personal-Agent-Timeout', [])
+        deadline = None
+        if budgets:
+            try:
+                seconds = float(budgets[0])
+                if len(budgets) != 1 or not math.isfinite(seconds):
+                    raise ValueError
+            except ValueError:
+                return self.fail(400, '调用超时参数无效。', stage='proxy', kind='invalid_input')
+            deadline = time.monotonic() + min(100.0, seconds)
         provider = self.headers.get('X-Personal-Agent-Upstream') or 'gemini'
         client = self.headers.get('X-Personal-Agent-Client')
         if provider not in ('gemini', 'bedrock', 'deepseek'):
@@ -337,6 +356,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(400, '当前模型上游不支持此媒体类型。', stage='proxy', kind='invalid_input')
         parts = [{'text': instruction}]
         try:
+            timeout_kw = {'timeout': _upstream_timeout(65, deadline)} if deadline is not None else {}
             if provider == 'bedrock':
                 if media_kind == 'image':
                     parts.append({'image': {'format': mime.split('/', 1)[1], 'source': {'bytes': payload['data_base64']}}})
@@ -347,7 +367,7 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 result = self.server.call_upstream(
                     'bedrock', model, 'media',
-                    lambda: self.server.bedrock.generate(key, model, native, region=config['region']),
+                    lambda: self.server.bedrock.generate(key, model, native, region=config['region'], **timeout_kw),
                 )
                 reply = from_bedrock('cc', result, model)
             elif provider == 'deepseek':
@@ -357,7 +377,7 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 result = self.server.call_upstream(
                     'deepseek', model, 'media',
-                    lambda: self.server.deepseek.generate(key, model, native),
+                    lambda: self.server.deepseek.generate(key, model, native, **timeout_kw),
                 )
                 reply = from_deepseek('cc', result, model)
             else:
@@ -369,7 +389,7 @@ class Handler(BaseHTTPRequestHandler):
                     'generationConfig': {'responseMimeType': 'application/json', 'maxOutputTokens': 4096},
                 }
                 result = self.server.call_gemini(
-                    key, model, native, fallback_model=config.get('fallback_model'), role='media',
+                    key, model, native, fallback_model=config.get('fallback_model'), role='media', deadline=deadline,
                 )
                 reply = from_gemini('cc', result, model)
                 if mode == 'transcribe':
@@ -410,7 +430,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
         except ValueError:
             return self.fail(400, '调用超时参数无效。', stage='proxy', kind='invalid_input')
-        max_cap = 30.0 if is_background else 120.0
+        max_cap = 30.0 if is_background else 180.0
         deadline = time.monotonic() + min(max_cap, seconds)
         if seconds <= 0:
             return self.fail(504, 'Gemini API 请求时间已用尽。', stage='provider', kind='provider_timeout')
@@ -624,7 +644,11 @@ class Handler(BaseHTTPRequestHandler):
                 except (ValueError, TypeError, RecursionError, AttributeError):
                     return self.fail(400, '需要受支持的纯文本对话请求。', stage='proxy', kind='invalid_input')
                 try:
-                    result = self.server.call_gemini(key, model, native, fallback_model=fallback, role='primary')
+                    result = self.server.call_gemini(
+                        key, model, native, fallback_model=fallback, role='primary',
+                        primary_timeout=(90 if (fallback and fallback != model) else 150),
+                        fallback_timeout=60,
+                    )
                     from_gemini('cc', result, model)
                 except UpstreamError as exc:
                     return self.fail(exc.status, str(exc), stage=exc.stage, kind=exc.kind,
@@ -662,7 +686,11 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     native = to_gemini(kind, payload)
                     fallback = config.get('fallback_model')
-                    call = lambda: self.server.call_gemini(key, model, native, fallback_model=fallback, role='primary')
+                    call = lambda: self.server.call_gemini(
+                        key, model, native, fallback_model=fallback, role='primary',
+                        primary_timeout=(90 if (fallback and fallback != model) else 150),
+                        fallback_timeout=60,
+                    )
                     convert = from_gemini
             except (ValueError, TypeError, RecursionError, AttributeError):
                 return self.fail(400, '需要受支持的纯文本对话请求。', stage='proxy', kind='invalid_input')
@@ -778,13 +806,16 @@ class GeminiServer(ThreadingHTTPServer):
         return result
 
     def call_gemini_with_model(self, key, model, payload, *, fallback_model=None, role='primary',
-                               fallback_payload_builder=None, fallback_on_quota=False):
+                               fallback_payload_builder=None, fallback_on_quota=False,
+                               primary_timeout=None, fallback_timeout=None, deadline=None):
         has_fallback = bool(fallback_model and fallback_model != model)
-        primary_timeout = 25 if has_fallback else 65
+        eff_primary_timeout = (25 if has_fallback else 65) if primary_timeout is None else primary_timeout
+        eff_fallback_timeout = 40 if fallback_timeout is None else fallback_timeout
+        eff_primary_timeout = _upstream_timeout(eff_primary_timeout, deadline)
         try:
             res = self.call_upstream(
                 'gemini', model, role,
-                lambda: self.upstream.generate(key, model, payload, timeout=primary_timeout),
+                lambda: self.upstream.generate(key, model, payload, timeout=eff_primary_timeout),
             )
             return res, model
         except UpstreamError as exc:
@@ -793,9 +824,10 @@ class GeminiServer(ThreadingHTTPServer):
                 raise
             fb_payload = fallback_payload_builder(fallback_model) if fallback_payload_builder is not None else payload
             try:
+                eff_fallback_timeout = _upstream_timeout(eff_fallback_timeout, deadline)
                 result = self.call_upstream(
                     'gemini', fallback_model, 'fallback',
-                    lambda: self.upstream.generate(key, fallback_model, fb_payload, timeout=40),
+                    lambda: self.upstream.generate(key, fallback_model, fb_payload, timeout=eff_fallback_timeout),
                 )
             except UpstreamError:
                 self.metrics.inc('pa_upstream_fallback_total', {'provider': 'gemini', 'model': fallback_model, 'result': 'error'})
@@ -803,8 +835,12 @@ class GeminiServer(ThreadingHTTPServer):
             self.metrics.inc('pa_upstream_fallback_total', {'provider': 'gemini', 'model': fallback_model, 'result': 'ok'})
             return result, fallback_model
 
-    def call_gemini(self, key, model, payload, *, fallback_model=None, role='primary'):
-        res, _ = self.call_gemini_with_model(key, model, payload, fallback_model=fallback_model, role=role)
+    def call_gemini(self, key, model, payload, *, fallback_model=None, role='primary',
+                    primary_timeout=None, fallback_timeout=None, deadline=None):
+        res, _ = self.call_gemini_with_model(
+            key, model, payload, fallback_model=fallback_model, role=role,
+            primary_timeout=primary_timeout, fallback_timeout=fallback_timeout, deadline=deadline,
+        )
         return res
 
     def process_request(self, sock, address):
