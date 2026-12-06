@@ -440,7 +440,7 @@ class TestAlipayProtocolAndConcurrentConfirmation(unittest.TestCase):
             store.set_status('friend', 'frozen')
             res_frozen = pstore.confirm_payment(
                 o_gen['order_id'], provider_mode='alipay_prod', provider_env='prod',
-                provider_trade_no='2026112922001477777777777777', amount_cents=1990, source='alipay_notify',
+                provider_trade_no='2026112922001477777777777777', amount_cents=1490, source='alipay_notify',
             )
             self.assertTrue(res_frozen['needs_review'])
             self.assertEqual(store.usage_report('friend')['accounts'][0]['status'], 'frozen')
@@ -569,12 +569,12 @@ class TestSelfServeProvisioningCapacityAndOneTimeClaim(unittest.TestCase):
             # Slot released -> new buyer succeeds!
             o_buy, sec_buy = pstore.create_order(order_type='new_tenant', plan_id='starter-30d', client_ip='198.51.100.52')
             # Late payment on expired order -> recorded as paid_late_review!
-            late_res = pstore.approve_manual_order(o_exp['order_id'], receipt_ref='LATE-REF-001', amount_cents=1990)
+            late_res = pstore.approve_manual_order(o_exp['order_id'], receipt_ref='LATE-REF-001', amount_cents=1490)
             self.assertTrue(late_res['late_payment'])
             self.assertEqual(late_res['order']['status'], 'paid_late_review')
 
             # 4. Approve o_buy -> test crash recovery at EVERY provisioning stage + expired worker lease rejection!
-            app_res = pstore.approve_manual_order(o_buy['order_id'], receipt_ref='BUY-REF-001', amount_cents=1990)
+            app_res = pstore.approve_manual_order(o_buy['order_id'], receipt_ref='BUY-REF-001', amount_cents=1490)
             self.assertEqual(app_res['order']['status'], 'paid_pending_provision')
 
             # Also verify a sandbox order CANNOT be claimed in manual/prod mode!
@@ -725,7 +725,7 @@ class TestSelfServeProvisioningCapacityAndOneTimeClaim(unittest.TestCase):
             # 6. Activation TTL expiry (30 min): expired ciphertext is WIPED and cannot be claimed or resurrected!
             pstore.sync_capacity(max_active_tenants=3, current_tenant_ids=[tid], headroom_ok=True, provisioner_enabled=True)
             o_ttl, sec_ttl = pstore.create_order(order_type='new_tenant', plan_id='starter-30d', client_ip='198.51.100.60')
-            pstore.approve_manual_order(o_ttl['order_id'], receipt_ref='BUY-REF-TTL', amount_cents=1990)
+            pstore.approve_manual_order(o_ttl['order_id'], receipt_ref='BUY-REF-TTL', amount_cents=1490)
             with mock.patch.object(tenants, '_run_cmd', side_effect=docker):
                 prov2 = tenants.provision_one_pending_order(
                     root, https_env_file=https_env, owner_state_dir=owner_dir,
@@ -747,7 +747,7 @@ class TestSelfServeProvisioningCapacityAndOneTimeClaim(unittest.TestCase):
             # 7. Unowned existing directory collision during provisioning MUST stop & flag needs_review!
             pstore.sync_capacity(max_active_tenants=4, current_tenant_ids=[tid, prov2['tenant_id']], headroom_ok=True, provisioner_enabled=True)
             o_col, _ = pstore.create_order(order_type='new_tenant', plan_id='starter-30d', client_ip='198.51.100.61')
-            pstore.approve_manual_order(o_col['order_id'], receipt_ref='BUY-REF-COL', amount_cents=1990)
+            pstore.approve_manual_order(o_col['order_id'], receipt_ref='BUY-REF-COL', amount_cents=1490)
             # Pre-seed a rogue unowned directory matching the order's target_tenant_id.
             rogue_tid = 'u-deadbeef'
             (root / 'tenants' / rogue_tid).mkdir(parents=True, mode=0o700)
@@ -1401,7 +1401,7 @@ class TestPaymentLifecycle(unittest.TestCase):
     def order(self):
         order, secret = self.store.create_order(order_type='new_tenant', plan_id='starter-30d')
         oid = order['order_id']
-        self.store.approve_manual_order(oid, receipt_ref='REF-' + oid, amount_cents=1990)
+        self.store.approve_manual_order(oid, receipt_ref='REF-' + oid, amount_cents=1490)
         return oid, secret
 
     def provision(self, **kwargs):
@@ -2162,7 +2162,7 @@ class TestManualWeChatReviewAndOneTapApproval(unittest.TestCase):
 
             # 6. New purchase one-tap approve -> paid_pending_provision, [wx-one-tap] audit tag, buyer-only claim preserved.
             ord_new, sec_new, tok_new = _make_order_and_token('new_tenant', 'starter-30d', '')
-            app_new = pstore.approve_review_by_token(tok_new, order_id=ord_new['order_id'], amount_cents=1990)
+            app_new = pstore.approve_review_by_token(tok_new, order_id=ord_new['order_id'], amount_cents=1490)
             self.assertEqual(app_new['outcome'], 'paid_pending_provision')
             self.assertTrue(app_new['synthetic_receipt'])
             with closing(bstore._connect()) as conn:
@@ -2202,7 +2202,7 @@ class TestManualWeChatReviewAndOneTapApproval(unittest.TestCase):
             ord_ns, _, tok_ns = _make_order_and_token('new_tenant', 'starter-30d', '')
             with closing(bstore._connect()) as conn, conn:
                 conn.execute("UPDATE capacity_reservations SET status='expired' WHERE slot_key=?", (ord_ns['order_id'],))
-            ns_res = pstore.approve_review_by_token(tok_ns, order_id=ord_ns['order_id'], amount_cents=1990)
+            ns_res = pstore.approve_review_by_token(tok_ns, order_id=ord_ns['order_id'], amount_cents=1490)
             self.assertEqual(ns_res['outcome'], 'paid_late_review')
             self.assertTrue(ns_res['needs_review'])
 
@@ -2665,9 +2665,9 @@ new Function(page.script)();
 
                 # Restored/replayed owner WeChat message link cannot re-act after order is closed!
                 tok_replayed = re.search(r'(rv[0-9a-f]{48})', calls[0][1]).group(1)
-                pstore.approve_review_by_token(tok_replayed, order_id=ord_d['order_id'], amount_cents=1990)
+                pstore.approve_review_by_token(tok_replayed, order_id=ord_d['order_id'], amount_cents=1490)
                 with self.assertRaises(pstore_mod.PaymentConflictError) as e_rep:
-                    pstore.approve_review_by_token(tok_replayed, order_id=ord_d['order_id'], amount_cents=1990)
+                    pstore.approve_review_by_token(tok_replayed, order_id=ord_d['order_id'], amount_cents=1490)
                 self.assertEqual(e_rep.exception.code, 'review_already_handled')
 
                 # Token redaction across tenants.py & feature_diag.py!
@@ -2812,7 +2812,7 @@ class TestSelfServeWeChatQrBinding(unittest.TestCase):
             # 3) Both starter-30d & pro-30d new_tenant orders can bind BEFORE AND AFTER claiming mcp.token; topup rejected!
             bdir, bstore, pstore, clk = self._setup_store(base / 'main')
             for idx, plan_id in enumerate(('starter-30d', 'pro-30d'), start=1):
-                price = 1990 if plan_id == 'starter-30d' else 4990
+                price = 1490 if plan_id == 'starter-30d' else 2990
                 tid = f'u-plan{idx}'
                 iid = f'{idx:032x}'
                 mcp_tok = f'mcp-token-plan-{idx}-' + 't' * 32
@@ -3000,7 +3000,7 @@ class TestSelfServeWeChatQrBinding(unittest.TestCase):
                         )
                         inf_ord, _ = pstore.create_order(order_type='new_tenant', plan_id='starter-30d', client_ip='203.0.113.71')
                         inflight_oid = inf_ord['order_id']
-                        pstore.approve_manual_order(inflight_oid, receipt_ref='REF-INF-1', amount_cents=1990)
+                        pstore.approve_manual_order(inflight_oid, receipt_ref='REF-INF-1', amount_cents=1490)
                     pstore_mod.save_capacity_snapshot(
                         bdir, max_active_tenants=10, current_tenant_ids=[], headroom_ok=True,
                         ram_available_mib=ram_val, disk_free_mib=4096,
@@ -3517,6 +3517,486 @@ vm.runInNewContext(scriptText, ctx);
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         self.assertIn('HEADLESS_WECHAT_BIND_JS_OK', proc.stdout)
 
+
+
+class TestPayPricingAndEditorialUI(unittest.TestCase):
+    """PA-145: Option A DEFAULT_PLANS (no hosting-fee inversion) and Warm Paper Editorial /pay & /pay/review UI."""
+
+    def test_default_plans_option_a_schema_and_no_hosting_inversion(self):
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            bstore = bg.BillingStore(bdir)
+            plans = pstore_mod.ensure_default_plans(bdir)
+            self.assertEqual([p['id'] for p in plans], ['trial-7d', 'starter-30d', 'pro-30d', 'topup-20'])
+            by_id = {p['id']: pstore_mod.validate_plan_item(p) for p in plans}
+
+            expected = {
+                'trial-7d': (['new_tenant'], 490, 3_000_000, 7, 150_000, 20, 'assistant', 5),
+                'starter-30d': (['new_tenant', 'topup'], 1490, 10_000_000, 30, 300_000, 20, 'assistant', 10),
+                'pro-30d': (['new_tenant', 'topup'], 2990, 26_000_000, 30, 800_000, 30, 'full', 20),
+                'topup-20': (['topup'], 2000, 20_000_000, 0, None, 20, 'assistant', 30),
+            }
+            for pid, spec in expected.items():
+                p = by_id[pid]
+                self.assertEqual(
+                    (p['order_types'], p['price_cents'], p['credit_microcredits'], p['extend_days'],
+                     p['daily_token_limit'], p['rpm_limit'], p['grants_preset'], p['sort_order']),
+                    spec,
+                    msg=f'unexpected spec for {pid}',
+                )
+
+            def hosting_cents(pid: str) -> int:
+                p = by_id[pid]
+                self.assertEqual(p['credit_microcredits'] % 10_000, 0)
+                return p['price_cents'] - (p['credit_microcredits'] // 10_000)
+
+            self.assertEqual(hosting_cents('trial-7d'), 190)
+            self.assertEqual(hosting_cents('starter-30d'), 490)
+            self.assertEqual(hosting_cents('pro-30d'), 390)
+            self.assertEqual(hosting_cents('topup-20'), 0)
+            self.assertLessEqual(hosting_cents('pro-30d'), hosting_cents('starter-30d'))
+            self.assertIn('175 轮', by_id['trial-7d']['description'])
+            self.assertIn('240 轮', by_id['trial-7d']['description'])
+
+            # Ensure existing-tenant topup cannot select new_tenant-only trial-7d, and new_tenant cannot select topup-20.
+            alipay.save_alipay_config(
+                bdir,
+                mode='manual_qr',
+                public_domain='agent.example.org',
+                manual_qr_payload='https://qr.alipay.com/fkx000000',
+                manual_payee_name='个人助手',
+            )
+            pstore = pstore_mod.PaymentStore(bstore)
+            with self.assertRaises(pstore_mod.PaymentError) as ctx_topup:
+                pstore.create_order(
+                    order_type='topup', plan_id='trial-7d', target_tenant_id='alice',
+                    client_ip='192.0.2.42',
+                )
+            self.assertEqual(ctx_topup.exception.code, 'plan_unavailable')
+            with self.assertRaises(pstore_mod.PaymentError) as ctx_new:
+                pstore.create_order(
+                    order_type='new_tenant', plan_id='topup-20',
+                    client_ip='192.0.2.42',
+                )
+            self.assertEqual(ctx_new.exception.code, 'plan_unavailable')
+
+    def test_editorial_html_copy_csp_hidden_order_and_zero_storage_tokens(self):
+        pay_html = pay_http._render_pay_html('nonce-pay-145').decode('utf-8')
+        rev_html = pay_http._render_review_html('nonce-rev-145').decode('utf-8')
+
+        for label, html, expected_nonce in (
+            ('pay', pay_html, 'nonce-pay-145'),
+            ('review', rev_html, 'nonce-rev-145'),
+        ):
+            with self.subTest(page=label):
+                parser = _StrictCspParser()
+                parser.feed(html)
+                parser.close()
+                self.assertEqual(parser.doctypes, ['doctype html'])
+                self.assertEqual(parser.nonces['style'], [expected_nonce])
+                self.assertEqual(parser.nonces['script'], [expected_nonce])
+                self.assertNotIn('localStorage', parser.blocks['script'])
+                self.assertNotIn('sessionStorage', parser.blocks['script'])
+                self.assertNotIn('专属昵称', html)
+                self.assertIn('个人助手', html)
+                self.assertNotRegex(html, r'https?://')
+                # Every initially hidden element with an id must put id="..." before class="... hidden ...".
+                regex_hidden = set(re.findall(r'\bid="([^"]+)"[^>]*\bclass="[^"]*\bhidden\b', html))
+                self.assertEqual(regex_hidden, parser.hidden_ids)
+
+        for phrase in (
+            '个人助手 · 专属微信空间',
+            '在微信里，拥有一位只属于你的私人助手',
+            '随手记事与提醒',
+            '读链接与长文档',
+            '独立私密记忆',
+            '发送网页链接、文档或 PDF',
+            '开通前 3 秒微信资格自检',
+            '无需命令行，3 步直接开聊',
+            '8.0.70+',
+            '微信ClawBot',
+            '海外手机号注册的 WeChat 暂不支持',
+            '开通时分配的助手编号（租户 ID，如 u-xxxxxxxx 或 friend）',
+            'id="wxBindNotice"',
+            'id="renewalCaveat"',
+            '含有效期的续期套餐',
+            'id="orderClaimWarn"',
+            '请勿关闭、刷新或离开本页，直到复制保存专属密钥',
+            '不消耗对话额度',
+            'Authorization',
+            '<details class="mcp-details">',
+        ):
+            self.assertIn(phrase, pay_html)
+        self.assertEqual(pay_html.count('开通时分配的助手编号（租户 ID，如 u-xxxxxxxx 或 friend）'), 2)
+        self.assertNotIn('转发网页', pay_html)
+        caveat_match = re.search(r'id="renewalCaveat"[^>]*>(.*?)</div>', pay_html, flags=re.S)
+        self.assertIsNotNone(caveat_match)
+        self.assertNotIn('30 天', caveat_match.group(1))
+        # Honest tenant capabilities (disable_media=True): never advertise screenshot/photo understanding.
+        stories_match = re.search(r'<div class="stories".*?<div class="tabs"', pay_html, flags=re.S)
+        self.assertIsNotNone(stories_match)
+        for forbidden in ('截图', '照片', '识图', '看图'):
+            self.assertNotIn(forbidden, stories_match.group(0))
+
+        # Review page palette WCAG AA contrast check.
+        rev_parser = _StrictCspParser()
+        rev_parser.feed(rev_html)
+        rev_parser.close()
+        colors = dict(re.findall(r'--([\w-]+):\s*#([0-9a-fA-F]{6})\b', rev_parser.blocks['style']))
+
+        def lum(name: str) -> float:
+            rgb = [c / 255 for c in bytes.fromhex(colors[name])]
+            lin = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb]
+            return sum(v * w for v, w in zip(lin, (0.2126, 0.7152, 0.0722)))
+
+        for fg, bg_tok, minimum in (
+            ('muted', 'surface-soft', 4.5), ('text-2', 'surface-soft', 4.5),
+            ('surface', 'mint-btn', 4.5), ('surface', 'brand', 4.5),
+            ('err-text', 'err-bg', 4.5), ('warn-text', 'warn-bg', 4.5),
+            ('control-border', 'surface-soft', 3.0),
+        ):
+            lo, hi = sorted((lum(fg), lum(bg_tok)))
+            self.assertGreaterEqual((hi + 0.05) / (lo + 0.05), minimum)
+
+    def test_plan_card_split_chip_math_daily_quota_and_recommended_badge(self):
+        html = pay_http._render_pay_html('fixture-145').decode('utf-8')
+        parser = _StrictCspParser()
+        parser.feed(html)
+        parser.close()
+        default_views = [pstore_mod._public_plan_view(dict(p)) for p in pstore_mod.DEFAULT_PLANS]
+
+        harness = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const payload = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+
+class El {
+  constructor(tag = 'div', id = '') {
+    this.tag = tag; this.id = id; this.children = []; this.attrs = {};
+    this.textContent = ''; this.value = ''; this.disabled = false; this.type = '';
+    this._cls = new Set();
+    const self = this;
+    this.classList = {
+      add(c) { self._cls.add(c); },
+      remove(c) { self._cls.delete(c); },
+      toggle(c, f) { if (f === undefined ? !self._cls.has(c) : f) self._cls.add(c); else self._cls.delete(c); },
+      contains(c) { return self._cls.has(c); },
+    };
+  }
+  set className(v) { this._cls.clear(); for (const c of String(v).split(/\s+/).filter(Boolean)) this._cls.add(c); }
+  get className() { return [...this._cls].join(' '); }
+  append(...nodes) { this.children.push(...nodes); }
+  appendChild(n) { this.children.push(n); return n; }
+  replaceChildren(...nodes) { this.children = [...nodes]; }
+  prepend(n) { this.children.unshift(n); }
+  insertBefore(n, ref) { const i = this.children.indexOf(ref); if (i >= 0) this.children.splice(i, 0, n); else this.children.push(n); }
+  remove() {}
+  querySelector(tag) { return this.children.find(c => c.tag === tag) || null; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  addEventListener(ev, fn) { this['on_' + ev] = fn; }
+  async click() { if (this.on_click) await this.on_click(); }
+  focus() {}
+}
+
+function collectText(el) {
+  return [el.textContent, ...el.children.map(collectText)].filter(Boolean).join(' ');
+}
+function assertAllSpans(el) {
+  for (const ch of el.children) {
+    assert.equal(ch.tag, 'span', 'expected <span>, got ' + ch.tag);
+    assertAllSpans(ch);
+  }
+}
+
+function runWithCatalog(catalogPatch, orderHandler) {
+  const els = Object.fromEntries(payload.ids.map(id => [id, new El('div', id)]));
+  for (const id of payload.hiddenIds) els[id].classList.add('hidden');
+  els.copyUrlBtn.textContent = '复制 URL';
+  els.copyAuthBtn.textContent = '复制 Bearer';
+  let pollFn = null;
+  const ctx = {
+    document: { getElementById: id => els[id], createElement: tag => new El(tag) },
+    fetch: async (url, opts) => {
+      if (url === '/pay/api/catalog') {
+        return { ok: true, json: async () => ({ ok: true, payment_mode: 'alipay_prod', new_tenant_available: true, ...catalogPatch }) };
+      }
+      if (orderHandler) return orderHandler(url, opts);
+      throw new Error('unexpected fetch: ' + url);
+    },
+    navigator: { clipboard: { writeText: async () => {} } },
+    setInterval: (fn) => { pollFn = fn; return 1; }, clearInterval: () => { pollFn = null; },
+    setTimeout: () => 1, clearTimeout: () => {},
+    encodeURIComponent,
+  };
+  vm.runInNewContext(payload.script, ctx);
+  return { els, getPoll: () => pollFn };
+}
+
+(async () => {
+  // 1) Default Option A plans across new_tenant and topup tabs.
+  const { els } = runWithCatalog({ plans: payload.defaultPlans });
+  await new Promise(r => setImmediate(r));
+  const newCards = els.plansGrid.children;
+  assert.equal(newCards.length, 3);
+  assert.ok(els.plansGrid.classList.contains('plans-cols-3'));
+  assert.ok(els.renewalCaveat.classList.contains('hidden'));
+  assert.ok(els.wxBindNotice.classList.contains('hidden'));
+  assert.ok(!els.claimNotice.classList.contains('hidden'));
+
+  for (const c of newCards) {
+    assert.equal(c.tag, 'button');
+    assertAllSpans(c);
+    assert.deepEqual(c.children.map(ch => ch.className), ['plan-top', 'plan-price', 'plan-tags', 'plan-desc']);
+  }
+  const [trial, starter, pro] = newCards;
+  assert.equal(trial.attrs['aria-pressed'], 'false');
+  assert.equal(starter.attrs['aria-pressed'], 'true', 'starter-30d should be default selected on new_tenant');
+  assert.equal(pro.attrs['aria-pressed'], 'false');
+  assert.match(collectText(starter.children[0]), /推荐/);
+  assert.doesNotMatch(collectText(trial.children[0]), /推荐/);
+  assert.match(els.submitBtn.textContent, /¥14\.90/);
+
+  const tagsOf = card => card.children[2].children.map(t => t.textContent);
+  assert.deepEqual(tagsOf(trial), ['含 ¥3 额度', '¥1.9 云端托管', '日限 15万 · 约 25 轮/天']);
+  assert.deepEqual(tagsOf(starter), ['含 ¥10 额度', '¥4.9 云端托管', '日限 30万 · 约 50 轮/天']);
+  assert.deepEqual(tagsOf(pro), ['含 ¥26 额度', '¥3.9 云端托管', '日限 80万 · 约 133 轮/天']);
+
+  await pro.click();
+  assert.equal(pro.attrs['aria-pressed'], 'true');
+  assert.match(els.submitBtn.textContent, /¥29\.90/);
+
+  // Renewal tab must NOT present daily_token_limit or 完整远程权限 as granted benefits.
+  await els.tabTopup.click();
+  const topupCards = els.plansGrid.children;
+  assert.equal(topupCards.length, 3);
+  assert.ok(els.plansGrid.classList.contains('plans-cols-3'));
+  assert.ok(!els.renewalCaveat.classList.contains('hidden'));
+  assert.ok(els.claimNotice.classList.contains('hidden'));
+  for (const c of topupCards) {
+    assertAllSpans(c);
+    assert.deepEqual(c.children.map(ch => ch.className), ['plan-top', 'plan-price', 'plan-tags', 'plan-desc']);
+  }
+  const [topupStarter, topupPro, topup20] = topupCards;
+  assert.deepEqual(tagsOf(topupStarter), ['含 ¥10 额度', '¥4.9 云端托管', '续期 30 天', '沿用原限额与权限']);
+  assert.deepEqual(tagsOf(topupPro), ['含 ¥26 额度', '¥3.9 云端托管', '续期 30 天', '沿用原限额与权限']);
+  assert.equal(topupPro.children[3].textContent, '续期 30 天并增加 ¥26 对话余额（沿用当前账号日限额与权限）');
+  for (const c of [topupStarter, topupPro]) {
+    const txt = collectText(c);
+    assert.doesNotMatch(txt, /轮\/天|日限 \d|完整远程权限/);
+  }
+  assert.match(collectText(topup20.children[1]), /余额不清零/);
+  assert.deepEqual(tagsOf(topup20), ['1:1 全额到账', '仅补余额']);
+
+  // 2) Microcredit precision (9.999999 vs ¥10.00), grant_tokens, float-drift & bare plan contract.
+  const edgePlans = [
+    { id: 'edge', name: '浮点测试', order_types: ['new_tenant'], price_cents: 1999, price_cny: '19.99', credit_amount: 15.09, extend_days: 30, daily_token_limit: 5000, description: '浮点校验' },
+    { id: 'micro', name: '微积分精度', order_types: ['new_tenant', 'topup'], price_cents: 1000, price_cny: '10.00', credit_amount: 9.999999, extend_days: 0, description: '精度校验' },
+    { id: 'tok0', name: '双权益零天', order_types: ['new_tenant', 'topup'], price_cents: 1000, price_cny: '10.00', credit_amount: 10, grant_tokens: 500000, extend_days: 0, description: '含Token包' },
+    { id: 'tok30', name: '双权益续期', order_types: ['new_tenant', 'topup'], price_cents: 2000, price_cny: '20.00', credit_amount: 10, grant_tokens: 500000, extend_days: 30, description: '含Token与续期' },
+    { id: 'bare', name: '极简测试', order_types: ['new_tenant', 'topup'], price_cny: '9.90', description: '  ' },
+  ];
+  const { els: els2 } = runWithCatalog({ plans: edgePlans });
+  await new Promise(r => setImmediate(r));
+  const [edgeCard, microCard, tok0Card, tok30Card, bareCard] = els2.plansGrid.children;
+  assert.equal(edgeCard.attrs['aria-pressed'], 'true');
+  assertAllSpans(edgeCard);
+  assertAllSpans(bareCard);
+  assert.deepEqual(edgeCard.children.map(ch => ch.className), ['plan-top', 'plan-price', 'plan-tags', 'plan-desc']);
+  assert.deepEqual(bareCard.children.map(ch => ch.className), ['plan-top', 'plan-price']);
+  assert.deepEqual(tagsOf(edgeCard), ['含 ¥15.09 额度', '¥4.9 云端托管', '日限 5,000 · 约 1 轮/天']);
+  assert.doesNotMatch(collectText(edgeCard), /4\.899|00000/);
+
+  // 9.999999 on ¥10.00 MUST NOT show 1:1 全额到账!
+  assert.deepEqual(tagsOf(microCard), ['含 ¥9.999999 额度', '¥0.000001 云端托管']);
+  assert.doesNotMatch(collectText(microCard), /1:1 全额到账/);
+
+  // grant_tokens > 0 MUST NOT say 仅补余额 or attribute full price-credit gap purely to 云端托管!
+  assert.deepEqual(tagsOf(tok0Card), ['1:1 全额到账', '含 50万 Tokens']);
+  assert.doesNotMatch(collectText(tok0Card), /仅补余额/);
+  assert.match(collectText(tok0Card.children[1]), /余额与 Token 包/);
+  assert.deepEqual(tagsOf(tok30Card), ['含 ¥10 额度', '含 50万 Tokens', '30 天有效']);
+  assert.doesNotMatch(collectText(tok30Card), /云端托管/);
+
+  await els2.tabTopup.click();
+  const topupTok30 = els2.plansGrid.children[2];
+  const topupBare = els2.plansGrid.children[3];
+  assert.equal(topupTok30.children[3].textContent, '续期 30 天并增加 ¥10 对话余额 + 50万 Tokens（沿用当前账号日限额与权限）');
+  assert.deepEqual(topupBare.children.map(ch => ch.className), ['plan-top', 'plan-price']);
+
+  // 3) Pre-checkout WeChat bind unavailability notice + order progress step states + #orderClaimWarn lifecycle.
+  let curStatus = 'pending_payment';
+  let curClaimable = false;
+  let curOrderType = 'new_tenant';
+  let curExtendDays = 30;
+  const { els: els3, getPoll } = runWithCatalog(
+    {
+      plans: payload.defaultPlans,
+      new_tenant_available: true,
+      wechat_bind_available: false,
+      wechat_bind_reason: '微信扫码 worker 心跳超时，暂仅支持远程 MCP',
+    },
+    async (url) => {
+      if (url === '/pay/api/orders') {
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            order_secret: 'sec-145',
+            qr_png_base64: 'png',
+            order: {
+              order_id: 'PA145',
+              order_type: curOrderType,
+              plan_name: '标准版（30 天）',
+              price_cny: '14.90',
+              status: curStatus,
+              claimable: curClaimable,
+              ...(curExtendDays !== undefined ? { extend_days: curExtendDays } : {}),
+              expires_at: '2026-12-05T17:00:00+00:00',
+            },
+          }),
+        };
+      }
+      if (url === '/pay/api/orders/PA145/claim') {
+        return { ok: true, json: async () => ({ ok: true, tenant_id: 'u-145', mcp_url: '/mcp', mcp_token: 'tok-145' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          qr_png_base64: '',
+          order: {
+            order_id: 'PA145',
+            order_type: curOrderType,
+            plan_name: '标准版（30 天）',
+            price_cny: '14.90',
+            status: curStatus,
+            claimable: curClaimable,
+            ...(curExtendDays !== undefined ? { extend_days: curExtendDays } : {}),
+            expires_at: '2026-12-05T17:00:00+00:00',
+          },
+        }),
+      };
+    },
+  );
+  await new Promise(r => setImmediate(r));
+  assert.ok(!els3.wxBindNotice.classList.contains('hidden'));
+  assert.match(els3.wxBindNotice.textContent, /微信扫码 worker 心跳超时/);
+  assert.equal(els3.submitBtn.disabled, false, 'MCP-only checkout must remain enabled');
+
+  // Switch to topup hides #wxBindNotice & #wxPrecheck, back to new_tenant shows them again.
+  assert.ok(!els3.wxPrecheck.classList.contains('hidden'));
+  await els3.tabTopup.click();
+  assert.ok(els3.wxBindNotice.classList.contains('hidden'));
+  assert.ok(els3.wxPrecheck.classList.contains('hidden'));
+  await els3.tabNew.click();
+  assert.ok(!els3.wxBindNotice.classList.contains('hidden'));
+  assert.ok(!els3.wxPrecheck.classList.contains('hidden'));
+
+  // Place new_tenant order and check progress step transitions & #orderClaimWarn.
+  await els3.submitBtn.click();
+  assert.ok(!els3.orderClaimWarn.classList.contains('hidden'), 'claim warn must show before claim on new_tenant');
+  assert.ok(els3.stepPay.classList.contains('active'));
+  assert.equal(els3.stepPrepLabel.textContent, '准备空间');
+
+  curStatus = 'provisioning';
+  await getPoll()();
+  assert.ok(els3.stepPay.classList.contains('done'));
+  assert.ok(els3.stepPrep.classList.contains('active'));
+  assert.equal(els3.stepPrepLabel.textContent, '准备空间');
+  assert.ok(!els3.orderClaimWarn.classList.contains('hidden'));
+
+  curStatus = 'needs_review';
+  await getPoll()();
+  assert.ok(els3.stepPay.classList.contains('done'));
+  assert.ok(els3.stepPrep.classList.contains('warn'));
+  assert.ok(!els3.stepPrep.classList.contains('active'));
+  assert.equal(els3.stepPrepLabel.textContent, '待人工核实');
+  assert.ok(!els3.orderClaimWarn.classList.contains('hidden'));
+
+  // Fresh order for paid_late_review & failed & expired + label reset.
+  await els3.backBtn.click();
+  curStatus = 'paid_late_review';
+  await els3.submitBtn.click();
+  assert.ok(els3.stepPay.classList.contains('done'));
+  assert.ok(els3.stepPrep.classList.contains('warn'));
+  assert.equal(els3.stepPrepLabel.textContent, '待人工核实');
+
+  await els3.backBtn.click();
+  curStatus = 'failed';
+  await els3.submitBtn.click();
+  assert.ok(els3.stepPay.classList.contains('done'));
+  assert.ok(els3.stepPrep.classList.contains('err'));
+  assert.equal(els3.stepPrepLabel.textContent, '开通失败');
+  assert.ok(els3.orderClaimWarn.classList.contains('hidden'));
+
+  await els3.backBtn.click();
+  curStatus = 'expired';
+  await els3.submitBtn.click();
+  assert.ok(els3.stepPay.classList.contains('err'));
+  assert.equal(els3.stepPrepLabel.textContent, '准备空间');
+  assert.ok(els3.orderClaimWarn.classList.contains('hidden'));
+
+  // Completed new_tenant order keeps #orderClaimWarn visible until claimed, then hides it.
+  await els3.backBtn.click();
+  curStatus = 'completed';
+  curClaimable = true;
+  await els3.submitBtn.click();
+  assert.equal(els3.stepPrepLabel.textContent, '准备空间');
+  assert.ok(els3.stepPay.classList.contains('done'));
+  assert.ok(els3.stepPrep.classList.contains('done'));
+  assert.ok(els3.stepReady.classList.contains('active'));
+  assert.ok(!els3.orderClaimWarn.classList.contains('hidden'));
+  await els3.claimBtn.click();
+  assert.ok(els3.orderClaimWarn.classList.contains('hidden'), 'claim warn must hide once key is claimed');
+
+  // Topup order never shows #orderClaimWarn; completion receipt distinguishes balance-only vs renewal.
+  await els3.backBtn.click();
+  await els3.tabTopup.click();
+  els3.tenantInput.value = 'alice';
+  curOrderType = 'topup';
+  curStatus = 'pending_payment';
+  curClaimable = false;
+  curExtendDays = 0;
+  await els3.submitBtn.click();
+  assert.ok(els3.orderClaimWarn.classList.contains('hidden'));
+  assert.equal(els3.stepPrepLabel.textContent, '核验入账');
+
+  curStatus = 'completed';
+  curExtendDays = 0;
+  await getPoll()();
+  assert.match(els3.orderMsg.textContent, /余额已即时到账/);
+  assert.match(els3.orderMsg.textContent, /不延长有效期/);
+  assert.match(els3.orderMsg.textContent, /如账号已到期请另购含有效期的续期套餐/);
+  assert.ok(!/下一条消息即可继续使用|立即生效/.test(els3.orderMsg.textContent));
+
+  await els3.backBtn.click();
+  curStatus = 'completed';
+  curExtendDays = 30;
+  await els3.submitBtn.click();
+  assert.match(els3.orderMsg.textContent, /已延长 30 天有效期/);
+  assert.match(els3.orderMsg.textContent, /下一条消息即可继续使用/);
+
+  await els3.backBtn.click();
+  curStatus = 'completed';
+  curExtendDays = undefined;
+  await els3.submitBtn.click();
+  assert.match(els3.orderMsg.textContent, /入账已完成/);
+  assert.match(els3.orderMsg.textContent, /不含续期天数/);
+  console.log('PLAN_EDITORIAL_JS_OK');
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+        proc = subprocess.run(
+            [_node_runtime(), '-e', harness],
+            input=json.dumps({
+                'ids': sorted(parser.ids),
+                'hiddenIds': sorted(parser.hidden_ids),
+                'script': parser.blocks['script'],
+                'defaultPlans': default_views,
+            }),
+            text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn('PLAN_EDITORIAL_JS_OK', proc.stdout)
 
 
 if __name__ == '__main__':

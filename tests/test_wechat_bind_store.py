@@ -75,7 +75,7 @@ class TestWechatBindLedger(unittest.TestCase):
     def test_grant_deadline_caps_outstanding_session(self):
         order, secret = self.store.create_order(order_type='new_tenant', plan_id='starter-30d', client_ip='127.0.0.1')
         oid = order['order_id']
-        self.store.approve_manual_order(oid, receipt_ref='SYNTH-DEADLINE', amount_cents=1990)
+        self.store.approve_manual_order(oid, receipt_ref='SYNTH-DEADLINE', amount_cents=1490)
         worker = 'test-provision'
         lease = self.store.claim_provision_lease(worker)['lease_gen']
         iid = 'b' * 32

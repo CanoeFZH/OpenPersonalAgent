@@ -149,104 +149,177 @@ def _render_pay_html(nonce: str) -> bytes:
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>自助开通与续费 · 个人助手</title>
+<title>开通你的微信个人助手 · 个人助手</title>
 <style nonce="{nonce}">
 :root {{
   color-scheme:light;
-  --bg-top:#edf7ff;
-  --bg-mid:#f7fbff;
-  --bg-bot:#f1f6fb;
-  --surface:#ffffff;
-  --surface-soft:#f6fafd;
-  --border:#dbe7f3;
-  --control-border:#77889a;
-  --text:#0f172a;
-  --text-2:#475569;
-  --muted:#53657b;
-  --brand:#0969da;
-  --brand-hover:#0958d9;
-  --cyan-deep:#0369a1;
-  --mint-bg:#ecfdf5;
-  --mint-border:#a7f3d0;
-  --mint-text:#065f46;
-  --mint-btn:#047857;
-  --sky-bg:#f0f9ff;
-  --sky-border:#bae6fd;
-  --sky-text:#0c4a6e;
-  --warn-bg:#fffbeb;
-  --warn-border:#fde68a;
-  --warn-text:#92400e;
-  --err-bg:#fef2f2;
-  --err-border:#fecaca;
-  --err-text:#b91c1c;
-  --shadow:0 20px 44px -22px rgba(14,74,128,.16),0 2px 8px rgba(15,23,42,.04);
+  --bg-top:#FBF8F3;
+  --bg-mid:#F8F4EC;
+  --bg-bot:#F3EEE5;
+  --surface:#FFFFFF;
+  --surface-soft:#F5F0E7;
+  --surface-tint:#FCF9F4;
+  --track-bg:#EDE6DA;
+  --border:#E4DCD0;
+  --border-strong:#D5C9B8;
+  --control-border:#847B70;
+  --text:#231F1B;
+  --text-2:#4E4740;
+  --muted:#635B52;
+  --brand:#A64627;
+  --brand-hover:#8E3A1F;
+  --brand-soft:#FBECE6;
+  --brand-border:#EAC6B8;
+  --ink-btn:#231F1B;
+  --ink-btn-hover:#36302A;
+  --cyan-deep:#345C4B;
+  --sky-bg:#F6EFE6;
+  --sky-border:#E5D5C3;
+  --sky-text:#4A392C;
+  --mint-bg:#ECF4EF;
+  --mint-border:#B9D4C5;
+  --mint-text:#244A3B;
+  --mint-btn:#2F5E4B;
+  --mint-btn-hover:#264E3E;
+  --warn-bg:#FDF5E6;
+  --warn-border:#ECD3A5;
+  --warn-text:#7A4B12;
+  --err-bg:#FDF0ED;
+  --err-border:#EFC2B6;
+  --err-text:#9E311E;
+  --code-bg:#F1EAE0;
+  --code-border:#DDD3C5;
+  --muse-glow:#EBD7C8;
+  --muse-plum:#5E4B56;
+  --shadow:0 18px 42px -26px rgba(35,31,27,.14),0 1px 3px rgba(35,31,27,.04);
+  --shadow-card:0 12px 26px -18px rgba(35,31,27,.18),0 1px 2px rgba(35,31,27,.04);
+  --serif:"Songti SC","STSong","Noto Serif CJK SC","Source Han Serif SC",Georgia,"Times New Roman",serif;
+  --sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC","SF Pro Text",sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
 }}
 * {{ box-sizing:border-box; }}
 html {{ -webkit-text-size-adjust:100%; }}
 body {{
   margin:0;
   min-height:100vh;
-  padding:32px 16px 64px;
+  padding:24px 18px 48px;
   color:var(--text);
   overflow-wrap:anywhere;
-  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","SF Pro Text","Helvetica Neue",sans-serif;
+  font-family:var(--sans);
   background:
-    radial-gradient(680px 280px at 50% -40px,rgba(14,165,233,.15),transparent 72%),
-    linear-gradient(180deg,var(--bg-top) 0%,var(--bg-mid) 44%,var(--bg-bot) 100%);
+    radial-gradient(660px 300px at 18% -60px,rgba(235,215,200,.48),transparent 72%),
+    radial-gradient(580px 280px at 84% -40px,rgba(185,212,197,.30),transparent 70%),
+    linear-gradient(180deg,var(--bg-top) 0%,var(--bg-mid) 46%,var(--bg-bot) 100%);
   -webkit-font-smoothing:antialiased;
 }}
-.wrap {{ max-width:780px; margin:0 auto; }}
-.hero {{ text-align:center; margin-bottom:26px; }}
+.wrap {{ max-width:920px; margin:0 auto; }}
+.hero {{ text-align:center; margin-bottom:18px; }}
+.kicker {{
+  display:inline-flex; align-items:center; gap:7px;
+  margin-bottom:9px;
+  font-size:12.5px; font-weight:600; letter-spacing:.06em;
+  color:var(--muted);
+}}
+.brand-mark {{ color:var(--brand); flex-shrink:0; }}
 .hero h1 {{
-  margin:0 0 10px;
-  font-size:28px; font-weight:750; letter-spacing:-.015em; line-height:1.25;
-  color:var(--text);
+  margin:0 auto 8px; max-width:680px;
+  font-family:var(--serif);
+  font-size:clamp(24px,3.3vw,32px); font-weight:700;
+  letter-spacing:-.01em; line-height:1.24;
+  color:var(--text); text-wrap:balance;
 }}
 .hero p {{
-  margin:0 auto; max-width:540px;
-  color:var(--text-2); font-size:14px; line-height:1.65;
+  margin:0 auto; max-width:650px;
+  color:var(--text-2); font-size:14px; line-height:1.62;
+  text-wrap:balance;
 }}
 .badge {{
-  display:inline-flex; align-items:center; gap:6px;
-  margin-top:14px; padding:5px 13px; border-radius:999px;
+  display:inline-flex; align-items:center; gap:7px;
+  margin-top:11px; padding:4px 12px; border-radius:999px;
   font-size:12px; font-weight:600;
-  background:var(--sky-bg); color:var(--cyan-deep);
-  border:1px solid var(--sky-border);
+  background:rgba(255,255,255,.78); color:var(--cyan-deep);
+  border:1px solid var(--border);
+}}
+.badge::before {{
+  content:''; width:7px; height:7px; border-radius:50%; flex-shrink:0;
+  background:var(--cyan-deep);
 }}
 .badge.sandbox {{
   background:var(--warn-bg); color:var(--warn-text); border-color:var(--warn-border);
 }}
+.badge.sandbox::before {{ background:var(--warn-text); }}
+.stories {{
+  display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px;
+  margin-bottom:16px;
+}}
+.story {{
+  background:rgba(255,255,255,.74);
+  border:1px solid var(--border);
+  border-radius:15px;
+  padding:13px 15px 12px;
+  display:flex; flex-direction:column; gap:6px;
+}}
+.story-head {{
+  display:flex; align-items:center; gap:7px;
+  font-size:13px; font-weight:700; color:var(--text); line-height:1.3;
+}}
+.story-ico {{
+  width:22px; height:22px; border-radius:7px; flex-shrink:0;
+  display:inline-flex; align-items:center; justify-content:center;
+  background:var(--sky-bg); color:var(--brand); border:1px solid var(--sky-border);
+}}
+.story-ico.sage {{
+  background:var(--mint-bg); color:var(--cyan-deep); border-color:var(--mint-border);
+}}
+.story-ico.ink {{
+  background:var(--surface-soft); color:var(--text-2); border-color:var(--border);
+}}
+.story-quote {{
+  display:inline-block; align-self:flex-start;
+  padding:2px 8px; border-radius:8px;
+  background:var(--sky-bg); border:1px solid var(--sky-border);
+  color:var(--sky-text); font-size:11.5px; font-weight:600; line-height:1.45;
+}}
+.story-body {{
+  margin:0; font-size:12px; color:var(--muted); line-height:1.52;
+}}
 .tabs {{
-  display:grid; grid-template-columns:repeat(3,1fr); gap:6px;
-  padding:5px; margin-bottom:18px;
-  background:#e6f1fc; border:1px solid var(--border); border-radius:15px;
+  display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:5px;
+  padding:4px; margin-bottom:14px;
+  background:var(--track-bg); border:1px solid var(--border); border-radius:15px;
 }}
 .tab {{
-  padding:11px 14px; border-radius:11px; border:1px solid transparent;
+  display:inline-flex; align-items:center; justify-content:center; gap:6px;
+  padding:10px 12px; border-radius:11px; border:1px solid transparent;
   background:transparent; color:var(--text-2);
-  font-family:inherit; font-size:14px; font-weight:600;
-  cursor:pointer; transition:background .18s ease,color .18s ease,box-shadow .18s ease;
+  font-family:inherit; font-size:13.5px; font-weight:600;
+  cursor:pointer; white-space:nowrap;
+  transition:background .18s ease,color .18s ease,box-shadow .18s ease,border-color .18s ease;
 }}
 .tab:hover {{ color:var(--text); }}
-.tab:focus-visible, .plan:focus-visible, .btn:focus-visible, .copy-btn:focus-visible {{
+.tab:focus-visible, .plan:focus-visible, .btn:focus-visible, .copy-btn:focus-visible, .mcp-details summary:focus-visible {{
   outline:2px solid var(--cyan-deep); outline-offset:2px;
 }}
 .tab[aria-pressed="true"] {{
-  background:var(--surface); color:var(--brand);
-  border-color:rgba(191,219,254,.85);
-  box-shadow:0 3px 10px -2px rgba(15,23,42,.08);
+  background:var(--surface); color:var(--text);
+  border-color:var(--border);
+  box-shadow:0 3px 10px -3px rgba(35,31,27,.10);
+}}
+.tab[aria-pressed="true"]::before {{
+  content:''; width:6px; height:6px; border-radius:50%; flex-shrink:0;
+  background:var(--brand);
 }}
 .panel {{
   background:var(--surface);
   border:1px solid var(--border);
-  border-radius:20px;
-  padding:24px;
+  border-radius:22px;
+  padding:22px 24px 20px;
   box-shadow:var(--shadow);
 }}
 .notice {{
   background:var(--warn-bg); border:1px solid var(--warn-border);
   color:var(--warn-text); border-radius:12px;
-  padding:11px 14px; font-size:13px; line-height:1.6; margin-bottom:16px;
+  padding:10px 14px; font-size:12.5px; line-height:1.6; margin-bottom:14px;
 }}
 .notice.info {{
   background:var(--sky-bg); border-color:var(--sky-border); color:var(--sky-text);
@@ -257,103 +330,176 @@ body {{
 .notice.ok {{
   background:var(--mint-bg); border-color:var(--mint-border); color:var(--mint-text);
 }}
-.field {{ margin-bottom:18px; }}
+.notice.caveat {{
+  font-size:12px; padding:9px 13px; margin-bottom:14px;
+}}
+.notice.calm {{
+  margin:12px 0 0; padding:9px 13px;
+  font-size:12px; line-height:1.58;
+  background:var(--sky-bg); border-color:var(--sky-border); color:var(--sky-text);
+  text-align:center; text-wrap:balance;
+}}
+.notice.calm-warn {{
+  margin:0 0 12px; padding:9px 13px;
+  font-size:12px; line-height:1.56;
+  background:var(--warn-bg); border-color:var(--warn-border); color:var(--warn-text);
+}}
+.field {{ margin-bottom:16px; }}
 .field label {{
-  display:block; font-size:13px; font-weight:600; color:var(--text-2); margin-bottom:7px;
+  display:block; font-size:13px; font-weight:600; color:var(--text-2); margin-bottom:6px;
 }}
 .field input {{
-  width:100%; padding:12px 14px; border-radius:12px;
+  width:100%; padding:11px 14px; border-radius:12px;
   border:1.5px solid var(--control-border);
   background:var(--surface-soft); color:var(--text);
-  font-family:inherit; font-size:15px;
+  font-family:inherit; font-size:14.5px;
   transition:border-color .16s ease,box-shadow .16s ease,background .16s ease;
 }}
 .field input::placeholder {{ color:var(--muted); opacity:1; }}
 .field input:focus {{
   outline:none; background:var(--surface);
   border-color:var(--cyan-deep);
-  box-shadow:0 0 0 4px rgba(14,165,233,.14);
+  box-shadow:0 0 0 3px rgba(52,92,75,.14);
 }}
 .plans {{
-  display:grid; grid-template-columns:repeat(auto-fit,minmax(215px,1fr));
-  gap:14px; margin-bottom:20px;
+  display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr));
+  gap:14px; margin-bottom:10px;
 }}
+.plans.plans-cols-1 {{
+  grid-template-columns:minmax(0,420px); justify-content:center;
+}}
+.plans.plans-cols-2 {{ grid-template-columns:repeat(2,minmax(0,1fr)); }}
+.plans.plans-cols-3 {{ grid-template-columns:repeat(3,minmax(0,1fr)); }}
 .plan {{
   appearance:none; -webkit-appearance:none; text-align:left; width:100%;
   font-family:inherit; color:var(--text);
-  border:1.5px solid var(--border); border-radius:16px;
-  padding:16px 16px 15px; background:var(--surface);
+  border:1.5px solid var(--border); border-radius:17px;
+  padding:17px 16px 16px; background:var(--surface);
   cursor:pointer;
   display:flex; flex-direction:column; gap:10px;
   transition:border-color .16s ease,box-shadow .16s ease,transform .16s ease,background .16s ease;
 }}
+.plan.plan-rec {{
+  border-color:var(--sky-border);
+  background:linear-gradient(180deg,var(--surface-tint) 0%,var(--surface) 100%);
+}}
 .plan:hover {{
-  border-color:#7dd3fc;
-  box-shadow:0 8px 20px -10px rgba(14,165,233,.28);
+  border-color:var(--border-strong);
+  box-shadow:var(--shadow-card);
   transform:translateY(-1px);
 }}
 .plan[aria-pressed="true"] {{
-  border-color:var(--cyan-deep);
-  background:linear-gradient(180deg,#f0f9ff 0%,#ffffff 100%);
-  box-shadow:0 0 0 3px rgba(14,165,233,.14),0 10px 24px -14px rgba(2,132,199,.32);
+  border-color:var(--brand);
+  background:linear-gradient(180deg,var(--sky-bg) 0%,var(--surface) 64%);
+  box-shadow:0 0 0 2px rgba(166,70,39,.14),0 12px 26px -18px rgba(166,70,39,.34);
 }}
-.plan-top {{ display:flex; align-items:center; justify-content:space-between; gap:8px; }}
-.plan-name {{ font-size:15px; font-weight:700; color:var(--text); }}
+.plan-top {{
+  display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%;
+}}
+.plan-title-wrap {{
+  display:inline-flex; align-items:center; flex-wrap:wrap; gap:6px; min-width:0;
+}}
+.plan-name {{ font-size:15px; font-weight:700; color:var(--text); line-height:1.3; }}
+.plan-badge {{
+  display:inline-flex; align-items:center;
+  padding:1px 7px; border-radius:999px;
+  font-size:10.5px; font-weight:700; letter-spacing:.02em;
+  background:var(--brand-soft); color:var(--brand-hover);
+  border:1px solid var(--brand-border);
+}}
 .plan-check {{
   width:18px; height:18px; border-radius:50%; flex-shrink:0;
-  border:1.5px solid var(--control-border); background:#fff;
+  border:1.5px solid var(--control-border); background:var(--surface);
   display:inline-flex; align-items:center; justify-content:center;
   font-size:11px; font-weight:700; color:transparent;
+  transition:background .15s ease,border-color .15s ease,color .15s ease;
 }}
 .plan[aria-pressed="true"] .plan-check {{
-  border-color:var(--brand); background:var(--brand); color:#fff;
+  border-color:var(--brand); background:var(--brand); color:var(--surface);
 }}
 .plan[aria-pressed="true"] .plan-check::before {{ content:'✓'; }}
 .plan-price {{
-  font-size:27px; font-weight:800; letter-spacing:-.02em; line-height:1.1;
-  color:var(--brand); font-variant-numeric:tabular-nums;
+  display:flex; align-items:baseline; flex-wrap:wrap; gap:6px;
+  font-variant-numeric:tabular-nums; font-feature-settings:"tnum" 1;
 }}
-.plan-tags {{ display:flex; flex-wrap:wrap; gap:6px; }}
+.plan-price-amount {{
+  font-size:28px; font-weight:800; letter-spacing:-.025em; line-height:1.08;
+  color:var(--text);
+}}
+.plan[aria-pressed="true"] .plan-price-amount {{ color:var(--brand); }}
+.plan-price-unit {{
+  font-size:12px; font-weight:600; color:var(--muted);
+}}
+.plan-tags {{ display:flex; flex-wrap:wrap; gap:5px; }}
 .plan-tag {{
-  display:inline-block; padding:2px 8px; border-radius:999px;
-  font-size:11px; font-weight:600;
-  background:#eff6ff; color:var(--cyan-deep); border:1px solid #dbeafe;
+  display:inline-flex; align-items:center;
+  padding:2.5px 8px; border-radius:999px;
+  font-size:11px; font-weight:600; line-height:1.4;
+  background:var(--surface-soft); color:var(--text-2);
+  border:1px solid var(--border);
 }}
-.plan-desc {{ font-size:12px; color:var(--muted); line-height:1.55; }}
+.plan-tag.plan-tag-credit {{
+  background:var(--mint-bg); color:var(--mint-text);
+  border-color:var(--mint-border);
+}}
+.plan-desc {{
+  font-size:12px; color:var(--muted); line-height:1.56;
+}}
+.plan-footnote {{
+  margin:0 0 15px;
+  font-size:11.5px; color:var(--muted); line-height:1.5;
+  text-align:center;
+}}
 .btn {{
-  width:100%; padding:13px 18px; border:1px solid transparent; border-radius:12px;
-  background:linear-gradient(135deg,var(--brand),var(--cyan-deep));
-  color:#fff; font-family:inherit; font-size:15px; font-weight:700; letter-spacing:.01em;
-  cursor:pointer;
-  box-shadow:0 10px 22px -10px rgba(22,119,255,.55);
-  transition:filter .16s ease,transform .14s ease,box-shadow .16s ease,opacity .16s ease;
+  width:100%; padding:13.5px 20px; border:1px solid transparent; border-radius:14px;
+  background:var(--ink-btn);
+  color:var(--surface); font-family:inherit; font-size:15px; font-weight:700; letter-spacing:.01em;
+  cursor:pointer; font-variant-numeric:tabular-nums;
+  box-shadow:0 10px 22px -14px rgba(35,31,27,.45);
+  transition:background .16s ease,transform .14s ease,box-shadow .16s ease,opacity .16s ease;
 }}
 .btn:hover:not(:disabled) {{
-  filter:brightness(1.03);
+  background:var(--ink-btn-hover);
   transform:translateY(-1px);
-  box-shadow:0 14px 26px -10px rgba(22,119,255,.6);
+  box-shadow:0 14px 26px -14px rgba(35,31,27,.5);
 }}
 .btn:active:not(:disabled) {{ transform:translateY(0); }}
 .btn:disabled {{
-  opacity:.48; cursor:not-allowed; box-shadow:none; transform:none;
+  opacity:.46; cursor:not-allowed; box-shadow:none; transform:none;
 }}
 .btn.secondary {{
   background:var(--surface-soft); color:var(--text-2);
   border-color:var(--border); box-shadow:none; margin-top:12px;
 }}
 .btn.secondary:hover:not(:disabled) {{
-  background:#edf4fb; color:var(--text); filter:none; box-shadow:none;
+  background:var(--track-bg); color:var(--text); box-shadow:none;
 }}
 .btn.success {{
-  background:linear-gradient(135deg,var(--mint-btn),var(--mint-text));
-  box-shadow:0 10px 22px -10px rgba(5,150,105,.5);
+  background:var(--mint-btn);
+  box-shadow:0 10px 22px -14px rgba(47,94,75,.48);
+}}
+.btn.success:hover:not(:disabled) {{
+  background:var(--mint-btn-hover);
+  box-shadow:0 14px 26px -14px rgba(47,94,75,.52);
+}}
+.trust-strip {{
+  display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px;
+  margin-top:14px; padding-top:13px;
+  border-top:1px solid var(--border);
+  text-align:center;
+}}
+.trust-item {{ font-size:11.5px; color:var(--muted); line-height:1.45; }}
+.trust-item strong {{
+  display:block; font-size:12px; font-weight:700; color:var(--text-2); margin-bottom:1px;
 }}
 .order-heading {{
   display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap;
   gap:8px; padding-bottom:14px; margin-bottom:14px;
   border-bottom:1px solid var(--border);
 }}
-#orderTitle {{ font-size:17px; font-weight:750; color:var(--text); }}
+#orderTitle, #wxSessionTitle {{
+  font-family:var(--serif); font-size:20px; font-weight:700; color:var(--text);
+}}
 .status-pill {{
   display:inline-flex; align-items:center; padding:4px 11px; border-radius:999px;
   font-size:12px; font-weight:600;
@@ -362,68 +508,236 @@ body {{
 .status-pill.ok {{ background:var(--mint-bg); color:var(--mint-text); border-color:var(--mint-border); }}
 .status-pill.warn {{ background:var(--warn-bg); color:var(--warn-text); border-color:var(--warn-border); }}
 .status-pill.err {{ background:var(--err-bg); color:var(--err-text); border-color:var(--err-border); }}
+.order-steps {{
+  display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px;
+  margin:0 0 14px; padding:10px 12px;
+  background:var(--surface-soft); border:1px solid var(--border); border-radius:13px;
+}}
+.order-step {{
+  display:flex; align-items:center; justify-content:center; gap:6px;
+  font-size:12px; font-weight:600; color:var(--muted);
+}}
+.step-num {{
+  width:20px; height:20px; border-radius:50%; flex-shrink:0;
+  display:inline-flex; align-items:center; justify-content:center;
+  font-size:11px; font-weight:700;
+  background:var(--surface); color:var(--muted); border:1px solid var(--border-strong);
+  font-variant-numeric:tabular-nums;
+}}
+.order-step.active {{ color:var(--text); }}
+.order-step.active .step-num {{
+  background:var(--brand); color:var(--surface); border-color:var(--brand);
+}}
+.order-step.done {{ color:var(--mint-text); }}
+.order-step.done .step-num {{
+  background:var(--mint-btn); color:var(--surface); border-color:var(--mint-btn);
+}}
+.order-step.warn {{ color:var(--warn-text); }}
+.order-step.warn .step-num {{
+  background:var(--warn-bg); color:var(--warn-text); border-color:var(--warn-border);
+}}
+.order-step.err {{ color:var(--err-text); }}
+.order-step.err .step-num {{
+  background:var(--err-bg); color:var(--err-text); border-color:var(--err-border);
+}}
 .qr-box {{
-  text-align:center; padding:18px 14px; margin:14px 0;
-  background:linear-gradient(180deg,#f5fbff 0%,#ffffff 100%);
+  text-align:center; padding:20px 14px 16px; margin:14px 0;
+  background:linear-gradient(180deg,var(--sky-bg) 0%,var(--surface) 100%);
   border:1px solid var(--sky-border); border-radius:16px;
 }}
 .qr-box img {{
   display:block; margin:0 auto; width:auto; height:auto;
   max-width:min(100%, 324px); max-height:400px;
-  object-fit:contain; background:#fff;
+  object-fit:contain; background:#FFFFFF;
+  border-radius:10px; padding:6px; border:1px solid var(--border);
 }}
 .qr-box img.generated-qr {{ image-rendering:pixelated; }}
-#qrHint {{ margin-top:12px; color:var(--text-2); font-size:13px; line-height:1.5; }}
-.manual-paid-card {{
+#qrHint, #wxQrHint {{ margin-top:12px; color:var(--text-2); font-size:13px; line-height:1.5; }}
+#orderView, #wxSessionView {{
+  max-width:640px; margin-left:auto; margin-right:auto;
+}}
+.manual-paid-card, .wechat-ready-card {{
   margin:14px 0; padding:16px;
-  background:var(--surface-soft); border:1px solid var(--sky-border); border-radius:15px;
+  background:var(--surface-soft); border:1px solid var(--border); border-radius:16px;
+}}
+.wechat-ready-card {{
+  margin:0;
+  background:linear-gradient(180deg,var(--mint-bg) 0%,var(--surface) 100%);
+  border-color:var(--mint-border);
+}}
+.wechat-ready-copy {{
+  margin:0 0 12px; font-size:13px; line-height:1.6; font-weight:500;
+  color:var(--mint-text);
 }}
 .manual-paid-card .field {{ margin-bottom:12px; }}
 .manual-paid-card .notice {{ margin-top:12px; margin-bottom:0; }}
+.wechat-ready-card .notice {{ margin-bottom:12px; }}
+.order-outcomes {{
+  display:flex; flex-direction:column; gap:12px;
+}}
+#orderWechatCard {{ order:1; }}
+#claimBtn {{ order:2; }}
+#claimedBox {{ order:3; }}
 .kv {{
   background:var(--surface-soft); border:1px solid var(--border); border-radius:13px;
-  padding:13px 15px; margin:12px 0; font-size:13px; line-height:1.75;
+  padding:12px 15px; margin:12px 0; font-size:13px; line-height:1.7;
   color:var(--text-2); overflow-wrap:anywhere; word-break:break-word;
 }}
+.kv-row {{
+  display:flex; align-items:baseline; justify-content:space-between; gap:12px;
+  padding:3px 0;
+}}
+.kv-row + .kv-row {{ border-top:1px dashed var(--border); margin-top:3px; padding-top:6px; }}
+.kv-key {{ color:var(--muted); font-size:12.5px; font-weight:600; flex-shrink:0; }}
 .kv strong {{ color:var(--text); }}
 .kv code {{
   color:var(--cyan-deep);
-  background:#eaf4fd; border:1px solid #d5e8fa;
-  padding:1px 6px; border-radius:6px;
-  font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
-  font-size:12.5px; word-break:break-all;
+  background:var(--code-bg); border:1px solid var(--code-border);
+  padding:1px 7px; border-radius:6px;
+  font-family:var(--mono);
+  font-size:12px; word-break:break-all;
 }}
 .copy-row {{
-  display:flex; gap:10px; align-items:flex-start; justify-content:space-between;
-  margin-top:10px; padding-top:10px; border-top:1px dashed var(--border);
+  display:flex; gap:10px; align-items:center; justify-content:space-between;
+  margin-top:9px; padding-top:9px; border-top:1px dashed var(--border);
 }}
+.copy-row.cred-first {{ margin-top:0; padding-top:0; border-top:none; }}
 .copy-val {{ min-width:0; flex:1; }}
+.cred-key {{
+  display:block; font-size:11.5px; font-weight:600; color:var(--muted);
+  margin-bottom:3px; line-height:1.3;
+}}
 .copy-btn {{
   padding:6px 12px; border-radius:8px;
   border:1px solid var(--control-border);
-  background:var(--surface); color:var(--brand);
+  background:var(--surface); color:var(--text);
   font-family:inherit; font-size:12px; font-weight:600;
   cursor:pointer; flex-shrink:0;
   transition:background .15s ease,border-color .15s ease,color .15s ease;
 }}
-.copy-btn:hover {{ background:var(--sky-bg); border-color:var(--cyan-deep); color:var(--brand-hover); }}
+.copy-btn:hover {{ background:var(--sky-bg); border-color:var(--brand); color:var(--brand); }}
 .copy-btn.copied {{
   background:var(--mint-bg); border-color:var(--mint-border); color:var(--mint-text);
 }}
+.mcp-details {{
+  background:var(--surface-soft); border:1px solid var(--border); border-radius:13px;
+  padding:10px 14px; font-size:12.5px; color:var(--text-2); line-height:1.7;
+}}
+.mcp-details summary {{
+  cursor:pointer; font-weight:600; color:var(--text-2); list-style:none;
+  display:flex; align-items:center; justify-content:space-between; gap:8px;
+}}
+.mcp-details summary::-webkit-details-marker {{ display:none; }}
+.mcp-details summary::after {{ content:'展开'; font-size:11.5px; color:var(--muted); }}
+.mcp-details[open] summary::after {{ content:'收起'; }}
+.mcp-steps {{
+  margin-top:9px; padding-top:9px; border-top:1px dashed var(--border);
+}}
+.mcp-steps code {{
+  color:var(--cyan-deep);
+  background:var(--code-bg); border:1px solid var(--code-border);
+  padding:1px 6px; border-radius:6px; font-family:var(--mono); font-size:12px;
+}}
+.wx-guide {{
+  background:var(--sky-bg); border:1px solid var(--sky-border); border-radius:12px;
+  padding:8px 13px; margin:0 0 12px; font-size:12px; color:var(--sky-text); line-height:1.58;
+}}
+.wx-guide-sub {{ margin:12px 0 0; }}
+.wx-guide summary {{
+  cursor:pointer; list-style:none;
+  display:flex; align-items:center; justify-content:space-between; gap:10px;
+  font-weight:500; color:var(--sky-text);
+}}
+.wx-guide summary::-webkit-details-marker {{ display:none; }}
+.wx-guide-lead {{ display:flex; align-items:center; gap:7px; flex-wrap:wrap; min-width:0; }}
+.wx-guide-tag {{
+  display:inline-flex; align-items:center; padding:1px 7px; border-radius:999px;
+  background:var(--surface); border:1px solid var(--sky-border);
+  color:var(--cyan-deep); font-size:11px; font-weight:700; flex-shrink:0;
+}}
+.wx-guide summary::after {{
+  content:'3 步说明 ▾'; font-size:11px; font-weight:600; color:var(--brand);
+  white-space:nowrap; flex-shrink:0;
+}}
+.wx-guide[open] summary::after {{ content:'收起 ▴'; }}
+.wx-guide-grid {{
+  display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px;
+  margin-top:9px; padding-top:9px; border-top:1px dashed var(--sky-border);
+}}
+.wx-guide-col {{
+  background:var(--surface); border:1px solid var(--border); border-radius:10px;
+  padding:9px 11px;
+}}
+.wx-guide-title {{
+  display:block; font-size:12px; font-weight:700; color:var(--text); margin-bottom:5px;
+}}
+.wx-guide-list {{
+  margin:0; padding-left:16px; color:var(--text-2); font-size:11.5px; line-height:1.62;
+}}
+.wx-guide-list li + li {{ margin-top:3px; }}
+.wx-guide-steps {{
+  margin:0; padding:0; list-style:none; color:var(--text-2); font-size:11.5px; line-height:1.62;
+}}
+.wx-guide-steps li {{
+  display:flex; align-items:flex-start; gap:7px;
+}}
+.wx-guide-steps li + li {{ margin-top:5px; }}
+.wx-step-dot {{
+  width:17px; height:17px; border-radius:50%; flex-shrink:0; margin-top:1px;
+  display:inline-flex; align-items:center; justify-content:center;
+  font-size:10.5px; font-weight:700; font-variant-numeric:tabular-nums;
+  background:var(--mint-bg); color:var(--mint-text); border:1px solid var(--mint-border);
+}}
+.wx-guide-note {{
+  margin:8px 0 0; font-size:11px; color:var(--muted); line-height:1.52;
+}}
+.wechat-ready-hint {{
+  margin:-6px 0 11px; font-size:11.5px; color:var(--text-2); line-height:1.55;
+}}
 .hidden {{ display:none !important; }}
+@media (max-width:740px) {{
+  .stories {{ grid-template-columns:1fr; gap:8px; }}
+  .story {{ padding:10px 13px; gap:4px; }}
+  .story-head {{ flex-wrap:wrap; }}
+  .wx-guide-grid {{ grid-template-columns:1fr; gap:8px; }}
+  .plans, .plans.plans-cols-1, .plans.plans-cols-2, .plans.plans-cols-3 {{
+    grid-template-columns:minmax(0,1fr); gap:11px;
+  }}
+}}
 @media (max-width:520px) {{
-  body {{ padding:20px 12px 48px; }}
-  .hero {{ margin-bottom:20px; }}
+  body {{ padding:14px 12px 34px; }}
+  .hero {{ margin-bottom:11px; }}
+  .kicker {{ font-size:11.5px; margin-bottom:5px; }}
   .hero h1 {{ font-size:22px; }}
-  .tabs {{ grid-template-columns:1fr; }}
-  .panel {{ padding:16px; border-radius:16px; }}
+  .hero p {{ font-size:12.5px; line-height:1.52; }}
+  .badge {{ margin-top:8px; font-size:11.5px; padding:3px 10px; }}
+  .stories {{ gap:6px; margin-bottom:10px; }}
+  .story {{ padding:7px 11px; border-radius:11px; gap:3px; }}
+  .story-quote {{ font-size:11px; padding:1px 7px; }}
+  .story-body {{ font-size:11.5px; line-height:1.42; }}
+  .tabs {{ grid-template-columns:repeat(3,minmax(0,1fr)); gap:4px; padding:3.5px; border-radius:13px; margin-bottom:10px; }}
+  .notice.calm {{ text-wrap:balance; }}
+  .tab {{ padding:9px 4px; font-size:12.5px; border-radius:9px; gap:4px; }}
+  .tab[aria-pressed="true"]::before {{ width:5px; height:5px; }}
+  .panel {{ padding:16px 14px 15px; border-radius:18px; }}
   .plans {{ grid-template-columns:minmax(0,1fr); gap:10px; }}
-  .plan-price {{ font-size:24px; }}
+  .plan {{ padding:14px 14px 13px; border-radius:14px; gap:8px; }}
+  .plan-price-amount {{ font-size:25px; }}
+  .plan-footnote {{ text-align:left; font-size:11px; }}
+  .trust-strip {{ gap:6px; padding-top:11px; }}
+  .trust-item {{ font-size:10.5px; }}
+  .trust-item strong {{ font-size:11.5px; }}
+  .order-steps {{ gap:4px; padding:9px 8px; }}
+  .order-step {{ font-size:11px; gap:4px; }}
+  .kv-row {{ flex-direction:column; gap:2px; }}
   .copy-row {{ flex-direction:column; align-items:stretch; }}
   .copy-btn {{ width:100%; padding:8px 12px; }}
 }}
+@media (max-width:340px) {{
+  .tabs {{ grid-template-columns:1fr; }}
+}}
 @media (prefers-reduced-motion: reduce) {{
-  .tab, .field input, .plan, .btn, .copy-btn {{ transition:none; }}
+  .tab, .field input, .plan, .plan-check, .btn, .copy-btn {{ transition:none; }}
   .plan:hover, .btn:hover:not(:disabled) {{ transform:none; }}
 }}
 </style>
@@ -431,52 +745,172 @@ body {{
 <body>
 <div class="wrap">
   <div class="hero">
-    <h1>个人助手 · 支付宝自助开通与续费</h1>
-    <p>付款后自动分配独立隔离容器与 Grok Bot 远程 MCP 入口，已有租户续费即时到账、无需重启。</p>
+    <div class="kicker">
+      <svg class="brand-mark" viewBox="0 0 24 24" width="17" height="17" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="9.5" stroke="currentColor" stroke-width="1.5"></circle>
+        <path d="M12 6.6v10.8M6.6 12h10.8M8.2 8.2l7.6 7.6M15.8 8.2l-7.6 7.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"></path>
+      </svg>
+      <span>个人助手 · 专属微信空间</span>
+    </div>
+    <h1>在微信里，拥有一位只属于你的私人助手</h1>
+    <p>像给朋友发消息一样交代事项、整理资料与定时提醒。独立私密空间，老用户续费即时生效。</p>
     <div id="modeBadge" class="badge">正在加载服务配置…</div>
   </div>
 
   <div id="selectView">
+    <div class="stories" aria-label="日常使用场景">
+      <div class="story">
+        <div class="story-head">
+          <span class="story-ico" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="13" height="13" fill="none">
+              <circle cx="10" cy="10" r="7.2" stroke="currentColor" stroke-width="1.6"></circle>
+              <path d="M10 6.2v4l2.7 1.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path>
+            </svg>
+          </span>
+          <span>随手记事与提醒</span>
+        </div>
+        <span class="story-quote">“明早九点提醒我续护照”</span>
+        <p class="story-body">文字或语音转文字即可记下，支持准点提醒与每日待办简报（简报不扣额度）。</p>
+      </div>
+      <div class="story">
+        <div class="story-head">
+          <span class="story-ico sage" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="13" height="13" fill="none">
+              <rect x="4" y="2.8" width="12" height="14.4" rx="2.2" stroke="currentColor" stroke-width="1.6"></rect>
+              <path d="M7 7.2h6M7 10.3h6M7 13.4h3.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path>
+            </svg>
+          </span>
+          <span>读链接与长文档</span>
+        </div>
+        <span class="story-quote">“帮我提炼这份 PDF 的要点”</span>
+        <p class="story-body">发送网页链接、文档或 PDF，结合公开检索整理重点。</p>
+      </div>
+      <div class="story">
+        <div class="story-head">
+          <span class="story-ico ink" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="13" height="13" fill="none">
+              <rect x="4.5" y="9" width="11" height="8" rx="2.2" stroke="currentColor" stroke-width="1.6"></rect>
+              <path d="M7 9V6.8a3 3 0 0 1 6 0V9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path>
+            </svg>
+          </span>
+          <span>独立私密记忆</span>
+        </div>
+        <span class="story-quote">“记住我对海鲜过敏”</span>
+        <p class="story-body">专属隔离空间记住偏好与进展，对话不串号，重要操作绝不越权。</p>
+      </div>
+    </div>
+
     <div class="tabs" role="group" aria-label="服务类型">
-      <button id="tabNew" class="tab" type="button" aria-pressed="true">新购开通独立助手</button>
-      <button id="tabTopup" class="tab" type="button" aria-pressed="false">已有租户充值 / 续费</button>
-      <button id="tabWechat" class="tab" type="button" aria-pressed="false">微信绑定 / 掉线重连</button>
+      <button id="tabNew" class="tab" type="button" aria-pressed="true">开通新助手</button>
+      <button id="tabTopup" class="tab" type="button" aria-pressed="false">续费 / 加额度</button>
+      <button id="tabWechat" class="tab" type="button" aria-pressed="false">连接微信</button>
     </div>
     <div id="orderSelectPanel" class="panel">
       <div id="capBanner" class="notice hidden"></div>
-      <div class="notice info" id="claimNotice">
-        安全提示：新购开通凭据（MCP Token）仅在当前下单浏览器中一次性领取并显示，请勿关闭或刷新页面；将付款码转发给他人不会转移领取权。
-      </div>
+      <div id="wxBindNotice" class="notice hidden" role="status"></div>
+      <details id="wxPrecheck" class="wx-guide">
+        <summary>
+          <span class="wx-guide-lead">
+            <span class="wx-guide-tag">3 秒自检</span>
+            <span>无需装插件或命令行 · 需中国大陆微信 8.0.70+「微信ClawBot」（海外 WeChat 暂不支持）</span>
+          </span>
+        </summary>
+        <div class="wx-guide-grid">
+          <div class="wx-guide-col">
+            <strong class="wx-guide-title">开通前 3 秒微信资格自检</strong>
+            <ul class="wx-guide-list">
+              <li><strong>大陆微信 8.0.70+</strong>（部分安卓 8.0.68+）；海外手机号注册的 WeChat 暂不支持。</li>
+              <li>打开微信「我 → 设置 → 插件」查看是否有「微信ClawBot」（部分大陆号未显示入口时，直接扫一扫也能拉起确认）。</li>
+              <li><strong>单号互斥 · 私聊为主</strong>：同一微信号同时仅连 1 个活跃 ClawBot（新扫码会替换旧连接）；支持 1 对 1 私聊，暂不支持托管外部群聊。</li>
+            </ul>
+          </div>
+          <div class="wx-guide-col">
+            <strong class="wx-guide-title">无需命令行，3 步直接开聊</strong>
+            <ol class="wx-guide-steps">
+              <li><span class="wx-step-dot">1</span><span><strong>选套餐并扫码付款</strong>：云端自动准备独立私密空间，不用装 OpenClaw、Node.js 或敲命令。</span></li>
+              <li><span class="wx-step-dot">2</span><span><strong>微信扫一扫点确认</strong>：开通后在本页生成专属二维码，用手机微信扫码点击确认连接。</span></li>
+              <li><span class="wx-step-dot">3</span><span><strong>打开「微信ClawBot」对话</strong>：聊天列表自动出现对话窗，发一句“你好”即可使用。</span></li>
+            </ol>
+          </div>
+        </div>
+        <p class="wx-guide-note">提示：微信 ClawBot 由微信官方分批灰度放量，无单独申请表。如扫码提示“当前账号暂不支持”，可联系管理员协助处理，或先通过远程 MCP 客户端接入。</p>
+      </details>
       <div id="tenantField" class="field hidden">
-        <label for="tenantInput">请输入您的租户 ID（例如 friend 或 u-xxxxxxxx）</label>
-        <input id="tenantInput" type="text" autocomplete="off" spellcheck="false" placeholder="请输入租户 ID">
+        <label for="tenantInput">开通时分配的助手编号（租户 ID，如 u-xxxxxxxx 或 friend）</label>
+        <input id="tenantInput" type="text" autocomplete="off" spellcheck="false" placeholder="请输入开通时分配的助手编号（租户 ID）">
+      </div>
+      <div id="renewalCaveat" class="notice caveat hidden">
+        续费说明：已到期账号请选含有效期的续期套餐（加油包仅补余额，不延长有效期）；续费仅叠加余额与天数，既有日限额与权限保持不变。
       </div>
       <div id="plansGrid" class="plans" role="group" aria-label="选择套餐"></div>
+      <p class="plan-footnote">对话轮次按常见混合场景（约 6,000 Tokens/轮）估算，实际随上下文与文档长度浮动；例行每日待办简报不消耗对话额度。</p>
       <div id="formErr" class="notice err hidden" role="alert"></div>
-      <button id="submitBtn" class="btn" type="button" disabled>生成支付宝付款二维码</button>
+      <button id="submitBtn" class="btn" type="button" disabled>前往支付宝扫码付款</button>
+      <div id="claimNotice" class="notice calm">
+        贴心提示：请勿关闭、刷新或离开本页，直到复制保存专属密钥（仅在当前浏览器显示一次）；把付款码发给他人代付不会影响你的领取权。
+      </div>
+      <div class="trust-strip" aria-label="服务保障">
+        <div class="trust-item"><strong>独立私密</strong>对话不串号</div>
+        <div class="trust-item"><strong>透明计费</strong>不自动扣费</div>
+        <div class="trust-item"><strong>余额不清零</strong>续期即恢复</div>
+      </div>
     </div>
     <div id="wechatTabPanel" class="panel hidden">
       <div class="notice info">
-        持有租户 ID 与 MCP 令牌的人可以发起首次微信绑定。请只将令牌交给可信客户端。重连时请用原绑定微信扫码。
+        首次连接微信或掉线重连：使用你的助手编号与专属密钥即可生成扫码二维码。请妥善保管密钥，仅在可信客户端使用；重连时请用原绑定微信扫码。
       </div>
       <div id="wxTabNotice" class="notice hidden"></div>
       <div class="field">
-        <label for="wxTenantInput">您的租户 ID（例如 friend 或 u-xxxxxxxx）</label>
-        <input id="wxTenantInput" type="text" autocomplete="off" spellcheck="false" placeholder="请输入租户 ID">
+        <label for="wxTenantInput">开通时分配的助手编号（租户 ID，如 u-xxxxxxxx 或 friend）</label>
+        <input id="wxTenantInput" type="text" autocomplete="off" spellcheck="false" placeholder="请输入开通时分配的助手编号（租户 ID）">
       </div>
       <div class="field">
-        <label for="wxTokenInput">您的 MCP 令牌（粘贴纯令牌或整段 Bearer … 均可）</label>
-        <input id="wxTokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="请输入您的 MCP 令牌">
+        <label for="wxTokenInput">你的专属密钥（粘贴整段 Bearer … 或纯密钥均可）</label>
+        <input id="wxTokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="请输入你的专属密钥">
       </div>
       <div id="wxTabErr" class="notice err hidden" role="alert"></div>
       <button id="wxStartBtn" class="btn success" type="button">生成微信登录二维码</button>
+      <details class="wx-guide wx-guide-sub">
+        <summary>
+          <span class="wx-guide-lead">
+            <span class="wx-guide-tag">扫码帮助</span>
+            <span>无需命令行 · 大陆微信 8.0.70+ 扫码直连与常见问题</span>
+          </span>
+        </summary>
+        <div class="wx-guide-grid">
+          <div class="wx-guide-col">
+            <strong class="wx-guide-title">3 步扫码连接</strong>
+            <ol class="wx-guide-steps">
+              <li><span class="wx-step-dot">1</span><span>输入开通时保存的助手编号与专属密钥，点击上方按钮生成二维码。</span></li>
+              <li><span class="wx-step-dot">2</span><span>用手机微信「扫一扫」扫码并点击确认（掉线重连请使用原绑定微信号）。</span></li>
+              <li><span class="wx-step-dot">3</span><span>在微信聊天列表找到「微信ClawBot」发送“你好”验证收发。</span></li>
+            </ol>
+          </div>
+          <div class="wx-guide-col">
+            <strong class="wx-guide-title">扫不了怎么办？</strong>
+            <ul class="wx-guide-list">
+              <li>确认微信已更新至 8.0.70+ 且为中国大陆手机号账号（海外 WeChat 暂不支持）。</li>
+              <li>若「我 → 设置 → 插件」无「微信ClawBot」且扫码提示暂不支持，说明账号尚未覆盖官方灰度。</li>
+              <li>每个微信号同时仅支持绑定 1 个活跃 ClawBot 实例，重复绑定会挤掉旧连接。</li>
+            </ul>
+          </div>
+        </div>
+      </details>
     </div>
   </div>
 
   <div id="orderView" class="panel hidden">
     <div class="order-heading">
-      <strong id="orderTitle">订单支付</strong>
+      <strong id="orderTitle">开通专属助手</strong>
       <span id="orderStatusPill" class="status-pill" role="status">待支付</span>
+    </div>
+    <div id="orderSteps" class="order-steps" aria-label="开通进度">
+      <div id="stepPay" class="order-step active"><span class="step-num">1</span><span>扫码付款</span></div>
+      <div id="stepPrep" class="order-step"><span class="step-num">2</span><span id="stepPrepLabel">准备空间</span></div>
+      <div id="stepReady" class="order-step"><span class="step-num">3</span><span id="stepReadyLabel">连接微信</span></div>
+    </div>
+    <div id="orderClaimWarn" class="notice calm-warn hidden" role="status">
+      重要提示：请勿关闭、刷新或离开本页，直到复制保存专属密钥（刷新或关闭后当前浏览器将无法重新领取）。
     </div>
     <div id="orderMeta" class="kv"></div>
     <div id="manualNote" class="notice hidden"></div>
@@ -492,31 +926,38 @@ body {{
       <div id="notifyPaidStatus" class="notice info hidden" role="status"></div>
     </div>
     <div id="orderMsg" class="notice hidden"></div>
-    <button id="claimBtn" class="btn success hidden" type="button">立即领取我的接入凭据（仅显示一次）</button>
-    <div id="claimedBox" class="hidden">
-      <div class="notice ok">开通完成！以下凭据仅展示这一次，请立即复制保存到您的 Grok Bot 客户端。</div>
-      <div class="kv">
-        <div>租户 ID：<code id="resTenant"></code></div>
-        <div class="copy-row">
-          <div class="copy-val">MCP 服务器 URL：<code id="resUrl"></code></div>
-          <button id="copyUrlBtn" class="copy-btn" type="button">复制 URL</button>
-        </div>
-        <div class="copy-row">
-          <div class="copy-val">Authorization 请求头值：<code id="resAuth"></code></div>
-          <button id="copyAuthBtn" class="copy-btn" type="button">复制 Bearer</button>
-        </div>
+    <div class="order-outcomes">
+      <div id="orderWechatCard" class="wechat-ready-card hidden">
+        <p class="wechat-ready-copy">你的专属助手已准备就绪！保存密钥前后都可以直接扫码连接微信，打开微信就能开始对话。</p>
+        <p class="wechat-ready-hint">无需安装插件或命令行：用大陆微信 8.0.70+ 扫码确认后，在聊天列表打开「微信ClawBot」发一句“你好”即可（若提示账号暂不支持，说明尚未获得官方灰度，可联系管理员协助）。</p>
+        <div id="orderWechatErr" class="notice err hidden" role="alert"></div>
+        <button id="orderWechatStartBtn" class="btn success" type="button">微信扫码，立即开始对话</button>
       </div>
-      <div class="kv">
-        <strong>Grok Bot 接入步骤：</strong><br>
-        1. 类型选择「远程 HTTPS」<br>
-        2. 服务器 URL 填写上面的 MCP URL<br>
-        3. HTTP 标头：键填 <code>Authorization</code>，值填上面的 <code>Bearer …</code>
+      <button id="claimBtn" class="btn hidden" type="button">查看并保存我的专属密钥（仅显示一次）</button>
+      <div id="claimedBox" class="hidden">
+        <div class="notice ok">开通完成！请先复制保存你的专属编号与密钥（仅展示这一次，用于重连微信或连接第三方客户端）。</div>
+        <div class="kv">
+          <div class="copy-row cred-first">
+            <div class="copy-val"><span class="cred-key">助手编号（租户 ID）</span><code id="resTenant"></code></div>
+          </div>
+          <div class="copy-row">
+            <div class="copy-val"><span class="cred-key">远程接入 URL</span><code id="resUrl"></code></div>
+            <button id="copyUrlBtn" class="copy-btn" type="button">复制 URL</button>
+          </div>
+          <div class="copy-row">
+            <div class="copy-val"><span class="cred-key">Authorization 请求头值</span><code id="resAuth"></code></div>
+            <button id="copyAuthBtn" class="copy-btn" type="button">复制 Bearer</button>
+          </div>
+        </div>
+        <details class="mcp-details">
+          <summary>高级用法：连接 Grok Bot 或远程 MCP 客户端</summary>
+          <div class="mcp-steps">
+            1. 类型选择「远程 HTTPS」<br>
+            2. 服务器 URL 填写上面的远程接入 URL<br>
+            3. HTTP 标头：键填 <code>Authorization</code>，值填上面的 <code>Bearer …</code>
+          </div>
+        </details>
       </div>
-    </div>
-    <div id="orderWechatCard" class="manual-paid-card hidden">
-      <div class="notice info">您的独立助手已就绪！领取凭据前后均可直接生成专属微信二维码，手机扫码即可在微信里直接对话。</div>
-      <div id="orderWechatErr" class="notice err hidden" role="alert"></div>
-      <button id="orderWechatStartBtn" class="btn" type="button">生成微信登录二维码（直接连微信）</button>
     </div>
     <button id="backBtn" class="btn secondary" type="button">返回套餐页</button>
   </div>
@@ -528,11 +969,11 @@ body {{
     </div>
     <div id="wxSessionMeta" class="kv"></div>
     <div id="wxQrWrap" class="qr-box hidden">
-      <div id="wxQrHint">请使用您本人的手机微信扫一扫并点击确认登录</div>
+      <div id="wxQrHint">请使用你本人的手机微信扫一扫并点击确认登录</div>
     </div>
     <div id="wxPinBox" class="manual-paid-card hidden">
       <div class="field">
-        <label for="wxPinInput">微信安全验证码（等待提交给微信期间加密暂存）</label>
+        <label for="wxPinInput">微信安全验证码（提交期间加密暂存，用后即焚）</label>
         <input id="wxPinInput" type="password" inputmode="numeric" maxlength="16" autocomplete="off" spellcheck="false" placeholder="请输入手机上显示的数字验证码">
       </div>
       <button id="wxPinSubmitBtn" class="btn success" type="button">提交安全验证码</button>
@@ -549,9 +990,10 @@ body {{
   let catalog = null;
   let orderType = 'new_tenant';
   let selectedPlanId = '';
-  // Kept STRICTLY in JS memory — NEVER persisted to URL, localStorage, or sessionStorage.
+  // Kept STRICTLY in JS memory — NEVER persisted to URL or browser storage.
   let activeOrder = null;
   let activeSecret = '';
+  let orderClaimed = false;
   let creatingOrder = false;
   let pollTimer = null;
   let notifySubmitting = false;
@@ -566,14 +1008,14 @@ body {{
   const $ = (id) => document.getElementById(id);
   const statusLabels = {{
     pending_payment: '等待扫码支付',
-    paid_pending_provision: '已付款 · 正在自动开通独立实例…',
-    provisioning: '正在启动隔离容器与配置路由…',
+    paid_pending_provision: '已付款 · 正在准备私密空间…',
+    provisioning: '正在为你准备独立私密空间…',
     completed: '已完成',
     expired: '订单已超时',
     cancelled: '订单已取消',
     needs_review: '已收款 · 待管理员核查',
     paid_late_review: '超时后到账 · 已登记待管理员处理',
-    failed: '创建失败',
+    failed: '开通未成功',
   }};
 
   function setErr(msg) {{
@@ -583,54 +1025,249 @@ body {{
     el.classList.remove('hidden');
   }}
 
+  function parsePriceCents(p) {{
+    if (typeof p.price_cents === 'number' && Number.isFinite(p.price_cents)) {{
+      return Math.round(p.price_cents);
+    }}
+    const m = String(p.price_cny || '').trim().match(/^(\\d+)(?:\\.(\\d{{1,2}}))?$/);
+    if (!m) return 0;
+    return parseInt(m[1], 10) * 100 + parseInt((m[2] || '').padEnd(2, '0'), 10);
+  }}
+
+  function parseCreditMicros(raw) {{
+    if (raw === null || raw === undefined || raw === '') return 0;
+    const str = typeof raw === 'string' ? raw.trim() : String(raw);
+    const exact = str.match(/^(\\d+)(?:\\.(\\d{{1,6}}))?$/);
+    if (exact) {{
+      return parseInt(exact[1], 10) * 1000000 + parseInt((exact[2] || '').padEnd(6, '0'), 10);
+    }}
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num <= 0) return 0;
+    const parts = num.toFixed(6).split('.');
+    return parseInt(parts[0], 10) * 1000000 + parseInt(parts[1] || '0', 10);
+  }}
+
+  function formatYuanMicros(micros) {{
+    const whole = Math.floor(micros / 1000000);
+    const rem = micros % 1000000;
+    if (rem === 0) return String(whole);
+    const frac = String(rem).padStart(6, '0').replace(/0+$/, '');
+    return whole + '.' + frac;
+  }}
+
+  function formatTokenCount(tokens) {{
+    const count = Math.round(Number(tokens));
+    if (!Number.isFinite(count) || count <= 0) return '';
+    if (count >= 10000) {{
+      return (count % 10000 === 0 ? String(count / 10000) : String(Math.round(count / 1000) / 10)) + '万';
+    }}
+    return String(count).replace(/\\B(?=(\\d{{3}})+(?!\\d))/g, ',');
+  }}
+
+  function formatDailyTag(tokens) {{
+    const count = Math.round(Number(tokens));
+    if (!Number.isFinite(count) || count <= 0) return '';
+    const turns = Math.max(1, Math.round(count / 6000));
+    return '日限 ' + formatTokenCount(count) + ' · 约 ' + turns + ' 轮/天';
+  }}
+
+  function buildPlanTags(p, mode) {{
+    const tags = [];
+    const priceMicros = parsePriceCents(p) * 10000;
+    const creditMicros = parseCreditMicros(p.credit_amount);
+    const extendDays = Number(p.extend_days || 0);
+    const dailyLimit = Number(p.daily_token_limit || 0);
+    const grantTokens = Number(p.grant_tokens || 0);
+    const hasGrantTokens = Number.isFinite(grantTokens) && grantTokens > 0;
+
+    if (creditMicros > 0) {{
+      const creditLabel = formatYuanMicros(creditMicros);
+      if (priceMicros > 0 && priceMicros === creditMicros) {{
+        tags.push({{ text: '1:1 全额到账', credit: true }});
+        if (extendDays === 0 && !hasGrantTokens) tags.push({{ text: '仅补余额', credit: false }});
+      }} else if (priceMicros > creditMicros) {{
+        tags.push({{ text: '含 ¥' + creditLabel + ' 额度', credit: true }});
+        if (!hasGrantTokens) {{
+          tags.push({{ text: '¥' + formatYuanMicros(priceMicros - creditMicros) + ' 云端托管', credit: false }});
+        }}
+      }} else {{
+        tags.push({{ text: '含 ¥' + creditLabel + ' 额度', credit: true }});
+      }}
+    }}
+
+    if (hasGrantTokens) {{
+      tags.push({{ text: '含 ' + formatTokenCount(grantTokens) + ' Tokens', credit: false }});
+    }}
+
+    if (mode === 'topup') {{
+      if (extendDays > 0) {{
+        tags.push({{ text: '续期 ' + extendDays + ' 天', credit: false }});
+        tags.push({{ text: '沿用原限额与权限', credit: false }});
+      }}
+    }} else {{
+      if (extendDays > 0 && !(creditMicros > 0 && dailyLimit > 0)) {{
+        tags.push({{ text: extendDays + ' 天有效', credit: false }});
+      }}
+      if (dailyLimit > 0) {{
+        const dailyText = formatDailyTag(dailyLimit);
+        if (dailyText) tags.push({{ text: dailyText, credit: false }});
+      }}
+    }}
+    return tags;
+  }}
+
+  function buildPlanDesc(p, mode) {{
+    const extendDays = Number(p.extend_days || 0);
+    const creditMicros = parseCreditMicros(p.credit_amount);
+    const grantTokens = Number(p.grant_tokens || 0);
+    const hasGrantTokens = Number.isFinite(grantTokens) && grantTokens > 0;
+    if (mode === 'topup' && extendDays > 0) {{
+      const parts = [];
+      if (creditMicros > 0) parts.push('¥' + formatYuanMicros(creditMicros) + ' 对话余额');
+      if (hasGrantTokens) parts.push(formatTokenCount(grantTokens) + ' Tokens');
+      if (parts.length) {{
+        return '续期 ' + extendDays + ' 天并增加 ' + parts.join(' + ') + '（沿用当前账号日限额与权限）';
+      }}
+      return '续期 ' + extendDays + ' 天（沿用当前账号日限额与权限）';
+    }}
+    return (p.description && p.description.trim()) ? p.description : '';
+  }}
+
+  function updateSubmitLabel(filtered) {{
+    const btn = $('submitBtn');
+    const chosen = filtered.find((p) => p.id === selectedPlanId);
+    btn.textContent = chosen && chosen.price_cny
+      ? ('前往支付宝扫码付款 · ¥' + chosen.price_cny)
+      : '前往支付宝扫码付款';
+  }}
+
+  function updateOrderSteps(order) {{
+    const isTopup = order.order_type === 'topup';
+    const prepLabel = $('stepPrepLabel');
+    const readyLabel = $('stepReadyLabel');
+    prepLabel.textContent = isTopup ? '核验入账' : '准备空间';
+    readyLabel.textContent = isTopup ? '即时生效' : '连接微信';
+    const steps = [$('stepPay'), $('stepPrep'), $('stepReady')];
+    for (const s of steps) {{
+      s.classList.remove('active');
+      s.classList.remove('done');
+      s.classList.remove('warn');
+      s.classList.remove('err');
+    }}
+    if (order.status === 'completed') {{
+      steps[0].classList.add('done');
+      steps[1].classList.add('done');
+      steps[2].classList.add(isTopup ? 'done' : 'active');
+    }} else if (order.status === 'needs_review' || order.status === 'paid_late_review') {{
+      prepLabel.textContent = '待人工核实';
+      steps[0].classList.add('done');
+      steps[1].classList.add('warn');
+    }} else if (order.status === 'failed') {{
+      prepLabel.textContent = '开通失败';
+      steps[0].classList.add('done');
+      steps[1].classList.add('err');
+    }} else if (order.status === 'paid_pending_provision' || order.status === 'provisioning') {{
+      steps[0].classList.add('done');
+      steps[1].classList.add('active');
+    }} else if (order.status === 'expired' || order.status === 'cancelled') {{
+      steps[0].classList.add('err');
+    }} else {{
+      steps[0].classList.add('active');
+    }}
+  }}
+
   function renderPlans() {{
     const grid = $('plansGrid');
     grid.replaceChildren();
     if (!catalog) return;
     const filtered = catalog.plans.filter((p) => p.order_types.includes(orderType));
+    const cols = filtered.length <= 1 ? 1 : ((filtered.length === 2 || filtered.length === 4) ? 2 : 3);
+    grid.classList.remove('plans-cols-1');
+    grid.classList.remove('plans-cols-2');
+    grid.classList.remove('plans-cols-3');
+    grid.classList.add('plans-cols-' + cols);
+
     if (!filtered.some((p) => p.id === selectedPlanId)) {{
-      selectedPlanId = filtered.length ? filtered[0].id : '';
+      const rec = (orderType === 'new_tenant' && filtered.length >= 2)
+        ? filtered.find((p) => p.id === 'starter-30d')
+        : null;
+      selectedPlanId = rec ? rec.id : (filtered.length ? filtered[0].id : '');
     }}
     filtered.forEach((p) => {{
+      const isRec = p.id === 'starter-30d' && filtered.length >= 2;
       const card = document.createElement('button');
       card.type = 'button';
-      card.className = 'plan';
+      card.className = isRec ? 'plan plan-rec' : 'plan';
       card.setAttribute('aria-pressed', String(p.id === selectedPlanId));
 
       const topEl = document.createElement('span');
       topEl.className = 'plan-top';
+      const titleWrap = document.createElement('span');
+      titleWrap.className = 'plan-title-wrap';
       const nameEl = document.createElement('span');
       nameEl.className = 'plan-name';
       nameEl.textContent = p.name;
+      titleWrap.appendChild(nameEl);
+      if (isRec) {{
+        const badgeEl = document.createElement('span');
+        badgeEl.className = 'plan-badge';
+        badgeEl.textContent = '推荐';
+        titleWrap.appendChild(badgeEl);
+      }}
       const checkEl = document.createElement('span');
       checkEl.className = 'plan-check';
       checkEl.setAttribute('aria-hidden', 'true');
-      topEl.append(nameEl, checkEl);
+      topEl.append(titleWrap, checkEl);
 
       const priceEl = document.createElement('span');
       priceEl.className = 'plan-price';
-      priceEl.textContent = '¥' + p.price_cny;
+      const amountEl = document.createElement('span');
+      amountEl.className = 'plan-price-amount';
+      amountEl.textContent = '¥' + p.price_cny;
+      priceEl.appendChild(amountEl);
+      const extendDays = Number(p.extend_days || 0);
+      const hasCredit = parseCreditMicros(p.credit_amount) > 0;
+      const hasGrantTokens = Number.isFinite(Number(p.grant_tokens || 0)) && Number(p.grant_tokens || 0) > 0;
+      if (extendDays > 0) {{
+        const unitEl = document.createElement('span');
+        unitEl.className = 'plan-price-unit';
+        unitEl.textContent = '/ ' + extendDays + ' 天';
+        priceEl.appendChild(unitEl);
+      }} else if (hasCredit && hasGrantTokens) {{
+        const unitEl = document.createElement('span');
+        unitEl.className = 'plan-price-unit';
+        unitEl.textContent = '余额与 Token 包';
+        priceEl.appendChild(unitEl);
+      }} else if (hasCredit) {{
+        const unitEl = document.createElement('span');
+        unitEl.className = 'plan-price-unit';
+        unitEl.textContent = '余额不清零';
+        priceEl.appendChild(unitEl);
+      }} else if (hasGrantTokens) {{
+        const unitEl = document.createElement('span');
+        unitEl.className = 'plan-price-unit';
+        unitEl.textContent = 'Token 包';
+        priceEl.appendChild(unitEl);
+      }}
 
       card.append(topEl, priceEl);
-      const tagTexts = [];
-      if (p.credit_amount > 0) tagTexts.push('含 ¥' + p.credit_amount + ' 额度');
-      if (p.extend_days > 0) tagTexts.push(p.extend_days + ' 天有效');
-      if (p.daily_token_limit) tagTexts.push('日限 ' + p.daily_token_limit + ' Tokens');
-      if (tagTexts.length) {{
+      const tagItems = buildPlanTags(p, orderType);
+      if (tagItems.length) {{
         const tagsEl = document.createElement('span');
         tagsEl.className = 'plan-tags';
-        for (const txt of tagTexts) {{
+        for (const item of tagItems) {{
           const tag = document.createElement('span');
-          tag.className = 'plan-tag';
-          tag.textContent = txt;
+          tag.className = item.credit ? 'plan-tag plan-tag-credit' : 'plan-tag';
+          tag.textContent = item.text;
           tagsEl.appendChild(tag);
         }}
         card.appendChild(tagsEl);
       }}
-      if (p.description && p.description.trim()) {{
+      const descText = buildPlanDesc(p, orderType);
+      if (descText) {{
         const descEl = document.createElement('span');
         descEl.className = 'plan-desc';
-        descEl.textContent = p.description;
+        descEl.textContent = descText;
         card.appendChild(descEl);
       }}
       card.addEventListener('click', () => {{
@@ -638,26 +1275,46 @@ body {{
         for (const option of grid.children) {{
           option.setAttribute('aria-pressed', String(option === card));
         }}
+        updateSubmitLabel(filtered);
       }});
       grid.appendChild(card);
     }});
 
+    updateSubmitLabel(filtered);
     const cap = $('capBanner');
+    const wxNotice = $('wxBindNotice');
     if (orderType === 'new_tenant') {{
       $('tenantField').classList.add('hidden');
+      $('renewalCaveat').classList.add('hidden');
       $('claimNotice').classList.remove('hidden');
+      const wxPre = $('wxPrecheck');
+      if (wxPre) wxPre.classList.remove('hidden');
       if (!catalog.new_tenant_available) {{
-        cap.textContent = catalog.capacity_reason || '当前新购名额已满（已有租户可切换至充值/续费）';
+        cap.textContent = catalog.capacity_reason || '当前新开通名额已满（老用户可切换至「续费 / 加额度」或「连接微信」）';
         cap.classList.remove('hidden');
+        wxNotice.textContent = '';
+        wxNotice.classList.add('hidden');
         $('submitBtn').disabled = true;
       }} else {{
         cap.classList.add('hidden');
+        if (catalog.wechat_bind_available === false) {{
+          wxNotice.textContent = catalog.wechat_bind_reason || '当前微信扫码连接暂不可用，开通后可先通过远程 MCP 使用。';
+          wxNotice.classList.remove('hidden');
+        }} else {{
+          wxNotice.textContent = '';
+          wxNotice.classList.add('hidden');
+        }}
         $('submitBtn').disabled = !selectedPlanId;
       }}
     }} else {{
       $('tenantField').classList.remove('hidden');
+      $('renewalCaveat').classList.remove('hidden');
       $('claimNotice').classList.add('hidden');
+      const wxPre = $('wxPrecheck');
+      if (wxPre) wxPre.classList.add('hidden');
       cap.classList.add('hidden');
+      wxNotice.textContent = '';
+      wxNotice.classList.add('hidden');
       $('submitBtn').disabled = !selectedPlanId;
     }}
   }}
@@ -671,12 +1328,12 @@ body {{
       const badge = $('modeBadge');
       badge.classList.remove('sandbox');
       if (data.payment_mode === 'alipay_prod') {{
-        badge.textContent = '支付宝官方当面付 · 实时自动开通';
+        badge.textContent = '支付宝扫码 · 付款后自动开通';
       }} else if (data.payment_mode === 'alipay_sandbox') {{
         badge.textContent = '支付宝沙箱测试环境';
         badge.classList.add('sandbox');
       }} else {{
-        badge.textContent = '支付宝个人收款码 · 管理员核实后自动开通';
+        badge.textContent = '支付宝扫码 · 核款后自动开通';
       }}
       if (orderType === 'wechat') renderWechatAvailability();
       else renderPlans();
@@ -707,7 +1364,13 @@ body {{
     activeOrder = order;
     $('selectView').classList.add('hidden');
     $('orderView').classList.remove('hidden');
-    $('orderTitle').textContent = order.order_type === 'new_tenant' ? '新购独立助手订单' : '租户充值 / 续费订单';
+    $('orderTitle').textContent = order.order_type === 'new_tenant' ? '开通专属助手' : '续费与充值';
+    updateOrderSteps(order);
+    const showClaimWarn = order.order_type === 'new_tenant'
+      && !orderClaimed
+      && !['expired', 'cancelled', 'failed'].includes(order.status)
+      && !(order.status === 'completed' && order.claimable === false);
+    $('orderClaimWarn').classList.toggle('hidden', !showClaimWarn);
 
     const pill = $('orderStatusPill');
     const label = statusLabels[order.status] || order.status;
@@ -719,17 +1382,21 @@ body {{
 
     const meta = $('orderMeta');
     meta.textContent = '';
-    const addLine = (label, val) => {{
+    const addLine = (lbl, val) => {{
       const d = document.createElement('div');
-      d.textContent = label + '：';
+      d.className = 'kv-row';
+      const k = document.createElement('span');
+      k.className = 'kv-key';
+      k.textContent = lbl;
       const c = document.createElement('code');
       c.textContent = val;
+      d.appendChild(k);
       d.appendChild(c);
       meta.appendChild(d);
     }};
     addLine('订单号', order.order_id);
-    addLine('套餐', order.plan_name + '（应付 ¥' + order.price_cny + '）');
-    if (order.target_tenant_id) addLine('租户 ID', order.target_tenant_id);
+    addLine('所选方案', order.plan_name + '（应付 ¥' + order.price_cny + '）');
+    if (order.target_tenant_id) addLine('助手编号', order.target_tenant_id);
     addLine('订单有效期至', order.expires_at);
 
     const manualNote = $('manualNote');
@@ -782,16 +1449,24 @@ body {{
     msg.className = 'notice hidden';
     if (order.status === 'completed' && order.order_type === 'topup') {{
       msg.className = 'notice ok';
-      msg.textContent = '充值已即时到账！原密钥无需重启或重新配置，下一次请求立即生效。';
+      const hasExt = order.extend_days !== undefined && order.extend_days !== null && order.extend_days !== '';
+      const extDays = hasExt ? Number(order.extend_days) : NaN;
+      if (Number.isFinite(extDays) && extDays > 0) {{
+        msg.textContent = '续费已即时到账（已延长 ' + Math.trunc(extDays) + ' 天有效期）！原有微信连接与密钥无需重新配置，下一条消息即可继续使用。';
+      }} else if (Number.isFinite(extDays) && extDays === 0) {{
+        msg.textContent = '余额已即时到账！本次仅补充额度、不延长有效期；原有连接无需重新配置，如账号已到期请另购含有效期的续期套餐。';
+      }} else {{
+        msg.textContent = '入账已完成！原有微信连接与密钥无需重新配置；如账号已到期且本次订单不含续期天数，请另购含有效期的续期套餐。';
+      }}
     }} else if (order.status === 'paid_pending_provision' || order.status === 'provisioning') {{
       msg.className = 'notice info';
-      msg.textContent = '已收到付款！宿主机正在创建您的独立隔离容器并热重载 HTTPS 路由，通常需 10–30 秒，请保持本页打开…';
+      msg.textContent = '已收到付款！正在为你准备独立私密空间并开通访问，通常需 10–30 秒，请保持本页打开…';
     }} else if (order.status === 'expired' || order.status === 'cancelled' || order.status === 'failed') {{
       msg.className = 'notice err';
-      msg.textContent = '订单未在有效期内完成支付。若您已转账，请联系管理员提供订单号核查。';
+      msg.textContent = '订单未在有效期内完成支付。若你已转账，请保留订单号联系管理员核查。';
     }} else if (order.status === 'needs_review' || order.status === 'paid_late_review') {{
       msg.className = 'notice';
-      msg.textContent = '系统已记录您的收款凭证，当前转入管理员核实处理，请保留订单号联系管理员。';
+      msg.textContent = '系统已记录你的收款凭证，当前转入管理员核实处理，请保留订单号联系管理员。';
     }}
 
     if (order.claimable) {{
@@ -866,7 +1541,7 @@ body {{
     const body = {{ order_type: orderType, plan_id: selectedPlanId }};
     if (orderType === 'topup') {{
       body.target_tenant_id = ($('tenantInput').value || '').trim();
-      if (!body.target_tenant_id) {{ setErr('请先填写需要充值的租户 ID'); return; }}
+      if (!body.target_tenant_id) {{ setErr('请先填写需要续费或充值的助手编号'); return; }}
     }}
     creatingOrder = true;
     const tabs = [$('tabNew'), $('tabTopup'), $('tabWechat')];
@@ -884,6 +1559,7 @@ body {{
         throw new Error((data.error && data.error.message) || '创建订单失败');
       }}
       activeSecret = data.order_secret;
+      orderClaimed = false;
       notifySubmitting = false;
       $('payerNoteInput').value = '';
       $('claimedBox').classList.add('hidden');
@@ -954,6 +1630,8 @@ body {{
       if (!res.ok || !data.ok) {{
         throw new Error((data.error && data.error.message) || '领取失败');
       }}
+      orderClaimed = true;
+      $('orderClaimWarn').classList.add('hidden');
       $('claimBtn').classList.add('hidden');
       $('resTenant').textContent = data.tenant_id;
       $('resUrl').textContent = data.mcp_url;
@@ -997,10 +1675,10 @@ body {{
     scanned: '已扫码 · 待手机确认',
     need_pin: '需输入安全验证码',
     pin_submitted: '已提交验证码 · 校验中…',
-    committing: '已确认 · 正在启动微信边车…',
+    committing: '已确认 · 正在连接微信…',
     completed: '微信边车已就绪',
     expired: '二维码已过期',
-    failed: '绑定未完成',
+    failed: '连接未完成',
     cancelled: '已取消',
     unavailable: '无法查询会话',
   }};
@@ -1010,7 +1688,7 @@ body {{
     const existing = wrap.querySelector('img');
     if (b64) {{
       const img = existing || document.createElement('img');
-      img.alt = '租户微信登录二维码';
+      img.alt = '微信登录二维码';
       img.className = 'generated-qr';
       const src = 'data:image/png;base64,' + b64;
       if (img.src !== src) img.src = src;
@@ -1054,13 +1732,17 @@ body {{
     meta.textContent = '';
     const addM = (k, v) => {{
       const d = document.createElement('div');
-      d.textContent = k + '：';
+      d.className = 'kv-row';
+      const kEl = document.createElement('span');
+      kEl.className = 'kv-key';
+      kEl.textContent = k;
       const c = document.createElement('code');
       c.textContent = v;
+      d.appendChild(kEl);
       d.appendChild(c);
       meta.appendChild(d);
     }};
-    addM('租户 ID', sess.tenant_id);
+    addM('助手编号', sess.tenant_id);
     addM('会话有效至', sess.expires_at);
 
     showWxQr((sess.status === 'qr_ready' || sess.status === 'scanned') ? (sess.qr_png_base64 || '') : '');
@@ -1077,10 +1759,10 @@ body {{
     const msg = $('wxSessionMsg');
     if (sess.status === 'requested') {{
       msg.className = 'notice info';
-      msg.textContent = '正在为您的独立实例申请官方微信登录二维码（通常需 3–6 秒）…';
+      msg.textContent = '正在为你的专属空间申请微信登录二维码（通常需 3–6 秒）…';
     }} else if (sess.status === 'qr_ready') {{
       msg.className = 'notice info';
-      msg.textContent = '请使用您本人的手机微信扫一扫上方二维码并点击确认登录（切勿扫描管理员或他人微信号）。';
+      msg.textContent = '请使用你本人的手机微信扫一扫上方二维码并点击确认登录（切勿扫描他人微信号）。';
     }} else if (sess.status === 'scanned') {{
       msg.className = 'notice info';
       msg.textContent = '已识别扫码，请在手机微信上点击「确认登录」…';
@@ -1092,16 +1774,16 @@ body {{
       msg.textContent = '已提交安全验证码，正在向微信官方确认登录…';
     }} else if (sess.status === 'committing') {{
       msg.className = 'notice info';
-      msg.textContent = '扫码已确认！正在校验账号隔离并启动您的专属微信边车容器，请稍候…';
+      msg.textContent = '扫码已确认！正在为你安全连接微信专属通道，请稍候…';
     }} else if (sess.status === 'completed') {{
       msg.className = 'notice ok';
-      msg.textContent = '微信边车已就绪！现在请打开微信给您的个人助手发送第一条消息验证收发。';
+      msg.textContent = '微信已连接成功（微信边车已就绪）！现在打开微信发一句「你好」试试吧。';
     }} else if (sess.status === 'cancelled') {{
       msg.className = 'notice';
-      msg.textContent = sess.error_message || '已取消本次扫码绑定。';
+      msg.textContent = sess.error_message || '已取消本次扫码连接。';
     }} else {{
       msg.className = 'notice err';
-      msg.textContent = sess.error_message || '扫码绑定未完成，请返回后重新生成二维码。';
+      msg.textContent = sess.error_message || '扫码连接未完成，请返回后重新生成二维码。';
     }}
 
     const isTerminal = ['completed', 'expired', 'failed', 'cancelled', 'unavailable'].includes(sess.status);
@@ -1178,7 +1860,7 @@ body {{
       let tok = ($('wxTokenInput').value || '').trim();
       if (/^Bearer\\s+/i.test(tok)) tok = tok.replace(/^Bearer\\s+/i, '').trim();
       if (!tid || !tok) {{
-        errEl.textContent = '请填写您的租户 ID 和 MCP 令牌';
+        errEl.textContent = '请填写你的助手编号和专属密钥';
         errEl.classList.remove('hidden');
         return;
       }}
@@ -1212,7 +1894,7 @@ body {{
       bindPollTimer = setInterval(pollBindOnce, 2000);
     }} catch (e) {{
       if (reqGen !== bindReqGen) return;
-      errEl.textContent = e.message || '发起微信扫码绑定失败';
+      errEl.textContent = e.message || '发起微信扫码连接失败';
       errEl.classList.remove('hidden');
     }} finally {{
       if (reqGen === bindReqGen) btnEl.disabled = false;
@@ -1306,7 +1988,9 @@ body {{
     if (pollTimer) {{ clearInterval(pollTimer); pollTimer = null; }}
     activeOrder = null;
     activeSecret = '';
+    orderClaimed = false;
     notifySubmitting = false;
+    $('orderClaimWarn').classList.add('hidden');
     $('payerNoteInput').value = '';
     $('payerNoteInput').disabled = false;
     $('manualPaidBox').classList.add('hidden');
@@ -1341,36 +2025,43 @@ def _render_review_html(nonce: str) -> bytes:
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex,nofollow">
-<title>个人收款审核确认 · 个人助手</title>
+<title>收款核对与一键开通 · 个人助手</title>
 <style nonce="{nonce}">
 :root {{
   color-scheme:light;
-  --bg-top:#edf7ff;
-  --bg-mid:#f7fbff;
-  --bg-bot:#f1f6fb;
-  --surface:#ffffff;
-  --surface-soft:#f6fafd;
-  --border:#dbe7f3;
-  --control-border:#77889a;
-  --text:#0f172a;
-  --text-2:#475569;
-  --muted:#53657b;
-  --brand:#0969da;
-  --cyan-deep:#0369a1;
-  --mint-bg:#ecfdf5;
-  --mint-border:#a7f3d0;
-  --mint-text:#065f46;
-  --mint-btn:#047857;
-  --sky-bg:#f0f9ff;
-  --sky-border:#bae6fd;
-  --sky-text:#0c4a6e;
-  --warn-bg:#fffbeb;
-  --warn-border:#fde68a;
-  --warn-text:#92400e;
-  --err-bg:#fef2f2;
-  --err-border:#fecaca;
-  --err-text:#b91c1c;
-  --shadow:0 20px 44px -22px rgba(14,74,128,.16),0 2px 8px rgba(15,23,42,.04);
+  --bg-top:#FBF8F3;
+  --bg-mid:#F8F4EC;
+  --bg-bot:#F3EEE5;
+  --surface:#FFFFFF;
+  --surface-soft:#F5F0E7;
+  --border:#E4DCD0;
+  --control-border:#847B70;
+  --text:#231F1B;
+  --text-2:#4E4740;
+  --muted:#635B52;
+  --brand:#A64627;
+  --cyan-deep:#345C4B;
+  --sky-bg:#F6EFE6;
+  --sky-border:#E5D5C3;
+  --sky-text:#4A392C;
+  --mint-bg:#ECF4EF;
+  --mint-border:#B9D4C5;
+  --mint-text:#244A3B;
+  --mint-btn:#2F5E4B;
+  --mint-btn-hover:#264E3E;
+  --warn-bg:#FDF5E6;
+  --warn-border:#ECD3A5;
+  --warn-text:#7A4B12;
+  --err-bg:#FDF0ED;
+  --err-border:#EFC2B6;
+  --err-text:#9E311E;
+  --err-hover:#F9E2DC;
+  --code-bg:#F1EAE0;
+  --code-border:#DDD3C5;
+  --shadow:0 18px 42px -26px rgba(35,31,27,.14),0 1px 3px rgba(35,31,27,.04);
+  --serif:"Songti SC","STSong","Noto Serif CJK SC","Source Han Serif SC",Georgia,"Times New Roman",serif;
+  --sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC","SF Pro Text",sans-serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
 }}
 * {{ box-sizing:border-box; }}
 html {{ -webkit-text-size-adjust:100%; }}
@@ -1380,42 +2071,58 @@ body {{
   padding:28px 16px 56px;
   color:var(--text);
   overflow-wrap:anywhere;
-  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","SF Pro Text","Helvetica Neue",sans-serif;
+  font-family:var(--sans);
   background:
-    radial-gradient(640px 260px at 50% -40px,rgba(14,165,233,.15),transparent 72%),
-    linear-gradient(180deg,var(--bg-top) 0%,var(--bg-mid) 44%,var(--bg-bot) 100%);
+    radial-gradient(620px 260px at 20% -50px,rgba(235,215,200,.46),transparent 72%),
+    radial-gradient(520px 240px at 85% -40px,rgba(185,212,197,.28),transparent 70%),
+    linear-gradient(180deg,var(--bg-top) 0%,var(--bg-mid) 46%,var(--bg-bot) 100%);
   -webkit-font-smoothing:antialiased;
 }}
 .wrap {{ max-width:560px; margin:0 auto; }}
 .hero {{ text-align:center; margin-bottom:20px; }}
-.hero h1 {{ margin:0 0 8px; font-size:24px; font-weight:750; letter-spacing:-.015em; color:var(--text); }}
-.hero p {{ margin:0; color:var(--text-2); font-size:13.5px; line-height:1.6; }}
+.kicker {{
+  display:inline-flex; align-items:center; gap:6px;
+  margin-bottom:8px; font-size:12px; font-weight:600; letter-spacing:.06em; color:var(--muted);
+}}
+.brand-mark {{ color:var(--brand); flex-shrink:0; }}
+.hero h1 {{
+  margin:0 0 8px;
+  font-family:var(--serif);
+  font-size:26px; font-weight:700; letter-spacing:-.01em; color:var(--text);
+  text-wrap:balance;
+}}
+.hero p {{
+  margin:0 auto; max-width:440px;
+  color:var(--text-2); font-size:13.5px; line-height:1.6;
+  text-wrap:balance;
+}}
 .panel {{
   background:var(--surface);
   border:1px solid var(--border);
-  border-radius:20px;
+  border-radius:22px;
   padding:22px;
   box-shadow:var(--shadow);
 }}
 .amount-banner {{
   text-align:center;
-  padding:16px 14px;
+  padding:18px 14px;
   margin-bottom:16px;
   border-radius:16px;
-  background:linear-gradient(180deg,#f0f9ff 0%,#ffffff 100%);
+  background:linear-gradient(180deg,var(--sky-bg) 0%,var(--surface) 100%);
   border:1px solid var(--sky-border);
 }}
-.amount-label {{ display:block; font-size:12.5px; font-weight:600; color:var(--muted); margin-bottom:4px; }}
+.amount-label {{ display:block; font-size:12.5px; font-weight:600; color:var(--muted); margin-bottom:5px; }}
 .amount-val {{
   display:block;
-  font-size:34px; font-weight:800; letter-spacing:-.02em; line-height:1.1;
-  color:var(--brand); font-variant-numeric:tabular-nums;
+  font-size:36px; font-weight:800; letter-spacing:-.025em; line-height:1.08;
+  color:var(--brand); font-variant-numeric:tabular-nums; font-feature-settings:"tnum" 1;
 }}
 .order-heading {{
   display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap;
   gap:8px; padding-bottom:12px; margin-bottom:14px;
   border-bottom:1px solid var(--border);
 }}
+#revTitle {{ font-family:var(--serif); font-size:18px; font-weight:700; color:var(--text); }}
 .status-pill {{
   display:inline-flex; align-items:center; padding:4px 11px; border-radius:999px;
   font-size:12px; font-weight:600;
@@ -1426,20 +2133,28 @@ body {{
 .status-pill.err {{ background:var(--err-bg); color:var(--err-text); border-color:var(--err-border); }}
 .kv {{
   background:var(--surface-soft); border:1px solid var(--border); border-radius:13px;
-  padding:13px 15px; margin:12px 0; font-size:13.5px; line-height:1.75;
+  padding:12px 15px; margin:12px 0; font-size:13px; line-height:1.7;
   color:var(--text-2); overflow-wrap:anywhere; word-break:break-word;
 }}
+.kv-row {{
+  display:flex; align-items:baseline; justify-content:space-between; gap:12px;
+  padding:3px 0;
+}}
+.kv-row + .kv-row {{ border-top:1px dashed var(--border); margin-top:3px; padding-top:6px; }}
+.kv-key {{ color:var(--muted); font-size:12.5px; font-weight:600; flex-shrink:0; }}
+.kv strong {{ color:var(--text); }}
 .kv code {{
   color:var(--cyan-deep);
-  background:#eaf4fd; border:1px solid #d5e8fa;
-  padding:1px 6px; border-radius:6px;
-  font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
-  font-size:12.5px; word-break:break-all;
+  background:var(--code-bg); border:1px solid var(--code-border);
+  padding:1px 7px; border-radius:6px;
+  font-family:var(--mono);
+  font-size:12px; word-break:break-all;
 }}
+#revBuyerNote {{ margin-top:4px; color:var(--text); font-size:13.5px; line-height:1.6; }}
 .notice {{
   background:var(--warn-bg); border:1px solid var(--warn-border);
   color:var(--warn-text); border-radius:12px;
-  padding:11px 14px; font-size:13px; line-height:1.6; margin:14px 0;
+  padding:11px 14px; font-size:12.5px; line-height:1.6; margin:14px 0;
 }}
 .notice.info {{ background:var(--sky-bg); border-color:var(--sky-border); color:var(--sky-text); }}
 .notice.ok {{ background:var(--mint-bg); border-color:var(--mint-border); color:var(--mint-text); }}
@@ -1451,22 +2166,23 @@ body {{
   border:1.5px solid var(--control-border);
   background:var(--surface-soft); color:var(--text);
   font-family:inherit; font-size:14.5px;
+  transition:border-color .16s ease,box-shadow .16s ease,background .16s ease;
 }}
 .field input::placeholder {{ color:var(--muted); opacity:1; }}
 .field input:focus {{
   outline:none; background:var(--surface);
   border-color:var(--cyan-deep);
-  box-shadow:0 0 0 3px rgba(3,105,161,.15);
+  box-shadow:0 0 0 3px rgba(52,92,75,.14);
 }}
 .btn {{
-  width:100%; padding:13px 18px; border:1px solid transparent; border-radius:12px;
-  background:linear-gradient(135deg,var(--mint-btn) 0%,var(--mint-text) 100%);
-  color:#fff; font-family:inherit; font-size:15px; font-weight:700;
-  cursor:pointer;
-  box-shadow:0 10px 22px -10px rgba(4,120,87,.48);
-  transition:filter .16s ease,transform .14s ease,opacity .16s ease;
+  width:100%; padding:13.5px 18px; border:1px solid transparent; border-radius:14px;
+  background:var(--mint-btn);
+  color:var(--surface); font-family:inherit; font-size:15px; font-weight:700;
+  cursor:pointer; font-variant-numeric:tabular-nums;
+  box-shadow:0 10px 22px -14px rgba(47,94,75,.48);
+  transition:background .16s ease,transform .14s ease,opacity .16s ease;
 }}
-.btn:hover:not(:disabled) {{ filter:brightness(1.04); transform:translateY(-1px); }}
+.btn:hover:not(:disabled) {{ background:var(--mint-btn-hover); transform:translateY(-1px); }}
 .btn:focus-visible {{ outline:2px solid var(--cyan-deep); outline-offset:2px; }}
 .btn:disabled {{ opacity:.5; cursor:not-allowed; box-shadow:none; transform:none; }}
 .btn.danger-soft {{
@@ -1474,13 +2190,14 @@ body {{
   background:var(--err-bg); color:var(--err-text);
   border-color:var(--err-border); box-shadow:none;
 }}
-.btn.danger-soft:hover:not(:disabled) {{ background:#fee2e2; filter:none; }}
+.btn.danger-soft:hover:not(:disabled) {{ background:var(--err-hover); }}
 .hidden {{ display:none !important; }}
 @media (max-width:520px) {{
   body {{ padding:18px 12px 44px; }}
-  .hero h1 {{ font-size:21px; }}
-  .panel {{ padding:16px; border-radius:16px; }}
-  .amount-val {{ font-size:29px; }}
+  .hero h1 {{ font-size:22px; }}
+  .panel {{ padding:16px; border-radius:18px; }}
+  .amount-val {{ font-size:31px; }}
+  .kv-row {{ flex-direction:column; gap:2px; }}
 }}
 @media (prefers-reduced-motion: reduce) {{
   *, *::before, *::after {{ transition:none !important; }}
@@ -1491,8 +2208,15 @@ body {{
 <body>
 <div class="wrap">
   <div class="hero">
-    <h1>个人支付宝收款审核</h1>
-    <p>请先在支付宝核对到账金额与转账备注订单号，确认无误后再点击开通。</p>
+    <div class="kicker">
+      <svg class="brand-mark" viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="9.5" stroke="currentColor" stroke-width="1.5"></circle>
+        <path d="M12 6.6v10.8M6.6 12h10.8M8.2 8.2l7.6 7.6M15.8 8.2l-7.6 7.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"></path>
+      </svg>
+      <span>个人助手 · 管理员核款</span>
+    </div>
+    <h1>收款核对与一键开通</h1>
+    <p>请先在支付宝核对实收金额与转账备注订单号，确认无误后再点击开通。</p>
   </div>
   <div class="panel">
     <div id="stateBox" class="notice info" role="status">正在加载待核实订单…</div>
@@ -1512,7 +2236,7 @@ body {{
       </div>
       <div id="actionSection" class="hidden">
         <div class="notice">
-          核对提示：确认收款后将自动建户或即时入账。若短时间内存在多笔相同金额订单，建议填写下方支付宝交易单号以防重复核销。
+          核对提示：确认收款后将自动开通空间或即时入账。若短时间内存在多笔相同金额订单，建议填写下方支付宝交易单号以防重复核销。
         </div>
         <div class="field">
           <label for="receiptRefInput">支付宝交易单号（选填，留空则按单号快捷核销）</label>
@@ -1532,7 +2256,7 @@ body {{
 <script nonce="{nonce}">
 (function() {{
   'use strict';
-  // Kept STRICTLY in JS memory — NEVER persisted to storage or left in address bar.
+  // Kept STRICTLY in JS memory — NEVER persisted to browser storage or left in address bar.
   let reviewToken = '';
   let currentReview = null;
   let busy = false;
@@ -1541,7 +2265,7 @@ body {{
   const statusLabels = {{
     pending_payment: '待审核收款',
     paid_pending_provision: '已确认 · 正在自动开通',
-    provisioning: '正在创建独立容器',
+    provisioning: '正在准备专属空间',
     completed: '已完成开通 / 到账',
     expired: '订单已超时关闭',
     cancelled: '订单已取消',
@@ -1560,7 +2284,7 @@ body {{
   function renderSummary(rev) {{
     currentReview = rev;
     $('reviewBody').classList.remove('hidden');
-    $('revTitle').textContent = rev.order_type === 'new_tenant' ? '新购独立助手' : '租户充值 / 续费';
+    $('revTitle').textContent = rev.order_type === 'new_tenant' ? '开通专属助手' : '续费与充值';
     $('revAmount').textContent = '¥' + rev.price_cny;
 
     const pill = $('revPill');
@@ -1574,15 +2298,19 @@ body {{
     meta.textContent = '';
     const addRow = (k, v) => {{
       const row = document.createElement('div');
-      row.textContent = k + '：';
+      row.className = 'kv-row';
+      const kEl = document.createElement('span');
+      kEl.className = 'kv-key';
+      kEl.textContent = k;
       const code = document.createElement('code');
       code.textContent = v;
+      row.appendChild(kEl);
       row.appendChild(code);
       meta.appendChild(row);
     }};
     addRow('订单号', rev.order_id);
     addRow('套餐', rev.plan_name);
-    if (rev.target_tenant_id) addRow('续费租户 ID', rev.target_tenant_id);
+    if (rev.target_tenant_id) addRow('续费助手编号', rev.target_tenant_id);
     if (rev.created_at) addRow('下单时间', rev.created_at);
     if (rev.expires_at) addRow('截止时间', rev.expires_at);
 
@@ -1675,7 +2403,7 @@ body {{
       if (data.outcome === 'completed') {{
         setState('ok', '已确认收款！续费额度已即时到账生效。');
       }} else if (data.outcome === 'paid_pending_provision') {{
-        setState('ok', '已确认收款！宿主机正在自动创建独立隔离容器（约 10–30 秒），买家页面将自动开放领取。');
+        setState('ok', '已确认收款！系统正在自动准备专属空间（约 10–30 秒），买家页面将自动开放领取与扫码连接。');
       }} else if (data.outcome === 'cancelled') {{
         setState('info', '已取消该订单并释放预留名额。');
       }} else {{

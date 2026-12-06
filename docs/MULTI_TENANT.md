@@ -161,15 +161,18 @@ python3 ops/tenants.py pay init --mode manual_qr --public-domain assistant.opena
   --manual-payee-name "Personal Assistant" --max-active-tenants 8
 
 # Customize multi-tier plans (display price decoupled from granted model credit)
-python3 ops/tenants.py pay set-plan starter-30d --name "Starter (30 days)" --price-cny 19.90 \
-  --credit-amount 10.00 --extend-days 30 --daily-tokens 200000 --rpm 20 --grants-preset assistant
+# Defaults: trial-7d (¥4.90 / ¥3 credit / 7d, new_tenant only),
+# starter-30d (¥14.90 / ¥10 credit / 30d), pro-30d (¥29.90 / ¥26 credit / 30d),
+# topup-20 (¥20.00 / ¥20 credit / 0d, topup only).
+python3 ops/tenants.py pay set-plan starter-30d --name "Standard (30 days)" --price-cny 14.90 \
+  --credit-amount 10.00 --extend-days 30 --daily-tokens 300000 --rpm 20 --grants-preset assistant
 
 # Apply Caddy + billing-gateway dual-port ingress (works even from 0 tenants!)
 python3 ops/tenants.py apply --https-env ~/.open-personal-agent/https/https.env
 
 # Operator order inspection, manual_qr approval & reconciliation
 python3 ops/tenants.py pay orders
-python3 ops/tenants.py pay approve <ORDER_ID> --receipt-ref <TRANSFER_REF> --amount-cny 19.90 --note "verified"
+python3 ops/tenants.py pay approve <ORDER_ID> --receipt-ref <TRANSFER_REF> --amount-cny 14.90 --note "verified"
 python3 ops/tenants.py pay reconcile
 ```
 

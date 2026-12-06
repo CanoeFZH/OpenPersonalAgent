@@ -3907,7 +3907,7 @@ class TestSelfServeWeChatBindHostOrchestration(unittest.TestCase):
                 )
                 # Queue a paid order AND a manual-QR review alert simultaneously!
                 paid_o, _ = pstore.create_order(order_type='new_tenant', plan_id='starter-30d', client_ip='198.51.100.18')
-                pstore.approve_manual_order(paid_o['order_id'], receipt_ref='REF-NONSTARVE-1', amount_cents=1990)
+                pstore.approve_manual_order(paid_o['order_id'], receipt_ref='REF-NONSTARVE-1', amount_cents=1490)
                 rev_o, rev_sec = pstore.create_order(order_type='new_tenant', plan_id='starter-30d', client_ip='198.51.100.19')
                 pstore.request_manual_review(rev_o['order_id'], order_secret=rev_sec)
 
