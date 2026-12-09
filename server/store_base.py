@@ -199,12 +199,14 @@ class StoreBase:
     """Core writer connection, bounded read-only WAL reader pool, transactions, and dispatch locks."""
 
     def __init__(self, path, owner='local-owner', *, max_read_pool=MAX_READ_POOL,
-                 before_version_stamp=None, expected_tenant_id=None, allow_tenant_bootstrap=False):
+                 before_version_stamp=None, expected_tenant_id=None, allow_tenant_bootstrap=False,
+                 tenant_mode=None):
         from . import store_migrations
         from .tenant_boundary import preflight_state_dir_tenant, validate_tenant_id
 
         self.owner = string(owner, 'owner', 200)
         self.expected_tenant_id = validate_tenant_id(expected_tenant_id) if expected_tenant_id is not None else None
+        self.tenant_mode = self.expected_tenant_id is not None or bool(tenant_mode)
         is_memory = str(path) == ':memory:'
         path_obj = Path(path)
         self.path = None if is_memory else path_obj.resolve()
@@ -251,6 +253,8 @@ class StoreBase:
                     expected_tenant_id=self.expected_tenant_id,
                     allow_tenant_bootstrap=allow_tenant_bootstrap,
                 )
+                if hasattr(self, '_check_rsi_schema'):
+                    self._check_rsi_schema()
                 if not is_memory:
                     self._ensure_wal_mode()
                 self.schema_version = store_migrations.run_migrations(
@@ -264,6 +268,8 @@ class StoreBase:
                 self._seed_default_watch_topics()
                 self._reconcile_watch_lifecycle()
                 self._reconcile_delivery_engagement()
+                if not self.tenant_mode and hasattr(self, '_init_rsi_schema'):
+                    self._init_rsi_schema()
         except BaseException:
             self.db.close()
             self._closed = True

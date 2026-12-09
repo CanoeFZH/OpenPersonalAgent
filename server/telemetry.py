@@ -21,6 +21,7 @@ LABEL_ALLOWLISTS = {
     'route': {
         '/health', '/metrics', '/api/metrics', '/api/metrics/bridge', '/api/pair',
         '/api/state', '/api/chat', '/api/chat/history', '/api/messages',
+        '/api/downloads', '/api/downloads/:id',
         '/api/items', '/api/items/:id', '/api/reminders', '/api/routines', '/api/routines/:id',
         '/api/memories', '/api/memories/:id', '/api/settings/memory', '/api/settings/model',
         '/api/settings/model/test', '/api/harnesses', '/api/harnesses/status',
@@ -56,6 +57,9 @@ LABEL_ALLOWLISTS = {
         '/api/v1/im/watch/state', '/api/v1/im/watch/digest', '/api/v1/im/watch/bootstrap', '/api/v1/im/watch/run',
         '/api/v1/im/watch/topics', '/api/v1/im/watch/topics/:id',
         '/api/v1/im/watch/topics/:id/mute', '/api/v1/im/watch/topics/:id/unmute',
+        '/api/admin/rsi/status', '/api/admin/rsi/revisions', '/api/admin/rsi/cases',
+        '/api/admin/rsi/run', '/api/admin/rsi/apply', '/api/admin/rsi/rollback',
+        '/api/admin/rsi/config',
         '/api/v1/mcp', '/api/v1/grokbot/models', '/api/v1/grokbot/chat/completions',
         '/v1/run', '/v1/media', '/v1/moa', '/v1/moa/cancel', '/v1/moa/health', '/v1/moa/responses', '/v1/responses',
         '/v1/messages', '/v1beta/generate', '/v1/gemini-api/health', '/v1/gemini-api/chat',
@@ -137,6 +141,8 @@ def normalize_route(path):
     if clean in ('/', '/app.js', '/app.css', '/inbox.js', '/memory.js', '/metrics-ui'):
         return '/static'
     parts = clean.strip('/').split('/')
+    if len(parts) == 3 and parts[:2] == ['api', 'downloads']:
+        return '/api/downloads/:id'
     if len(parts) == 3 and parts[:2] == ['api', 'items']:
         return '/api/items/:id'
     if len(parts) == 3 and parts[:2] == ['api', 'routines']:
@@ -195,6 +201,8 @@ def normalize_route(path):
         return '/api/v1/im/watch/topics/:id'
     if len(parts) == 7 and parts[:5] == ['api', 'v1', 'im', 'watch', 'topics'] and parts[6] in ('mute', 'unmute'):
         return f'/api/v1/im/watch/topics/:id/{parts[6]}'
+    if len(parts) == 4 and parts[:3] == ['api', 'admin', 'rsi'] and parts[3] in ('status', 'revisions', 'cases', 'run', 'apply', 'rollback', 'config'):
+        return f'/api/admin/rsi/{parts[3]}'
     if clean.startswith('/v1beta/models/'):
         return '/v1beta/generate'
     return '/other'

@@ -910,19 +910,31 @@ class WatchRadarEngine:
                             l2_ok = bool(getattr(self.agent, 'tenant_wechat_enabled', False) and ws_row and (ws_row['value'] or '').strip())
                         else:
                             l2_ok = True
+                        travel_zones = self.store.active_travel_zones(final_now_dt)
+                        rsi_prof = None if tenant_mode else (
+                            self.store.active_rsi_profile() if hasattr(self.store, 'active_rsi_profile') else None
+                        )
+                        watch_val = min(1.0, max_score / 100.0)
                         gate = policy.evaluate_l2_gate(
                             now=final_now_dt,
                             config=cfg_now,
                             thread_state=tstate,
                             quota_state=quota,
                             last_owner_activity_at=last_act,
-                            value_score=min(1.0, max_score / 100.0),
+                            value_score=watch_val,
                             novelty=0.85,
                             actionability=0.80,
                             verified_owner_evidence=True,
                             l2_delivery_enabled=l2_ok,
                             source_fresh=True,
+                            extra_quiet_zones=travel_zones,
+                            rsi_profile=rsi_prof,
+                            kind='watch_alert',
+                            urgency=watch_val,
                         )
+                        if (gate['decision'] == 'defer_l1'
+                                and policy.is_in_quiet_hours(final_now_dt, cfg_now.get('quiet_hours'), extra_zones=travel_zones)):
+                            gate = {'decision': 'defer_later', 'reason': 'quiet_hours'}
                         push_text = self._render_push_text(
                             eligible_events, headline=grp.get('headline') or '', why_it_matters=grp.get('why_it_matters') or '',
                         )
@@ -957,6 +969,8 @@ class WatchRadarEngine:
                                     'sources': [{'url': u} for u in all_urls[:6]],
                                     'editorial_mode': editorial_result['mode'],
                                     'materiality_score': max_score,
+                                    'value_score': watch_val,
+                                    'urgency': watch_val,
                                 },
                                 expires_at=_utc_iso(final_now_dt + timedelta(hours=36)),
                                 now_iso=final_now_iso,

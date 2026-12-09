@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 
 PUBLIC_TOPICS = ('memory', 'daily', 'proactive', 'watch')
-HOST_ONLY_TOPICS = ('moa', 'feature', 'harness', 'feedback')
+HOST_ONLY_TOPICS = ('moa', 'feature', 'rsi', 'harness', 'feedback')
 
 UNAUTHORIZED_HELP_REPLY = '请在绑定后单独发送文字 /帮助。'
 INVALID_SYNTAX_REPLY = '用法：单独发 /help 或 /帮助 查看总览，也可加一个主题词（例如 /help watch）。'
@@ -44,6 +44,9 @@ _TOPIC_ALIASES = {
     'feature': 'feature',
     '开发': 'feature',
     '迭代': 'feature',
+    'rsi': 'rsi',
+    '自进化': 'rsi',
+    '进化': 'rsi',
     'harness': 'harness',
     '引擎': 'harness',
     'feedback': 'feedback',
@@ -98,6 +101,15 @@ _TOPIC_DETAILS = {
         '· /feature deploy F-001 / cancel F-001 — 确认合并发布或取消任务\n'
         '· /feature logs [F-001] — 拉取脱敏巡检日志\n'
         '· /feature config — 查看与切换日志检查及开发模式开关'
+    ),
+    'rsi': (
+        '基于用户数据的自进化（/rsi，仅宿主机本人纯文字）\n\n'
+        '· /rsi — 查看当前自进化模式、生效策略版本与合成回归候选数\n'
+        '· /rsi report — 查看当前策略参数、Playbook 行为提示与近期版本\n'
+        '· /rsi run — 立即基于脱敏行为聚合运行一轮自进化评估\n'
+        '· /rsi apply [V-001] / /rsi rollback [V-001|baseline] — 应用或一键回滚策略版本\n'
+        '· /rsi mode auto|confirm|shadow|off — 切换自动调优 / 确认生效 / 影子演练 / 关闭\n'
+        '· /rsi cases — 查看零 PII 合成回归候选 Case 列表'
     ),
     'harness': (
         '切换运行引擎（/harness，需单独发文字）\n\n'
@@ -167,7 +179,7 @@ def visible_topics(*, tenant_mode: bool = False, has_harnesses: bool = False) ->
     """Return ordered topic keys visible in the current runtime context."""
     topics = list(PUBLIC_TOPICS)
     if not tenant_mode:
-        topics.extend(('moa', 'feature'))
+        topics.extend(('moa', 'feature', 'rsi'))
         if has_harnesses:
             topics.append('harness')
         topics.append('feedback')
@@ -190,6 +202,8 @@ def format_help_home(*, tenant_mode: bool = False, has_harnesses: bool = False) 
         host_items.append('深度任务 /help moa')
     if 'feature' in visible:
         host_items.append('开发需求 /help feature')
+    if 'rsi' in visible:
+        host_items.append('自进化 /help rsi')
     if 'harness' in visible:
         host_items.append('切换引擎 /help harness')
     if 'feedback' in visible:

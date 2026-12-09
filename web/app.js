@@ -5,7 +5,7 @@ const labels={open:'进行中',waiting:'等待对方',paused:'已暂停',done:'�
 const deliveryLabels={queued:'等待发送',sent:'平台已接收',failed:'发送失败',blocked:'暂不能发送',uncertain:'发送结果待核实'};
 let token=localStorage.getItem('personal-agent-device-token')||'';
 let data={items:[],memories:[],deliveries:[],connection:{}};
-let messages=[],currentView='chat',selectedId=null,busy=false;
+let messages=[],currentView='chat',selectedId=null,activeChat=null;
 let localDevelopment=false;
 function showMode(mode){
   const badge=$('#mode-badge');
@@ -18,7 +18,114 @@ function showMode(mode){
 }
 function showError(message){$('#error').textContent=message;$('#error').hidden=!message;}
 function formatDate(s){if(!s)return'尚未安排';const d=new Date(s);return Number.isNaN(d.getTime())?'时间待确认':new Intl.DateTimeFormat('zh-CN',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',timeZone:'Asia/Shanghai'}).format(d);}
-async function api(path,options={}){const response=await fetch(path,{...options,headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{}),...(options.headers||{})}});const result=await response.json();if(!response.ok){if(response.status===401){token='';localStorage.removeItem('personal-agent-device-token');showPair();}throw new Error(result.error?.message||'暂时无法连接助手，请稍后重试');}return result;}
+const stageLabels={queued:'排队中',dedup_wait:'等待去重',prefetch:'检查链接',model:'思考整理中',tool:'调用工具中',commit:'保存结果中',running:'处理中',working:'处理中'};
+async function readChatSSE(response,onProgress){
+  const reader=response.body.getReader();
+  const decoder=new TextDecoder('utf-8',{fatal:true});
+  let buf='',evName='',dataLines=[],totalBytes=0,skipLF=false;
+  const maxBytes=16*1024*1024;
+  const dispatch=()=>{
+    if(!dataLines.length){evName='';return null;}
+    const name=evName||'message',raw=dataLines.join('\n');
+    evName='';dataLines=[];
+    if(name==='progress'){
+      if(raw.length<=4096&&onProgress){try{const p=JSON.parse(raw);if(p&&typeof p==='object')onProgress(p);}catch(_){}}
+      return null;
+    }
+    if(name==='result'||name==='error'){
+      const parsed=JSON.parse(raw);
+      if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw new Error('响应格式无效，请稍后重试');
+      return {kind:name,payload:parsed};
+    }
+    return null;
+  };
+  const consumeLine=line=>{
+    if(line==='')return dispatch();
+    if(line.startsWith(':'))return null;
+    const idx=line.indexOf(':');
+    const field=idx>=0?line.slice(0,idx):line;
+    let val=idx>=0?line.slice(idx+1):'';
+    if(val.startsWith(' '))val=val.slice(1);
+    if(field==='event')evName=val;
+    else if(field==='data')dataLines.push(val);
+    return null;
+  };
+  try{
+    while(true){
+      let idleTimer;
+      let chunkRead;
+      try{
+        const idle=new Promise((_,reject)=>{
+          idleTimer=setTimeout(()=>reject(new Error('连接长时间无响应，结果尚未确认，请刷新查看')),60000);
+        });
+        chunkRead=await Promise.race([reader.read(),idle]);
+      }finally{clearTimeout(idleTimer);}
+      const {value,done}=chunkRead;
+      if(done){decoder.decode();break;}
+      totalBytes+=value.byteLength;
+      if(totalBytes>maxBytes)throw new Error('响应超过大小限制');
+      const chunk=decoder.decode(value,{stream:true});
+      if(!chunk)continue;
+      let start=skipLF&&chunk.startsWith('\n')?1:0;
+      skipLF=chunk.endsWith('\r');
+      const newline=/\r\n|[\r\n]/g;
+      newline.lastIndex=start;
+      let match;
+      while((match=newline.exec(chunk))!==null){
+        const out=consumeLine(buf+chunk.slice(start,match.index));
+        buf='';
+        start=newline.lastIndex;
+        if(out?.kind==='result')return out.payload;
+        if(out?.kind==='error')throw chatError(out.payload,out.payload.status);
+      }
+      buf+=chunk.slice(start);
+    }
+    throw new Error('连接已中断，结果尚未确认，请刷新查看');
+  }finally{
+    try{await reader.cancel();}catch(_){}
+    reader.releaseLock();
+  }
+}
+function chatError(result,status){
+  const message=result?.error?.message||result?.message||(typeof result?.error==='string'&&result.error);
+  return Object.assign(new Error(message||'暂时无法连接助手，请稍后重试'),{status});
+}
+function cancelChat(){
+  activeChat?.abort();
+  activeChat=null;
+  $('#send').disabled=false;
+}
+function forgetDevice(){
+  cancelChat();
+  token='';
+  localStorage.removeItem('personal-agent-device-token');
+  showPair();
+}
+async function api(path,options={}){
+  const sessionToken=token;
+  const response=await fetch(path,{...options,headers:{'Content-Type':'application/json',...(sessionToken?{Authorization:'Bearer '+sessionToken}:{}),...(options.headers||{})}});
+  const result=await response.json();
+  if(!response.ok){
+    if(response.status===401&&token===sessionToken)forgetDevice();
+    throw chatError(result,response.status);
+  }
+  return result;
+}
+async function apiChat(payload,onProgress,signal){
+  const response=await fetch('/api/chat',{
+    method:'POST',signal,
+    headers:{'Content-Type':'application/json','Accept':'text/event-stream',...(token?{Authorization:'Bearer '+token}:{})},
+    body:JSON.stringify(payload),
+  });
+  if(!response.ok){
+    let result={};
+    try{result=await response.json();}catch(_){}
+    throw chatError(result,response.status);
+  }
+  const ct=(response.headers?.get?.('content-type')||'').split(';')[0].trim().toLowerCase();
+  if(ct==='text/event-stream')return readChatSSE(response,onProgress);
+  return response.json();
+}
 function showPair(){$('#pair-panel').hidden=false;$('#workspace').hidden=true;$('#disconnect').hidden=true;$('#connection-status').textContent='尚未连接';}
 function setView(view){currentView=view;document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===view));['chat','items','inbox','memories','harness','model'].forEach(v=>$('#'+v+'-view').hidden=v!==view);$('#view-title').textContent=({chat:'和助手聊聊',items:'正在跟进',inbox:'资料收件箱',memories:'记住的背景',harness:'运行服务',model:'连接模型'})[view];if(view==='harness')loadHarnesses();if(view==='model')loadModel();if(view==='inbox'&&typeof loadInbox==='function')loadInbox();}
 function status(i){return '<span class="status '+escapeHtml(i.status)+'">'+escapeHtml(labels[i.status]||i.status)+'</span>';}
@@ -29,7 +136,16 @@ const q=$('#search').value.trim().toLowerCase(),filter=$('#filter').value;const 
 $('#item-list').innerHTML=items.length?items.slice().reverse().map(i=>'<button class="item-card" data-item="'+escapeHtml(i.id)+'">'+status(i)+'<h3>'+escapeHtml(i.title)+'</h3><p>'+escapeHtml(i.next_action||'下一步待确认')+'</p><p>跟进 · '+escapeHtml(formatDate(i.next_followup))+'</p></button>').join(''):'<div class="empty">这里还没有符合条件的事项。</div>';
 renderMemories(data);
 document.querySelectorAll('[data-item]').forEach(b=>b.onclick=()=>openDetail(b.dataset.item));}
-async function refresh(loadMessages=false){data=await api('/api/state');$('#pair-panel').hidden=true;$('#workspace').hidden=false;$('#disconnect').hidden=false;render();if(loadMessages){const history=await api('/api/chat/history');messages=history.messages||[];renderMessages();}}
+async function refresh(loadMessages=false){
+  const sessionToken=token;
+  const state=await api('/api/state');
+  if(token!==sessionToken)return;
+  data=state;$('#pair-panel').hidden=true;$('#workspace').hidden=false;$('#disconnect').hidden=false;render();
+  if(loadMessages){
+    const history=await api('/api/chat/history');
+    if(token===sessionToken){messages=history.messages||[];renderMessages();}
+  }
+}
 function listHTML(items){return items?.length?'<ul class="detail-list">'+items.map(t=>'<li>'+escapeHtml(t)+'</li>').join(''):'<div class="muted">暂时没有</div>';}
 async function openDetail(id){try{const d=await api('/api/items/'+encodeURIComponent(id));selectedId=id;const i=d.item;const latest=data.deliveries.filter(x=>x.item_id===id).slice(-1)[0];$('#detail-content').innerHTML=status(i)+'<h2>'+escapeHtml(i.title)+'</h2><div class="detail-label">原始消息</div><div class="detail-value">'+escapeHtml(i.source_text)+'</div><div class="detail-label">你确认的事实</div>'+listHTML(i.facts)+'<div class="detail-label">助手的建议</div>'+listHTML(i.suggestions)+'<div class="detail-label">下一步</div><div class="detail-value">'+escapeHtml(i.next_action||'待确认')+'</div><div class="detail-label">截止时间</div><div class="detail-value">'+escapeHtml(formatDate(i.due_at))+'</div><div class="detail-label">下次跟进</div><div class="detail-value">'+escapeHtml(formatDate(i.next_followup))+'</div><div class="detail-label">微信提醒</div><div class="detail-value">'+escapeHtml(latest?(deliveryLabels[latest.state]||latest.state)+(latest.error?' · '+latest.error:''):'尚无发送记录')+'</div><div class="detail-actions"><button class="secondary" data-state="'+(i.status==='done'?'open':'done')+'">'+(i.status==='done'?'恢复事项':'标记完成')+'</button><button class="secondary" data-state="'+(i.status==='paused'?'open':'paused')+'">'+(i.status==='paused'?'继续跟进':'暂停跟进')+'</button></div><div class="detail-label">调整跟进时间（北京时间）</div><form id="schedule-form" class="schedule-row"><input id="followup-input" type="datetime-local" aria-label="下次跟进时间" required><button class="secondary" type="submit">保存时间</button></form><form id="progress-form" class="progress-form"><input id="progress-input" placeholder="补充一句最新进展" aria-label="补充进展" maxlength="2000" required><button class="secondary" type="submit">记下</button></form><div class="detail-label">进展记录</div>'+((d.history||[]).slice().reverse().map(e=>'<div class="timeline-event">'+escapeHtml(e.text)+'<small>'+escapeHtml(formatDate(e.at))+'</small></div>').join('')||'<div class="muted">尚无进展记录</div>');
 $('#detail-content').querySelectorAll('[data-state]').forEach(b=>b.onclick=()=>updateItem({status:b.dataset.state}));$('#schedule-form').onsubmit=e=>{e.preventDefault();const raw=$('#followup-input').value;if(raw)updateItem({next_followup:raw+':00+08:00',...(i.status==='done'||i.status==='paused'?{status:'open'}:{})});};$('#progress-form').onsubmit=e=>{e.preventDefault();const progress=$('#progress-input').value.trim();if(progress)updateItem({progress});};if(!$('#detail-dialog').open)$('#detail-dialog').showModal();}catch(e){showError(e.message);}}
@@ -77,22 +193,36 @@ $('#harness-form').onsubmit=async event=>{
 $('#close-detail').onclick=()=>$('#detail-dialog').close();
 document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>setView(b.dataset.view));$('#search').oninput=render;$('#filter').onchange=render;
 $('#pair-form').onsubmit=async e=>{e.preventDefault();showError('');try{const result=await api('/api/pair',{method:'POST',body:JSON.stringify({code:$('#pair-code').value.trim()})});token=result.token;localStorage.setItem('personal-agent-device-token',token);$('#pair-code').value='';await refresh(true);}catch(err){showError(err.message);}};
-$('#disconnect').onclick=()=>{token='';localStorage.removeItem('personal-agent-device-token');messages=[];data={items:[],memories:[],deliveries:[],connection:{}};$('#detail-dialog').close();if(typeof resetInbox==='function')resetInbox();showPair();};
+$('#disconnect').onclick=()=>{forgetDevice();messages=[];data={items:[],memories:[],deliveries:[],connection:{}};$('#detail-dialog').close();if(typeof resetInbox==='function')resetInbox();};
 $('#chat-form').onsubmit=async event=>{
   event.preventDefault();
   const input=$('#chat-input');
   const text=input.value;
-  if(busy || !text.trim())return;
+  if(activeChat || !text.trim())return;
   const sessionToken=token;
-  busy=true;
+  const controller=new AbortController();
+  activeChat=controller;
   $('#send').disabled=true;
   showError('');
   messages.push({role:'user',text});
   renderMessages();
   input.value='';
+  const pending={role:'assistant',text:''};
+  const isCurrent=()=>activeChat===controller&&token===sessionToken;
+  const setProgress=p=>{
+    if(!isCurrent())return;
+    const label=stageLabels[p.stage]||'处理中';
+    const sec=Number.isFinite(Number(p.elapsed_s))?Math.floor(Number(p.elapsed_s)):0;
+    const statusText=sec>0?`正在处理：${label}（已用时 ${sec} 秒）…`:`正在处理：${label}…`;
+    pending.text=statusText;
+    if(!messages.includes(pending))messages.push(pending);
+    renderMessages();
+  };
+  const clearPending=()=>{const i=messages.indexOf(pending);if(i>=0){messages.splice(i,1);renderMessages();}};
   try{
-    const result=await api('/api/chat',{method:'POST',body:JSON.stringify({text,message_id:crypto.randomUUID()})});
-    if(token!==sessionToken)return;
+    const result=await apiChat({text,message_id:crypto.randomUUID()},setProgress,controller.signal);
+    if(!isCurrent())return;
+    clearPending();
     if(result.history_visible===false){
       messages.push({role:'assistant',text:result.reply});
       renderMessages();
@@ -100,11 +230,13 @@ $('#chat-form').onsubmit=async event=>{
       await refresh(true);
     }
   }catch(error){
+    if(!isCurrent())return;
+    clearPending();
+    if(error.status===401)forgetDevice();
     showError(error.message);
-    try{await refresh(true);}catch(_){}
+    if(token&&token===sessionToken){try{await refresh(true);}catch(_){}}
   }finally{
-    busy=false;
-    $('#send').disabled=false;
+    if(activeChat===controller){activeChat=null;$('#send').disabled=false;}
   }
 };
 $('#chat-input').onkeydown=e=>{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey)){$('#chat-form').requestSubmit();}};

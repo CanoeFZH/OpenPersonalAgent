@@ -20,7 +20,7 @@ EXIT_PROVIDER_AUTH = 43
 EXIT_WORKER_TIMEOUT = 49
 GEMINI_MODEL_RE = re.compile(r'gemini-[a-z0-9.-]{1,90}')
 ROOT = Path(__file__).resolve().parents[1]
-MAX_INPUT = 256 * 1024
+MAX_INPUT = 4 * 1024 * 1024
 
 
 # The worker launches this file by its absolute path with isolated Python.
@@ -126,13 +126,14 @@ REPAIR_PROMPT = (
 
 
 DEFAULT_TURN_TIMEOUT = 165.0
+MAX_TURN_TIMEOUT = 3600.0
 
 
 def _turn_deadline(timeout):
     timeout = float(timeout)
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError('timeout 必须为正有限数值')
-    return time.monotonic() + min(timeout, DEFAULT_TURN_TIMEOUT)
+    return time.monotonic() + min(timeout, MAX_TURN_TIMEOUT)
 
 
 def _remaining(deadline):

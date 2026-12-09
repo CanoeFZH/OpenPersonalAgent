@@ -42,7 +42,9 @@
 	}
 
 	handle @api {
-		reverse_proxy backend:8765
+		reverse_proxy backend:8765 {
+			flush_interval -1
+		}
 	}
 
 	handle {

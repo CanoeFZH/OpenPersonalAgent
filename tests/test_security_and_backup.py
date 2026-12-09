@@ -474,7 +474,7 @@ class TestIMAgnosticEncryptedBackup(unittest.TestCase):
             drill = res['drill']
             self.assertIs(drill['wechat_present'], False)
             self.assertEqual(drill['wechat_scope'], 'absent')
-            self.assertEqual(drill['table_count'], 41)
+            self.assertEqual(drill['table_count'], 44)
             self.assertEqual(drill['mandatory_inbox_files'], 1)
             self.assertIn('runtime/my-codex-prod.token', drill['referenced_service_tokens'])
             self.assertIn('TELEGRAM_BOT_TOKEN', drill['env_secrets_to_reprovision'])

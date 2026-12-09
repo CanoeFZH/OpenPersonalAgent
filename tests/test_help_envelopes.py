@@ -234,6 +234,7 @@ class HelpEnvelopeTests(unittest.TestCase):
         self.addCleanup(tenant.close)
         srv = SimpleNamespace(app=tenant)
         aliases = ('moa', 'MoA', '多代理', '深度任务', 'feature', '开发', '迭代',
+                   'rsi', '自进化', '进化',
                    'harness', '引擎', 'feedback', '反馈', '未知主题')
         for i, alias in enumerate(aliases):
             with self.subTest(alias=alias):

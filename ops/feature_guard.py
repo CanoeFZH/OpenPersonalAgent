@@ -45,6 +45,15 @@ FORBIDDEN_EXACT_FILES = frozenset({
     'server/pdf_worker.py',
     'server/case_review_policy.py',
     'server/test_case_review_policy.py',
+    'server/rsi_policy.py',
+    'server/store_rsi.py',
+    'server/rsi_engine.py',
+    'server/rsi_commands.py',
+    'tests/eval_proactive.py',
+    'tests/test_proactive_eval.py',
+    'tests/test_pa150_proactive_capability.py',
+    'tests/test_pa151_rsi.py',
+    'tests/test_pa151_rsi_security.py',
     'tests/test_security_and_backup.py',
     'tests/test_multi_tenant.py',
     'tests/test_qr_render.py',
@@ -67,6 +76,7 @@ FORBIDDEN_PREFIXES = (
     '.runtime/',
     'runtime/',
     'runtime-data/',
+    'tests/proactive_eval/',
 )
 
 FORBIDDEN_SUFFIXES = (
@@ -116,6 +126,7 @@ HARNESS_REBUILD_MAP = {
     'ops/grokbot_adapter.py': ('grokbot',),
     'server/__init__.py': WORKER_IMAGES,
     'server/moa_protocol.py': WORKER_IMAGES,
+    'server/sse.py': WORKER_IMAGES,
     'server/adapter_output.py': WORKER_IMAGES,
     'server/media_payload.py': WORKER_IMAGES,
     'server/harness_worker.py': WORKER_IMAGES,

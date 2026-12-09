@@ -30,6 +30,7 @@ from .media_payload import (
     validate_media_transcript,
     voice_transcript_messages,
 )
+from .sse import DEFAULT_HEARTBEAT_SECONDS, accepts_sse, stream_sse_response
 from .telemetry import MetricsRegistry, parse_retry_after, sanitize_label
 from .moa_protocol import validate_codex_moa_tools
 
@@ -52,6 +53,7 @@ MAX_BODY = 512 * 1024
 MAX_OUTPUT = 512 * 1024
 MAX_MOA_OUTPUT = 2 * 1024 * 1024
 RUN_TIMEOUT = 180
+MAX_FOREGROUND_RUN_TIMEOUT = 3600
 BACKGROUND_RUN_TIMEOUT = 60
 MEDIA_RUN_TIMEOUT = 100
 MOA_RUN_TIMEOUT = 300
@@ -75,6 +77,14 @@ def _default_run_timeout(*, media=False, is_background=False):
     if is_background:
         return BACKGROUND_RUN_TIMEOUT
     return RUN_TIMEOUT
+
+
+def _max_run_timeout(*, media=False, is_background=False):
+    if media:
+        return MEDIA_RUN_TIMEOUT
+    if is_background:
+        return BACKGROUND_RUN_TIMEOUT
+    return MAX_FOREGROUND_RUN_TIMEOUT
 
 
 def _run_timeout_override(raw, *, cap=RUN_TIMEOUT):
@@ -1297,9 +1307,10 @@ class Harness:
                               provider='agy-oauth' if self.provider == 'agy-oauth' else None) from None
 
     def _execute_agy_oauth(self, body, *, media=False, is_background=False, timeout_override=None):
-        cap = _default_run_timeout(media=media, is_background=is_background)
-        requested = _run_timeout_override(timeout_override, cap=cap)
-        deadline = time.monotonic() + (cap if requested is None else requested)
+        default_cap = _default_run_timeout(media=media, is_background=is_background)
+        max_cap = _max_run_timeout(media=media, is_background=is_background)
+        requested = _run_timeout_override(timeout_override, cap=max_cap)
+        deadline = time.monotonic() + (default_cap if requested is None else requested)
         agy_mod = _agy_oauth_module()
         cancel_ev = None
         done_ev = None
@@ -1367,7 +1378,8 @@ class Harness:
                         if self.agy_effort:
                             env['PA_AGY_EFFORT'] = self.agy_effort
                         rem_proc = _remaining_run_budget(deadline)
-                        cli_cap = 85.0 if media else (55.0 if is_background else 165.0)
+                        fg_cli_cap = (MAX_FOREGROUND_RUN_TIMEOUT - 5.0) if requested is not None else 165.0
+                        cli_cap = 85.0 if media else (55.0 if is_background else fg_cli_cap)
                         cli_timeout = _adapter_cli_timeout(rem_proc, cap=cli_cap)
                         err_meta = tmp_dir / 'err-meta.json'
                         args = [
@@ -1423,9 +1435,10 @@ class Harness:
                     done_ev.set()
 
     def _execute(self, payload, *, media=False, skip_health=False, is_background=False, timeout_override=None):
-        cap = _default_run_timeout(media=media, is_background=is_background)
-        requested = _run_timeout_override(timeout_override, cap=cap)
-        deadline = time.monotonic() + (cap if requested is None else requested)
+        default_cap = _default_run_timeout(media=media, is_background=is_background)
+        max_cap = _max_run_timeout(media=media, is_background=is_background)
+        requested = _run_timeout_override(timeout_override, cap=max_cap)
+        deadline = time.monotonic() + (default_cap if requested is None else requested)
         _remaining_run_budget(deadline)
         if not skip_health:
             health = self.health()
@@ -1436,7 +1449,7 @@ class Harness:
                                   kind='proxy_config' if is_sec_cfg else 'worker_not_ready',
                                   upstream_status='none',
                                   provider='agy-oauth' if self.provider == 'agy-oauth' else None)
-        body = json.dumps(payload, ensure_ascii=(self.provider != 'agy-oauth'), separators=(',', ':')).encode('utf-8')
+        body = json.dumps(payload, ensure_ascii=(self.kind not in ADAPTER_KINDS), separators=(',', ':')).encode('utf-8')
         if self.provider == 'agy-oauth':
             if timeout_override is not None:
                 raw = self._execute_agy_oauth(body, media=media, is_background=is_background, timeout_override=_remaining_run_budget(deadline))
@@ -1458,7 +1471,8 @@ class Harness:
                         env['DISABLE_AUTOUPDATER'] = '1'
                 elif self.kind == 'antigravity':
                     rem_proc = _remaining_run_budget(deadline)
-                    agy_cap = 55.0 if is_background else 165.0
+                    fg_agy_cap = (MAX_FOREGROUND_RUN_TIMEOUT - 5.0) if requested is not None else 165.0
+                    agy_cap = 55.0 if is_background else fg_agy_cap
                     args = [
                         sys.executable, str(self.executable),
                         '--timeout', str(_adapter_cli_timeout(rem_proc, cap=agy_cap)),
@@ -1470,7 +1484,14 @@ class Harness:
                         if key_name in os.environ:
                             env[key_name] = os.environ[key_name]
                     err_meta = Path(directory) / 'err-meta.json'
-                    args = [sys.executable, str(self.executable), '--error-meta', str(err_meta)]
+                    rem_proc = _remaining_run_budget(deadline)
+                    fg_grok_cap = (MAX_FOREGROUND_RUN_TIMEOUT - 5.0) if requested is not None else 85.0
+                    grok_cap = 85.0 if media else (55.0 if is_background else fg_grok_cap)
+                    args = [
+                        sys.executable, str(self.executable),
+                        '--error-meta', str(err_meta),
+                        '--timeout', str(_adapter_cli_timeout(rem_proc, cap=grok_cap)),
+                    ]
                     if media:
                         args.append('--media')
                     raw = run_process(
@@ -1487,7 +1508,8 @@ class Harness:
                         args.append('--media')
                     if self.kind == 'deepseekharness':
                         rem_proc = _remaining_run_budget(deadline)
-                        dsh_cap = 95.0 if media else (55.0 if is_background else 165.0)
+                        fg_dsh_cap = (MAX_FOREGROUND_RUN_TIMEOUT - 5.0) if requested is not None else 165.0
+                        dsh_cap = 95.0 if media else (55.0 if is_background else fg_dsh_cap)
                         args.extend(['--timeout', str(_adapter_cli_timeout(rem_proc, cap=dsh_cap))])
                 if self.kind != 'grokbot':
                     if self.kind not in ADAPTER_KINDS:
@@ -1676,7 +1698,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(400, {'error': 'Harness 请求只能指定一个时限', 'stage': 'worker',
                              'kind': 'invalid_input', 'upstream_status': 'none'})
             return
-        hdr_cap = _default_run_timeout(media=media, is_background=is_background)
+        hdr_cap = _max_run_timeout(media=media, is_background=is_background)
         run_budget = _run_timeout_override(limits[0], cap=hdr_cap) if limits else None
         deadline = time.monotonic() + run_budget if run_budget is not None else None
         if run_budget == 0:
@@ -1738,6 +1760,7 @@ class Handler(BaseHTTPRequestHandler):
             self.server.metrics.set_gauge('pa_worker_slot_in_use', 1)
         t0 = time.monotonic()
         stage_label = 'media' if media else 'worker'
+        slot_owned_by_sse = False
         try:
             if deadline is not None:
                 _remaining_run_budget(deadline)
@@ -1808,6 +1831,56 @@ class Handler(BaseHTTPRequestHandler):
                     result = self.server.harness.run_media(payload)
             else:
                 msgs = messages_from(payload)
+                wants_sse = (not is_background) and accepts_sse(self.headers.get('Accept'))
+                if wants_sse:
+                    def _release_slot():
+                        if not is_background:
+                            self.server.metrics.set_gauge('pa_worker_slot_in_use', 0)
+                        active_slot.release()
+
+                    def _sse_worker(_progress):
+                        try:
+                            if isinstance(self.server.harness, Harness):
+                                if deadline is not None:
+                                    res = self.server.harness.run(
+                                        msgs, skip_health=True, is_background=is_background,
+                                        timeout_override=_remaining_run_budget(deadline),
+                                    )
+                                else:
+                                    res = self.server.harness.run(msgs, skip_health=True, is_background=is_background)
+                            else:
+                                res = self.server.harness.run(msgs)
+                            self.server.metrics.inc('pa_worker_runs_total', {'kind': 'ok', 'result': 'ok', 'status': '200'})
+                            self.server.metrics.observe('pa_worker_run_duration_seconds', time.monotonic() - t0, {'stage': stage_label})
+                            return ('result', {'result': res})
+                        except WorkerError as exc:
+                            self.server.metrics.inc('pa_worker_runs_total', {'kind': exc.kind, 'result': 'error', 'status': '502'})
+                            self.server.metrics.observe('pa_worker_run_duration_seconds', time.monotonic() - t0, {'stage': stage_label})
+                            err_body = {
+                                'status': 502, 'error': str(exc), 'stage': exc.stage,
+                                'kind': exc.kind, 'upstream_status': exc.upstream_status,
+                            }
+                            if exc.retry_after_seconds is not None:
+                                err_body['retry_after_seconds'] = exc.retry_after_seconds
+                            if exc.provider == 'agy-oauth' and getattr(self.server.harness, 'provider', None) == 'agy-oauth':
+                                err_body['provider'] = 'agy-oauth'
+                            return ('error', err_body)
+                        except OSError:
+                            self.server.metrics.inc('pa_worker_runs_total', {'kind': 'network', 'result': 'error', 'status': '502'})
+                            self.server.metrics.observe('pa_worker_run_duration_seconds', time.monotonic() - t0, {'stage': stage_label})
+                            return ('error', {
+                                'status': 502, 'error': 'Harness 暂时无法执行',
+                                'stage': 'worker', 'kind': 'network', 'upstream_status': 'none',
+                            })
+
+                    self._response_started = True
+                    slot_owned_by_sse = True
+                    hb = getattr(self.server, 'sse_heartbeat_interval', DEFAULT_HEARTBEAT_SECONDS)
+                    stream_sse_response(
+                        self, _sse_worker, heartbeat_interval=hb, initial_stage='model',
+                        on_complete=_release_slot, thread_name='pa-worker-sse',
+                    )
+                    return
                 if isinstance(self.server.harness, Harness):
                     if deadline is not None:
                         result = self.server.harness.run(
@@ -1840,12 +1913,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.metrics.observe('pa_worker_run_duration_seconds', time.monotonic() - t0, {'stage': stage_label})
                 self.reply(502, {'error': 'Harness 暂时无法执行', 'stage': 'worker', 'kind': 'network', 'upstream_status': 'none'})
         finally:
-            if not is_background:
-                self.server.metrics.set_gauge('pa_worker_slot_in_use', 0)
-            active_slot.release()
+            if not slot_owned_by_sse:
+                if not is_background:
+                    self.server.metrics.set_gauge('pa_worker_slot_in_use', 0)
+                active_slot.release()
 
 
 class Server(ThreadingHTTPServer):
+    request_queue_size = 64
+
     def __init__(self, address, harness, token):
         self.harness = harness
         self.auth = b'Bearer ' + token

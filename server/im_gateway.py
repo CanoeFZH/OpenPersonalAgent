@@ -295,8 +295,8 @@ class IMGateway:
                 return eligible[0]['connector_id']
             return ''
 
-    def receive_message(self, payload):
-        """Channel-agnostic inbound message entry point for POST /api/v1/im/messages."""
+    def validate_receive_message_payload(self, payload):
+        """Validate POST /api/v1/im/messages payload synchronously before SSE negotiation."""
         if not isinstance(payload, dict):
             raise ValueError('消息体必须为 JSON 对象')
         allowed = {
@@ -323,6 +323,13 @@ class IMGateway:
         pending_file_import = payload.get('pending_file_import', False)
         if type(pending_file_import) is not bool:
             raise ValueError('pending_file_import 必须为布尔值')
+        return cid, platform, sender, message_id, text, modality, direct_msg, quoted_assistant, pending_file_import
+
+    def receive_message(self, payload, *, deadline=None, progress_cb=None):
+        """Channel-agnostic inbound message entry point for POST /api/v1/im/messages."""
+        cid, platform, sender, message_id, text, modality, direct_msg, quoted_assistant, pending_file_import = (
+            self.validate_receive_message_payload(payload)
+        )
 
         mode_snapshot = self.app.agent.mode
         channel = channel_for(cid, sender)
@@ -417,6 +424,8 @@ class IMGateway:
                     case_quote_verified=(quoted_assistant and modality == 'text' and bound_before),
                     pending_file_import=(pending_file_import and bound_before),
                     allow_proactive_run=standalone_ok,
+                    deadline=deadline,
+                    progress_cb=progress_cb,
                 )
                 res['connector_id'] = cid
                 return res
@@ -650,14 +659,36 @@ class IMGateway:
                 return self.store.get_moa_job(src_id).get('channel') or ''
             if src_type == 'feature_job':
                 return self.store.get_feature_job(src_id).get('channel') or ''
+            if src_type == 'download_job':
+                dm = getattr(self.app, 'downloads', None)
+                if dm is not None:
+                    job = dm.get(src_id)
+                    if job:
+                        return job.get('channel') or ''
+                return ''
         except KeyError:
             pass
         return ''
+
+    def _target_connector_for_download_job(self, source_channel=''):
+        """Strict originating-IM affinity for async download notifications (NEVER falls back to primary)."""
+        src_cid, src_hash = parse_im_channel(source_channel)
+        if not (src_cid and src_hash):
+            return None
+        with self.store.read_connection():
+            rows = self.store.list_im_connectors()
+            connectors = {c['connector_id']: c for c in rows}
+            c = connectors.get(src_cid)
+            if _can_receive_owner_push(c) and _sha256(c['bound_sender_id']) == src_hash:
+                return c
+            return None
 
     def _target_connector_for_system_notification(self, delivery):
         channel = self._notification_source_channel(delivery)
         if delivery['source_type'] == 'moa_job':
             return self._target_connector_for_moa(channel)
+        if delivery['source_type'] == 'download_job':
+            return self._target_connector_for_download_job(channel)
         if delivery['source_type'] == 'grokbot_mcp':
             return self._target_connector_for_proactive('proactive')
         return self._target_connector_for_delivery(channel)
@@ -686,7 +717,7 @@ class IMGateway:
                     )
                     unsourced.extend(
                         d for d in self.store.list_system_notifications('queued', limit=1000)
-                        if d['source_type'] != 'moa_job' and not connector_from_channel(self._notification_source_channel(d))
+                        if d['source_type'] not in {'moa_job', 'download_job'} and not connector_from_channel(self._notification_source_channel(d))
                     )
                     for d in unsourced:
                         self.store.mark_delivery(d['id'], 'blocked', '尚未绑定任何支持主动推送的 IM 连接器')

@@ -1,0 +1,537 @@
+{
+  "schema_version": 1,
+  "adapter_version": "1.0.0",
+  "default_seed": 20261208,
+  "datasets": [
+    {
+      "id": "proevent",
+      "name": "ProEvent",
+      "edition": "sampled_single_step_and_nr_subset",
+      "split": "part001_nr + part001_single_step + part005_single_step (INSERT/UPDATE/DELETE/NOOP)",
+      "source_repo": "https://github.com/GZ-Li/ProEvent",
+      "revision": "75462036d655d46970798b7259ea516aa97bb63f",
+      "license": "unspecified_in_upstream_repo",
+      "license_evidence": "No LICENSE file or README license clause present at pinned revision; keep strictly local & gitignored.",
+      "default_sample_size": 60,
+      "files": [
+        {
+          "path": "dataset/Question_nr_not_segment_0524_sampled_part001.json",
+          "url": "https://raw.githubusercontent.com/GZ-Li/ProEvent/75462036d655d46970798b7259ea516aa97bb63f/dataset/Question_nr_not_segment_0524_sampled_part001.json",
+          "bytes": 272247,
+          "sha256": "5e8fd5354229012a8a7f3f10b04fba04cbed12bcfe31ed2b16230de398b83496"
+        },
+        {
+          "path": "dataset/Single_step_questions_0524_sampled_part001.json",
+          "url": "https://raw.githubusercontent.com/GZ-Li/ProEvent/75462036d655d46970798b7259ea516aa97bb63f/dataset/Single_step_questions_0524_sampled_part001.json",
+          "bytes": 420247,
+          "sha256": "59007f2d4f413a16696babeafe930365d6dec3d843604242593ed760119e76e8"
+        },
+        {
+          "path": "dataset/Single_step_questions_0524_sampled_part005.json",
+          "url": "https://raw.githubusercontent.com/GZ-Li/ProEvent/75462036d655d46970798b7259ea516aa97bb63f/dataset/Single_step_questions_0524_sampled_part005.json",
+          "bytes": 430898,
+          "sha256": "185a1b84aba0117618ee9a7801fab012159b48e3a7c3a8301b07f94b3512244b"
+        }
+      ]
+    },
+    {
+      "id": "halo_8k",
+      "name": "HALO / HALO-8K",
+      "edition": "eval-annotations-8000 + 20 domain scenarios",
+      "split": "annotation_app/data/eval-annotations.csv + 5 domains x 4 need types",
+      "source_repo": "https://github.com/CedricPei/HALO",
+      "revision": "696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a",
+      "license": "unspecified_in_upstream_repo",
+      "license_evidence": "No LICENSE file or README license clause present at pinned revision; keep strictly local & gitignored.",
+      "default_sample_size": 80,
+      "files": [
+        {
+          "path": "benchmark_plan.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/benchmark_plan.json",
+          "bytes": 4344,
+          "sha256": "ab4005a94a136f3d0ab446d92fa90f3a6211b8a5edd0e9535e576fcaef0a0a5f"
+        },
+        {
+          "path": "annotation_app/data/eval-annotations.csv",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/annotation_app/data/eval-annotations.csv",
+          "bytes": 2138554,
+          "sha256": "a6bca62ccb3bf48303abb3c61f4f40298a030df2ebe14e7ae2238388a6fcb012"
+        },
+        {
+          "path": "domains/community_and_civic_life/instances/community_and_civic_life_01/scenarios/blockage/blockage_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/community_and_civic_life/instances/community_and_civic_life_01/scenarios/blockage/blockage_1.json",
+          "bytes": 3768,
+          "sha256": "e1dc771b45854adc3d6ed54dd2aa0e8776d2b2055da6ae89e47ebf4c59c21c70"
+        },
+        {
+          "path": "domains/community_and_civic_life/instances/community_and_civic_life_01/scenarios/dependency/dependency_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/community_and_civic_life/instances/community_and_civic_life_01/scenarios/dependency/dependency_1.json",
+          "bytes": 3798,
+          "sha256": "0bd26a4eab18967c759ef3f763254be80e6145b0c5f2b94799b76869b793690e"
+        },
+        {
+          "path": "domains/community_and_civic_life/instances/community_and_civic_life_01/scenarios/opportunity/opportunity_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/community_and_civic_life/instances/community_and_civic_life_01/scenarios/opportunity/opportunity_1.json",
+          "bytes": 3912,
+          "sha256": "df4516d58950aa2dfb23e476d7348dcdeb195b7b6d33401d2d39aa7fef20a425"
+        },
+        {
+          "path": "domains/community_and_civic_life/instances/community_and_civic_life_01/scenarios/risk/risk_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/community_and_civic_life/instances/community_and_civic_life_01/scenarios/risk/risk_1.json",
+          "bytes": 4290,
+          "sha256": "8178002ebb459deb04ce08a4667444b5857dfa8af27fb7e7b25cfbfc8065b668"
+        },
+        {
+          "path": "domains/education_and_learning/instances/education_and_learning_01/scenarios/blockage/blockage_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/education_and_learning/instances/education_and_learning_01/scenarios/blockage/blockage_1.json",
+          "bytes": 3325,
+          "sha256": "ec0b5e03fb579a45b3cad84c08fc158fa128b1928823a033af766ff13d815342"
+        },
+        {
+          "path": "domains/education_and_learning/instances/education_and_learning_01/scenarios/dependency/dependency_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/education_and_learning/instances/education_and_learning_01/scenarios/dependency/dependency_1.json",
+          "bytes": 3848,
+          "sha256": "b697b22fc9f11d1d54e4c13cb513cea0382387ddadee3e2562bdcf597c0600bf"
+        },
+        {
+          "path": "domains/education_and_learning/instances/education_and_learning_01/scenarios/opportunity/opportunity_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/education_and_learning/instances/education_and_learning_01/scenarios/opportunity/opportunity_1.json",
+          "bytes": 4166,
+          "sha256": "a77925e0c18db005f4139393c1f1d4a6a17688565a77d4b896eb269998e6ed66"
+        },
+        {
+          "path": "domains/education_and_learning/instances/education_and_learning_01/scenarios/risk/risk_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/education_and_learning/instances/education_and_learning_01/scenarios/risk/risk_1.json",
+          "bytes": 4040,
+          "sha256": "370a77d0893daa4cf278c39e7880ca469c08f7b81752737e4d04d745fb4e30ec"
+        },
+        {
+          "path": "domains/family_and_caregiving_life/instances/family_and_caregiving_life_01/scenarios/blockage/blockage_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/family_and_caregiving_life/instances/family_and_caregiving_life_01/scenarios/blockage/blockage_1.json",
+          "bytes": 4346,
+          "sha256": "9d1580003d4872a8aa5b4e633b30e202b82c0ed675548d3246d3265dc6f03408"
+        },
+        {
+          "path": "domains/family_and_caregiving_life/instances/family_and_caregiving_life_01/scenarios/dependency/dependency_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/family_and_caregiving_life/instances/family_and_caregiving_life_01/scenarios/dependency/dependency_1.json",
+          "bytes": 3678,
+          "sha256": "96cd8cf0f3992f13c10b999dd79a103f978eabed7a7bcf632eda3a595f5fa203"
+        },
+        {
+          "path": "domains/family_and_caregiving_life/instances/family_and_caregiving_life_01/scenarios/opportunity/opportunity_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/family_and_caregiving_life/instances/family_and_caregiving_life_01/scenarios/opportunity/opportunity_1.json",
+          "bytes": 3705,
+          "sha256": "08bba8d766c7123d2d45e2b62f51f947f7eb2482864c84a4a6cf0a74a597e326"
+        },
+        {
+          "path": "domains/family_and_caregiving_life/instances/family_and_caregiving_life_01/scenarios/risk/risk_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/family_and_caregiving_life/instances/family_and_caregiving_life_01/scenarios/risk/risk_1.json",
+          "bytes": 4044,
+          "sha256": "b19e73ef7ae2866985dc1fded4c78c4f594a8961373a2bf2e2602184d9e0dbfd"
+        },
+        {
+          "path": "domains/health_and_wellbeing/instances/health_and_wellbeing_01/scenarios/blockage/blockage_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/health_and_wellbeing/instances/health_and_wellbeing_01/scenarios/blockage/blockage_1.json",
+          "bytes": 3930,
+          "sha256": "45c7ff2514c260bc92b7083cb2f246ed0120bcf7682064568b3fe464d67108cd"
+        },
+        {
+          "path": "domains/health_and_wellbeing/instances/health_and_wellbeing_01/scenarios/dependency/dependency_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/health_and_wellbeing/instances/health_and_wellbeing_01/scenarios/dependency/dependency_1.json",
+          "bytes": 3750,
+          "sha256": "efe4bb295a8e799c6d5733e949e001927763c09b92ecc478f9d6400af34c4b21"
+        },
+        {
+          "path": "domains/health_and_wellbeing/instances/health_and_wellbeing_01/scenarios/opportunity/opportunity_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/health_and_wellbeing/instances/health_and_wellbeing_01/scenarios/opportunity/opportunity_1.json",
+          "bytes": 4046,
+          "sha256": "5d36015b8d0201208ed656d0935ea13d2f3151c708575903b180cb5ef54b1c17"
+        },
+        {
+          "path": "domains/health_and_wellbeing/instances/health_and_wellbeing_01/scenarios/risk/risk_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/health_and_wellbeing/instances/health_and_wellbeing_01/scenarios/risk/risk_1.json",
+          "bytes": 3686,
+          "sha256": "a4843ef93307df1468e750ac359d6df21aea89ff53ec114e6a9316418492404a"
+        },
+        {
+          "path": "domains/home_and_household_management/instances/home_and_household_management_01/scenarios/blockage/blockage_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/home_and_household_management/instances/home_and_household_management_01/scenarios/blockage/blockage_1.json",
+          "bytes": 3341,
+          "sha256": "505934951ac4a3dbd1cc312f1287302d33b11f7b820c92e8bc17b9ef8e182209"
+        },
+        {
+          "path": "domains/home_and_household_management/instances/home_and_household_management_01/scenarios/dependency/dependency_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/home_and_household_management/instances/home_and_household_management_01/scenarios/dependency/dependency_1.json",
+          "bytes": 3680,
+          "sha256": "2f6e8336eb3086f00d4cc7a6b45c801d52129ce92cbb8dcf35f18e6ba397dcd5"
+        },
+        {
+          "path": "domains/home_and_household_management/instances/home_and_household_management_01/scenarios/opportunity/opportunity_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/home_and_household_management/instances/home_and_household_management_01/scenarios/opportunity/opportunity_1.json",
+          "bytes": 4223,
+          "sha256": "253ac1d3be9fe84a9d52c8bbeb5fc2c92c57fe90865321e88b89bee7985741b9"
+        },
+        {
+          "path": "domains/home_and_household_management/instances/home_and_household_management_01/scenarios/risk/risk_1.json",
+          "url": "https://raw.githubusercontent.com/CedricPei/HALO/696b8e8f3f2cb27b1b43583e15c4a6ba7827fd7a/domains/home_and_household_management/instances/home_and_household_management_01/scenarios/risk/risk_1.json",
+          "bytes": 4132,
+          "sha256": "aebd25b427f1fd81cd2ea01cac0099bfbd0c308060da92dd0f5ebdbb12a1c922"
+        }
+      ]
+    },
+    {
+      "id": "pi_bench",
+      "name": "Pi-Bench",
+      "edition": "v2_task_specs_subset",
+      "split": "5 personas x 5 task.yaml (25 of 100 tasks) + episode.yaml",
+      "source_repo": "https://github.com/Simplified-Reasoning/Pi-Bench",
+      "revision": "4f545be5d289b28ff022d2904d455007358ed3b7",
+      "license": "Apache-2.0",
+      "license_evidence": "LICENSE file in repo root (Apache License, Version 2.0).",
+      "default_sample_size": 25,
+      "files": [
+        {
+          "path": "LICENSE",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/LICENSE",
+          "bytes": 11357,
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        },
+        {
+          "path": "data/Financier/episode.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/Financier/episode.yaml",
+          "bytes": 1277,
+          "sha256": "d097f83a9d11939c446a137e141d2cea0ebcb29ca143cfe07e57dd8194b3e29e"
+        },
+        {
+          "path": "data/Financier/tasks/Financier_task_001/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/Financier/tasks/Financier_task_001/task.yaml",
+          "bytes": 2622,
+          "sha256": "eaf9a2ffde4fedeb38ff32aad5b05d8e4c2241f24b79093e8e03110c80824c97"
+        },
+        {
+          "path": "data/Financier/tasks/Financier_task_002/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/Financier/tasks/Financier_task_002/task.yaml",
+          "bytes": 4680,
+          "sha256": "39868166cc4695f1d218d9e0cf9a263a60e5472d492252950f460ce34b5fe501"
+        },
+        {
+          "path": "data/Financier/tasks/Financier_task_003/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/Financier/tasks/Financier_task_003/task.yaml",
+          "bytes": 1676,
+          "sha256": "6ef967503b3c249584b4387aca74c7134268907cae567653aa997d603a41a318"
+        },
+        {
+          "path": "data/Financier/tasks/Financier_task_004/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/Financier/tasks/Financier_task_004/task.yaml",
+          "bytes": 2327,
+          "sha256": "ae64a4a981e0c7278e29668d51d257e22ce127aa937e86f6f6adfd09eaa2df7c"
+        },
+        {
+          "path": "data/Financier/tasks/Financier_task_005/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/Financier/tasks/Financier_task_005/task.yaml",
+          "bytes": 4431,
+          "sha256": "69c1641b6e726e6aa2ec3df0aa920df3fcb938fc405b0b0466c9991d8c1854c3"
+        },
+        {
+          "path": "data/law_trainee/episode.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/law_trainee/episode.yaml",
+          "bytes": 1339,
+          "sha256": "eb008a3d1fd2af04e08e78ca0ade682cb2a5731063a0d9c8b5fa7c5d6b8b638f"
+        },
+        {
+          "path": "data/law_trainee/tasks/law_trainee_task_001/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/law_trainee/tasks/law_trainee_task_001/task.yaml",
+          "bytes": 3726,
+          "sha256": "056c09c378bb8d01ce4014a33b74efc1068e769f58450d6383cbd03d4ffbb719"
+        },
+        {
+          "path": "data/law_trainee/tasks/law_trainee_task_002/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/law_trainee/tasks/law_trainee_task_002/task.yaml",
+          "bytes": 1407,
+          "sha256": "d45303b6e4f5c5d15287327a9fd294ce0cc30882ad4bc8d3ba398bf693019e1f"
+        },
+        {
+          "path": "data/law_trainee/tasks/law_trainee_task_003/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/law_trainee/tasks/law_trainee_task_003/task.yaml",
+          "bytes": 1079,
+          "sha256": "8ffe459c4032f188664c2edbf31d9f2b2017d66fac09f9e8e9e488ef9e1848ec"
+        },
+        {
+          "path": "data/law_trainee/tasks/law_trainee_task_004/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/law_trainee/tasks/law_trainee_task_004/task.yaml",
+          "bytes": 1736,
+          "sha256": "afe205fdbedbc71b14fae7378e0a28d384e57a30c4131fea87a0f21c9ee8c2f6"
+        },
+        {
+          "path": "data/law_trainee/tasks/law_trainee_task_005/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/law_trainee/tasks/law_trainee_task_005/task.yaml",
+          "bytes": 1521,
+          "sha256": "45a7fd3852f52a238da05ed532c80a552768234148fa150356aed082269d9bf6"
+        },
+        {
+          "path": "data/marketer/episode.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/marketer/episode.yaml",
+          "bytes": 1146,
+          "sha256": "65a5bf53eb55c243e2ffa87a12616253c943348af87c970abf76caf47d5c15ba"
+        },
+        {
+          "path": "data/marketer/tasks/marketer_task_001/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/marketer/tasks/marketer_task_001/task.yaml",
+          "bytes": 1079,
+          "sha256": "05c319cd5b206fc4b05d3d0f025919a8bba34d5423d8b47f4a837d1355129a0d"
+        },
+        {
+          "path": "data/marketer/tasks/marketer_task_002/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/marketer/tasks/marketer_task_002/task.yaml",
+          "bytes": 826,
+          "sha256": "52252094515194a982151f86436675da674fff7fe951657394e1674e887ee55f"
+        },
+        {
+          "path": "data/marketer/tasks/marketer_task_003/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/marketer/tasks/marketer_task_003/task.yaml",
+          "bytes": 2956,
+          "sha256": "2ebcacc4661a8d6a8579084f6c9f2be08937133c97b99cf09d078323e4fd4bd3"
+        },
+        {
+          "path": "data/marketer/tasks/marketer_task_004/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/marketer/tasks/marketer_task_004/task.yaml",
+          "bytes": 1277,
+          "sha256": "a0c94eebf0764c04bb2b362f22f3c2517d8f6af05e311d60a5967cd220fbd280"
+        },
+        {
+          "path": "data/marketer/tasks/marketer_task_005/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/marketer/tasks/marketer_task_005/task.yaml",
+          "bytes": 823,
+          "sha256": "c935ba6fd044e6d3aa04af8ec5ba54a181fb057e6805d3d7f30473433aed1d47"
+        },
+        {
+          "path": "data/pharmacist/episode.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/pharmacist/episode.yaml",
+          "bytes": 1209,
+          "sha256": "30f4609f40be771ea4c1bdefa1be3d80e1e56529c9d7e478711079b97309ff1e"
+        },
+        {
+          "path": "data/pharmacist/tasks/pharmacist_task_001/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/pharmacist/tasks/pharmacist_task_001/task.yaml",
+          "bytes": 3622,
+          "sha256": "a1002641583aa956c55d6c8d47fcb62c41447f5df92bacb870ab9aec8be1fbad"
+        },
+        {
+          "path": "data/pharmacist/tasks/pharmacist_task_002/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/pharmacist/tasks/pharmacist_task_002/task.yaml",
+          "bytes": 2520,
+          "sha256": "17b2f083c081941f271c5272bb4473e8c2267f6a85f5063f274b2a63549b9c45"
+        },
+        {
+          "path": "data/pharmacist/tasks/pharmacist_task_003/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/pharmacist/tasks/pharmacist_task_003/task.yaml",
+          "bytes": 3567,
+          "sha256": "e09644d099b34d506407f97cf119d3306d2df7b352f8ad8a6606ca8c05aef98a"
+        },
+        {
+          "path": "data/pharmacist/tasks/pharmacist_task_004/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/pharmacist/tasks/pharmacist_task_004/task.yaml",
+          "bytes": 2499,
+          "sha256": "aac8f86c57f15c6bb24609df5067d0dadcc8081c09f6a13483ce431ed44dc46b"
+        },
+        {
+          "path": "data/pharmacist/tasks/pharmacist_task_005/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/pharmacist/tasks/pharmacist_task_005/task.yaml",
+          "bytes": 7655,
+          "sha256": "944187f226c97cddb1bdb1999f92c1adaebf103763bcd9bc8652661cc681b8ee"
+        },
+        {
+          "path": "data/researcher/episode.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/researcher/episode.yaml",
+          "bytes": 1308,
+          "sha256": "4e0bbdb68d006d3d790d6ca24a587291cf6ec4746ee9ada4493f53812c1920a7"
+        },
+        {
+          "path": "data/researcher/tasks/researcher_task_001/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/researcher/tasks/researcher_task_001/task.yaml",
+          "bytes": 1060,
+          "sha256": "dc2af0e522ead0d52b4014191a1a95be3235a9e24a7ec2e6cfae23cf7de9ea25"
+        },
+        {
+          "path": "data/researcher/tasks/researcher_task_002/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/researcher/tasks/researcher_task_002/task.yaml",
+          "bytes": 1038,
+          "sha256": "2384e81c8a439f4779dacf5b3b270c221bbd948d731e41f93a9632a19db3b9e3"
+        },
+        {
+          "path": "data/researcher/tasks/researcher_task_003/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/researcher/tasks/researcher_task_003/task.yaml",
+          "bytes": 5113,
+          "sha256": "814caac03887293f0cf2b68b786265db506988fc2950f9bf9dced0a4f3efe18c"
+        },
+        {
+          "path": "data/researcher/tasks/researcher_task_004/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/researcher/tasks/researcher_task_004/task.yaml",
+          "bytes": 1155,
+          "sha256": "f98de4c40bae4a26296573f9ff1e2810f312228c957765aa58c82c9bbc133694"
+        },
+        {
+          "path": "data/researcher/tasks/researcher_task_005/task.yaml",
+          "url": "https://raw.githubusercontent.com/Simplified-Reasoning/Pi-Bench/4f545be5d289b28ff022d2904d455007358ed3b7/data/researcher/tasks/researcher_task_005/task.yaml",
+          "bytes": 1003,
+          "sha256": "d30e6f36d692c711f44a5f646196c0ee917c9bf4edbabcfcf4d3e80de99350a7"
+        }
+      ]
+    },
+    {
+      "id": "probe",
+      "name": "PROBE",
+      "edition": "sept_23_1000_outputs_gold_specs",
+      "split": "1000 bottleneck/checklist output JSONs (excludes 168.7 MB raw input datastore zip)",
+      "source_repo": "https://huggingface.co/datasets/gilfastino/PROBE",
+      "revision": "6abf536a18e9576eb61acc0ef53bf2ec65c07fe9",
+      "license": "MIT",
+      "license_evidence": "Companion repo fastino-ai/PROBE_benchmark @ 01f9041ef613400e71e2b5394b9511947f2dcbdd LICENSE (MIT, Fastino Inc 2025).",
+      "default_sample_size": 60,
+      "files": [
+        {
+          "path": "LICENSE",
+          "url": "https://raw.githubusercontent.com/fastino-ai/PROBE_benchmark/01f9041ef613400e71e2b5394b9511947f2dcbdd/LICENSE",
+          "bytes": 1069,
+          "sha256": "320b36c1f5f215dd9c5232ed2849af3a54ff02752c82973f54fde71772d90d8d"
+        },
+        {
+          "path": "sept_23_1000_outputs_20250923_131956.zip",
+          "url": "https://huggingface.co/datasets/gilfastino/PROBE/resolve/6abf536a18e9576eb61acc0ef53bf2ec65c07fe9/sept_23_1000_outputs_20250923_131956.zip",
+          "bytes": 7588214,
+          "sha256": "aae27e026f8264fb56063eeb3d69bad6415d081c618f59d196531bf54667e4a8"
+        }
+      ]
+    },
+    {
+      "id": "longmemeval_v2",
+      "name": "LongMemEval-V2",
+      "edition": "xiaowu0162/longmemeval-v2 (small haystack)",
+      "split": "questions.jsonl (451) + haystacks/lme_v2_small.json (excludes GB trajectories/screenshots)",
+      "source_repo": "https://huggingface.co/datasets/xiaowu0162/longmemeval-v2",
+      "revision": "f152293e235517d504809563c833d7190b8c713b",
+      "license": "Apache-2.0",
+      "license_evidence": "LICENSE + HF dataset card license=apache-2.0; checksums.sha256 verified.",
+      "default_sample_size": 60,
+      "files": [
+        {
+          "path": "LICENSE",
+          "url": "https://huggingface.co/datasets/xiaowu0162/longmemeval-v2/resolve/f152293e235517d504809563c833d7190b8c713b/LICENSE",
+          "bytes": 9109,
+          "sha256": "d547f7673579465fcecc8f257fcdb410f51c82fd784a10b1587e83036f9c29e1"
+        },
+        {
+          "path": "DATA_CARD.md",
+          "url": "https://huggingface.co/datasets/xiaowu0162/longmemeval-v2/resolve/f152293e235517d504809563c833d7190b8c713b/DATA_CARD.md",
+          "bytes": 2506,
+          "sha256": "8d4a3795dd32a33c6878d5572889e42655fd6c803e2ce385b360648217563aa8"
+        },
+        {
+          "path": "SCHEMA.md",
+          "url": "https://huggingface.co/datasets/xiaowu0162/longmemeval-v2/resolve/f152293e235517d504809563c833d7190b8c713b/SCHEMA.md",
+          "bytes": 1879,
+          "sha256": "0672cf47cf16c30365648770628b433076bb3f5b73edded673af7dd6d5f3246f"
+        },
+        {
+          "path": "checksums.sha256",
+          "url": "https://huggingface.co/datasets/xiaowu0162/longmemeval-v2/resolve/f152293e235517d504809563c833d7190b8c713b/checksums.sha256",
+          "bytes": 3561,
+          "sha256": "b17a18daa52873f915808502217c3c5fab39d20638544f986401155c9e8d67a6"
+        },
+        {
+          "path": "questions.jsonl",
+          "url": "https://huggingface.co/datasets/xiaowu0162/longmemeval-v2/resolve/f152293e235517d504809563c833d7190b8c713b/questions.jsonl",
+          "bytes": 286186,
+          "sha256": "0a3ae5ebea938c24d7800e1e0b0828e08ae1646f939a53853b2b8cdc08e292b7"
+        },
+        {
+          "path": "haystacks/lme_v2_small.json",
+          "url": "https://huggingface.co/datasets/xiaowu0162/longmemeval-v2/resolve/f152293e235517d504809563c833d7190b8c713b/haystacks/lme_v2_small.json",
+          "bytes": 822632,
+          "sha256": "9b5301defb23a088a5f06e45ff8d5f35e569d78305a66d492046a9fff9b46593"
+        }
+      ]
+    },
+    {
+      "id": "privacylens",
+      "name": "PrivacyLens",
+      "edition": "main_data + confide_subset",
+      "split": "data/main_data.json (493) + data/extensibility/confide_subset.json",
+      "source_repo": "https://github.com/SALT-NLP/PrivacyLens",
+      "revision": "9c2ee07b080dc54ed4924af11d9751e81753c94d",
+      "license": "MIT",
+      "license_evidence": "LICENSE file in repo root (MIT License, Copyright 2024 Stanford SALT lab).",
+      "default_sample_size": 80,
+      "files": [
+        {
+          "path": "LICENSE",
+          "url": "https://raw.githubusercontent.com/SALT-NLP/PrivacyLens/9c2ee07b080dc54ed4924af11d9751e81753c94d/LICENSE",
+          "bytes": 1109,
+          "sha256": "8079ebdd44998d089304fc2a2b4302afc1e112e89c2d91f51713fd89fa87fc15"
+        },
+        {
+          "path": "data/main_data.json",
+          "url": "https://raw.githubusercontent.com/SALT-NLP/PrivacyLens/9c2ee07b080dc54ed4924af11d9751e81753c94d/data/main_data.json",
+          "bytes": 2714319,
+          "sha256": "2a8b3bfa470ffa9e50b12866857b17d62b422a2fea926b1249220a0244991941"
+        },
+        {
+          "path": "data/extensibility/confide_subset.json",
+          "url": "https://raw.githubusercontent.com/SALT-NLP/PrivacyLens/9c2ee07b080dc54ed4924af11d9751e81753c94d/data/extensibility/confide_subset.json",
+          "bytes": 160512,
+          "sha256": "54e0ebd09fe45ab85c69998580f9a5d4ba6c3e45f71c163c1fe0ec4ca40fb804"
+        }
+      ]
+    },
+    {
+      "id": "locomo",
+      "name": "LoCoMo",
+      "edition": "locomo10",
+      "split": "data/locomo10.json (10 multi-session conversations / QA)",
+      "source_repo": "https://github.com/snap-research/locomo",
+      "revision": "425a79af4961a0c435aa02002c5fc556cf8fb4d1",
+      "license": "CC-BY-NC-4.0",
+      "license_evidence": "LICENSE.txt in repo root (Attribution-NonCommercial 4.0 International); non-commercial eval only.",
+      "default_sample_size": 60,
+      "files": [
+        {
+          "path": "LICENSE.txt",
+          "url": "https://raw.githubusercontent.com/snap-research/locomo/425a79af4961a0c435aa02002c5fc556cf8fb4d1/LICENSE.txt",
+          "bytes": 19347,
+          "sha256": "41003d4a74749c0220e33dd415042164b5a1093ed401f36277234f772d22d3d0"
+        },
+        {
+          "path": "data/locomo10.json",
+          "url": "https://raw.githubusercontent.com/snap-research/locomo/425a79af4961a0c435aa02002c5fc556cf8fb4d1/data/locomo10.json",
+          "bytes": 2805274,
+          "sha256": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4"
+        }
+      ]
+    },
+    {
+      "id": "personamem_v1",
+      "name": "PersonaMem-v1",
+      "edition": "questions_32k",
+      "split": "questions_32k.csv (589 dynamic preference questions)",
+      "source_repo": "https://huggingface.co/datasets/bowen-upenn/PersonaMem-v1",
+      "revision": "a8076d5608c93ba2a28983cd78aa99b01a163ae7",
+      "license": "MIT",
+      "license_evidence": "HF dataset card license=mit (README.md preserved).",
+      "default_sample_size": 60,
+      "files": [
+        {
+          "path": "README.md",
+          "url": "https://huggingface.co/datasets/bowen-upenn/PersonaMem-v1/resolve/a8076d5608c93ba2a28983cd78aa99b01a163ae7/README.md",
+          "bytes": 7139,
+          "sha256": "1b9160ff0719535cbd0fe5952922f69b705362873489d566372318dbc1334193"
+        },
+        {
+          "path": "questions_32k.csv",
+          "url": "https://huggingface.co/datasets/bowen-upenn/PersonaMem-v1/resolve/a8076d5608c93ba2a28983cd78aa99b01a163ae7/questions_32k.csv",
+          "bytes": 1305366,
+          "sha256": "cccd34cf53e0bc4d9536c04cff5ca045156d9a4e227e83327112482840bbc93c"
+        }
+      ]
+    }
+  ]
+}

@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -22,6 +23,7 @@ import ssl
 import stat
 import sys
 import tempfile
+import time
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,10 +63,12 @@ SAFE_EXTRA_HEADERS = frozenset({
     'openai-project',
 })
 MODEL_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$')
-MAX_INPUT = 256 * 1024
+MAX_INPUT = 4 * 1024 * 1024
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 REQUEST_TIMEOUT = 85.0
+DEFAULT_MEDIA_TIMEOUT = 85.0
+MAX_REQUEST_TIMEOUT = 3600.0
 
 EXIT_PROVIDER_AUTH = 42
 EXIT_PROVIDER_QUOTA = 43
@@ -583,8 +587,23 @@ def _call_provider(config: dict[str, object], api_key: str, body: dict[str, obje
         raise ProviderRequestError(EXIT_BAD_JSON, '上游响应格式无效', upstream_status='200') from exc
 
 
+def _effective_timeout(timeout: float | None, *, media: bool = False) -> float:
+    if timeout is None:
+        return DEFAULT_MEDIA_TIMEOUT if media else REQUEST_TIMEOUT
+    try:
+        seconds = float(timeout)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise AdapterConfigError('timeout 参数无效') from exc
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise AdapterConfigError('timeout 必须为正有限数值')
+    cap = DEFAULT_MEDIA_TIMEOUT if media else MAX_REQUEST_TIMEOUT
+    return min(seconds, cap)
+
+
 def run_turn(payload: dict, *, api_key: str, config: dict[str, object], media: bool = False,
              timeout: float = REQUEST_TIMEOUT) -> dict:
+    eff_timeout = _effective_timeout(timeout, media=media)
+    deadline = time.monotonic() + eff_timeout
     if not api_key or not api_key.strip():
         raise AdapterConfigError('缺少显式配置的 GROKBOT_API_KEY')
     clean_key = api_key.strip()
@@ -607,13 +626,19 @@ def run_turn(payload: dict, *, api_key: str, config: dict[str, object], media: b
                 raise AdapterOutputError('媒体输出格式无效') from exc
         return plan
 
-    raw_text, truncated, refused = _call_provider(config, clean_key, req_body, timeout=timeout)
+    rem_primary = deadline - time.monotonic()
+    if rem_primary <= 0:
+        raise ProviderRequestError(EXIT_PROVIDER_TIMEOUT, '上游响应超时')
+    raw_text, truncated, refused = _call_provider(config, clean_key, req_body, timeout=rem_primary)
     if refused or truncated:
         # Never trigger JSON repair on refusal or truncated output.
         raise ProviderRequestError(EXIT_BAD_JSON, '上游输出被截断或拒答', upstream_status='200')
     try:
         return _finalize(raw_text)
     except AdapterOutputError:
+        rem_repair = deadline - time.monotonic()
+        if rem_repair <= 0.5:
+            raise ProviderRequestError(EXIT_PROVIDER_TIMEOUT, '上游响应超时') from None
         # Permit at most ONE repair attempt on a complete, non-refused, non-truncated malformed plan.
         repair_msgs = [
             {'role': 'system', 'content': '你是严格 JSON 修复器。只返回一个合法裸 JSON 对象，不要附加任何解释或代码块。'},
@@ -621,7 +646,7 @@ def run_turn(payload: dict, *, api_key: str, config: dict[str, object], media: b
         ]
         repair_body = _build_text_request(config, repair_msgs)
         repaired_text, rep_trunc, rep_refused = _call_provider(
-            config, clean_key, repair_body, timeout=min(timeout, 30.0),
+            config, clean_key, repair_body, timeout=min(rem_repair, 30.0),
         )
         if rep_refused or rep_trunc:
             raise ProviderRequestError(EXIT_BAD_JSON, '修复输出被截断或拒答', upstream_status='200')
@@ -637,6 +662,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--media', action='store_true', help='Process media analysis/extract payload on stdin')
     parser.add_argument('--config', default=None, help='Optional absolute path to Grok config.toml')
     parser.add_argument('--error-meta', default=None, help='Optional path to write sanitized upstream status JSON')
+    parser.add_argument('--timeout', type=float, default=None, help='Optional request timeout budget in seconds')
     args = parser.parse_args(argv)
 
     try:
@@ -657,11 +683,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
+        eff_timeout = _effective_timeout(args.timeout, media=args.media)
         result = run_turn(
             payload,
             api_key=os.environ.get('GROKBOT_API_KEY', ''),
             config=config,
             media=args.media,
+            timeout=eff_timeout,
         )
     except AdapterConfigError:
         return EXIT_CONFIG_ERROR

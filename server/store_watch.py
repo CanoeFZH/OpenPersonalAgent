@@ -274,7 +274,7 @@ class WatchRepository:
             self.db.execute('UPDATE proactive_threads SET muted_until=NULL, updated_at=? WHERE topic_key=?', (when, tkey))
             return {'topic_key': tkey, 'display_name': found['display_name']}
 
-    def is_watch_topic_deliverable(self, topic_key, *, now=None):
+    def is_watch_topic_deliverable(self, topic_key, *, now=None, cooldown_multiplier=1.0):
         now_sh = proactive_policy.to_shanghai(now)
         with self.read_connection() as conn:
             trow = conn.execute('SELECT status, muted_until FROM watch_topics WHERE topic_key=?', (topic_key,)).fetchone()
@@ -287,7 +287,7 @@ class WatchRepository:
                 return False
             if tstate and tstate.get('last_surfaced_at'):
                 elapsed = (now_sh - proactive_policy.to_shanghai(tstate['last_surfaced_at'])).total_seconds()
-                if elapsed < proactive_policy.topic_cooldown_seconds(tstate):
+                if elapsed < proactive_policy.topic_cooldown_seconds(tstate, multiplier=cooldown_multiplier):
                     return False
             return True
 

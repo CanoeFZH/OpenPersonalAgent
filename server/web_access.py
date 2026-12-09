@@ -8,6 +8,8 @@ import base64
 import binascii
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+import errno
+import hashlib
 import html
 from html.parser import HTMLParser
 import http.client
@@ -16,11 +18,13 @@ import ipaddress
 import json
 import math
 import os
+from pathlib import Path
 import queue
 import re
 import shutil
 import socket
 import ssl
+import stat
 import tempfile
 import threading
 import time
@@ -33,6 +37,25 @@ import zlib
 MAX_BYTES = 2 * 1024 * 1024
 MAX_WECHAT_HTML_BYTES = 6 * 1024 * 1024
 MAX_PDF_BYTES = 16 * 1024 * 1024
+ASYNC_MAX_PDF_BYTES = 64 * 1024 * 1024
+ASYNC_MAX_DOC_BYTES = 8 * 1024 * 1024
+ASYNC_RETRYABLE_CODES = frozenset({
+    'local_budget_timeout',
+    'local_proxy_timeout',
+    'local_dns_timeout',
+    'local_parse_timeout',
+    'remote_connect_timeout',
+    'remote_tls_timeout',
+    'remote_ttfb_timeout',
+    'remote_stall_timeout',
+    'remote_http_timeout',
+    'remote_http_5xx',
+    'remote_connection_drop',
+})
+_HTTP_TIMEOUT_STATUSES = frozenset({408, 429, 504, 522, 524})
+_HTTP_5XX_STATUSES = frozenset({500, 502, 503})
+_CONTENT_RANGE_RE = re.compile(r'^bytes\s+(\d+)-(\d+)/(\d+|\*)$', re.I)
+_CONTENT_RANGE_UNSAT_RE = re.compile(r'^bytes\s+\*/(\d+)$', re.I)
 WECHAT_ARTICLE_HOSTS = frozenset({'mp.weixin.qq.com'})
 MAX_TEXT = 12000
 MAX_DEEP_TEXT = 40000
@@ -169,6 +192,33 @@ def _compact_news_query(query):
 class WebError(Exception):
     """Safe, user-readable diagnostic without raw URLs or secrets."""
 
+    def __init__(
+        self,
+        message,
+        *,
+        code='',
+        origin='',
+        stage='',
+        http_status=None,
+        retryable=False,
+        declared_bytes=None,
+        downloaded_bytes=0,
+        retry_after=None,
+        content_type='',
+        is_pdf_hint=None,
+    ):
+        super().__init__(message)
+        self.code = str(code or '')
+        self.origin = str(origin or '')
+        self.stage = str(stage or '')
+        self.http_status = int(http_status) if http_status is not None else None
+        self.retryable = bool(retryable)
+        self.declared_bytes = int(declared_bytes) if declared_bytes is not None else None
+        self.downloaded_bytes = max(0, int(downloaded_bytes or 0))
+        self.retry_after = float(retry_after) if retry_after is not None else None
+        self.content_type = str(content_type or '')[:200]
+        self.is_pdf_hint = None if is_pdf_hint is None else bool(is_pdf_hint)
+
 
 class ConnectionFailure(WebError):
     pass
@@ -176,6 +226,272 @@ class ConnectionFailure(WebError):
 
 class BlockedWebTarget(WebError):
     """The requested URL or a redirect was denied by the domain policy."""
+
+    def __init__(self, message, **kwargs):
+        kwargs.setdefault('code', 'blocked')
+        kwargs.setdefault('origin', 'policy')
+        kwargs.setdefault('stage', 'policy')
+        kwargs.setdefault('retryable', False)
+        super().__init__(message, **kwargs)
+
+
+def describe_error_origin(code, *, origin='', http_status=None):
+    """Return a concise Chinese label distinguishing local service vs remote server vs policy."""
+    c = str(code or '').strip().lower()
+    o = str(origin or '').strip().lower()
+    st_label = f'HTTP {int(http_status)}' if http_status is not None and str(http_status).isdigit() else ''
+    labels = {
+        'local_budget_timeout': '下载服务侧（本地）：单轮读取时间预算用尽',
+        'local_proxy_timeout': '下载服务侧（本地）：本机代理隧道超时或不可达',
+        'local_dns_timeout': '下载服务侧（本地）：域名解析超时或繁忙',
+        'local_parse_timeout': '下载服务侧（本地）：PDF 解析超时',
+        'local_disk_low': '下载服务侧（本地）：磁盘可用空间不足',
+        'local_storage_error': '下载服务侧（本地）：本地文件写入或存储异常',
+        'local_memory_limit': '下载服务侧（本地）：PDF 解析内存受限',
+        'cancelled': '下载服务侧（本地）：任务已取消',
+        'remote_connect_timeout': (
+            f'远端服务侧（远程）：连接超时（{st_label}）' if st_label else '远端服务侧（远程）：TCP 连接超时'
+        ),
+        'remote_tls_timeout': '远端服务侧（远程）：TLS 握手超时',
+        'remote_tls_error': '远端服务侧（远程）：TLS/证书验证失败',
+        'remote_ttfb_timeout': '远端服务侧（远程）：等待首字节响应超时',
+        'remote_stall_timeout': '远端服务侧（远程）：正文传输停滞超时',
+        'remote_http_timeout': (
+            f'远端服务侧（远程）：返回 {st_label} 超时/限流' if st_label else '远端服务侧（远程）：返回超时/限流状态'
+        ),
+        'remote_http_5xx': (
+            f'远端服务侧（远程）：返回 {st_label} 服务异常' if st_label else '远端服务侧（远程）：返回 5xx 服务异常'
+        ),
+        'remote_http_error': (
+            f'远端服务侧（远程）：返回 {st_label} 错误' if st_label else '远端服务侧（远程）：拒绝访问或资源不存在'
+        ),
+        'remote_connection_drop': '远端服务侧（远程）：连接中断或传输不完整',
+        'size_limit': '策略/文件限制：文件体积超出读取上限',
+        'blocked': '策略/文件限制：目标域名受安全策略拦截',
+        'not_pdf': '策略/文件限制：目标内容不是有效 PDF 文档',
+        'arxiv_version_mismatch': '策略/文件限制：arXiv 跳转目标与原论文编号/版本不匹配',
+    }
+    if c in labels:
+        return labels[c]
+    if o == 'local':
+        return '下载服务侧（本地）：处理超时或受限'
+    if o == 'remote':
+        return f'远端服务侧（远程）：返回 {st_label} 异常' if st_label else '远端服务侧（远程）：网络或响应异常'
+    if o == 'policy':
+        return '策略/文件限制：超出访问策略或体积限制'
+    return '网络读取异常'
+
+
+def _parse_retry_after(raw):
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or len(s) > 64:
+        return None
+    if re.fullmatch(r'\d+(?:\.\d+)?', s):
+        val = float(s)
+        return max(0.0, min(val, 3600.0)) if math.isfinite(val) else None
+    try:
+        dt = parsedate_to_datetime(s)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            delta = dt.timestamp() - time.time()
+            if math.isfinite(delta):
+                return max(0.0, min(delta, 3600.0))
+    except (TypeError, ValueError, IndexError, OverflowError):
+        pass
+    return None
+
+
+def _is_timeout_exc(exc):
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if getattr(exc, 'errno', None) in {errno.ETIMEDOUT}:
+        return True
+    if isinstance(exc, ssl.SSLError) and 'timed out' in str(exc).lower():
+        return True
+    return False
+
+
+def _classify_transport_error(exc, *, stage, watchdog_fired=None, downloaded_bytes=0):
+    if watchdog_fired is not None and watchdog_fired.is_set():
+        return ConnectionFailure(
+            '网页读取超出本地时间预算，已中止。',
+            code='local_budget_timeout',
+            origin='local',
+            stage=stage,
+            retryable=True,
+            downloaded_bytes=downloaded_bytes,
+        )
+    if _is_timeout_exc(exc):
+        if stage == 'proxy':
+            return ConnectionFailure(
+                '本机代理隧道连接超时，请稍后重试。',
+                code='local_proxy_timeout',
+                origin='local',
+                stage='proxy',
+                retryable=True,
+                downloaded_bytes=downloaded_bytes,
+            )
+        if stage == 'connect':
+            return ConnectionFailure(
+                '连接远端服务器超时，请稍后重试。',
+                code='remote_connect_timeout',
+                origin='remote',
+                stage='connect',
+                retryable=True,
+                downloaded_bytes=downloaded_bytes,
+            )
+        if stage == 'tls':
+            return ConnectionFailure(
+                '远端 TLS 握手超时，请稍后重试。',
+                code='remote_tls_timeout',
+                origin='remote',
+                stage='tls',
+                retryable=True,
+                downloaded_bytes=downloaded_bytes,
+            )
+        if stage == 'ttfb':
+            return ConnectionFailure(
+                '等待远端服务器响应超时，请稍后重试。',
+                code='remote_ttfb_timeout',
+                origin='remote',
+                stage='ttfb',
+                retryable=True,
+                downloaded_bytes=downloaded_bytes,
+            )
+        return ConnectionFailure(
+            '远端正文传输停滞超时，请稍后重试。',
+            code='remote_stall_timeout',
+            origin='remote',
+            stage='body',
+            retryable=True,
+            downloaded_bytes=downloaded_bytes,
+        )
+    if isinstance(exc, ssl.SSLEOFError):
+        return ConnectionFailure(
+            '远端加密连接意外中断，请稍后重试。',
+            code='remote_connection_drop',
+            origin='remote',
+            stage=stage,
+            retryable=True,
+            downloaded_bytes=downloaded_bytes,
+        )
+    if isinstance(exc, ssl.SSLError):
+        if stage == 'tls':
+            return ConnectionFailure(
+                '远端 TLS 握手或证书验证未通过。',
+                code='remote_tls_error',
+                origin='remote',
+                stage='tls',
+                retryable=False,
+                downloaded_bytes=downloaded_bytes,
+            )
+        return ConnectionFailure(
+            '远端加密连接中断，请稍后重试。',
+            code='remote_connection_drop',
+            origin='remote',
+            stage=stage,
+            retryable=True,
+            downloaded_bytes=downloaded_bytes,
+        )
+    if isinstance(exc, (
+        http.client.IncompleteRead,
+        http.client.RemoteDisconnected,
+        http.client.BadStatusLine,
+        ConnectionResetError,
+        BrokenPipeError,
+        ConnectionAbortedError,
+        EOFError,
+    )):
+        return ConnectionFailure(
+            '远端连接中断或传输不完整，请稍后重试。',
+            code='remote_connection_drop',
+            origin='remote',
+            stage=stage,
+            retryable=True,
+            downloaded_bytes=downloaded_bytes,
+        )
+    return ConnectionFailure(
+        '网页连接失败、超时或证书验证未通过，请稍后重试。',
+        code='remote_connection_drop',
+        origin='remote',
+        stage=stage,
+        retryable=True,
+        downloaded_bytes=downloaded_bytes,
+    )
+
+
+def _attach_web_error_fields(result, error):
+    result['error_kind'] = getattr(error, 'code', '') or ''
+    result['error_origin'] = getattr(error, 'origin', '') or ''
+    result['error_stage'] = getattr(error, 'stage', '') or ''
+    result['retryable'] = bool(getattr(error, 'retryable', False))
+    if getattr(error, 'http_status', None) is not None:
+        result['http_status'] = error.http_status
+    if getattr(error, 'declared_bytes', None) is not None:
+        result['declared_bytes'] = error.declared_bytes
+    if getattr(error, 'downloaded_bytes', 0):
+        result['downloaded_bytes'] = error.downloaded_bytes
+    if getattr(error, 'retry_after', None) is not None:
+        result['retry_after'] = error.retry_after
+    if getattr(error, 'content_type', ''):
+        result['content_type'] = error.content_type
+    if getattr(error, 'is_pdf_hint', None) is not None:
+        result['is_pdf_hint'] = bool(error.is_pdf_hint)
+
+
+def _usable_if_range_validator(etag, last_modified):
+    """Return `(validator, kind)` eligible for RFC 9110 `If-Range`, else `('', '')`.
+
+    Rejects weak ETags (`W/...` / `w/...`) and unquoted malformed ETags so Range
+    resume is never attempted without a strong entity validator or `Last-Modified`.
+    """
+    e = _sanitize_validator(etag)
+    if e and not e.lower().startswith('w/') and e.startswith('"') and e.endswith('"') and len(e) >= 2:
+        return e, 'etag'
+    lm = _sanitize_validator(last_modified)
+    if lm:
+        return lm, 'last_modified'
+    return '', ''
+
+
+def _http_status_error(status, headers, *, downloaded_bytes=0):
+    st = int(status)
+    retry_after = _parse_retry_after((headers or {}).get('retry-after'))
+    msg = '网页返回 HTTP %s，可能需要登录、已删除或暂时不可访问。' % st
+    if st in _HTTP_TIMEOUT_STATUSES:
+        return WebError(
+            msg,
+            code='remote_http_timeout',
+            origin='remote',
+            stage='http',
+            http_status=st,
+            retryable=True,
+            downloaded_bytes=downloaded_bytes,
+            retry_after=retry_after,
+        )
+    if st in _HTTP_5XX_STATUSES:
+        return WebError(
+            msg,
+            code='remote_http_5xx',
+            origin='remote',
+            stage='http',
+            http_status=st,
+            retryable=True,
+            downloaded_bytes=downloaded_bytes,
+            retry_after=retry_after,
+        )
+    return WebError(
+        msg,
+        code='remote_http_error',
+        origin='remote',
+        stage='http',
+        http_status=st,
+        retryable=False,
+        downloaded_bytes=downloaded_bytes,
+    )
 
 
 def timestamp():
@@ -231,10 +547,17 @@ def normalize_url(value, *, keep_fragment=False, https_only=False):
         raise WebError('网页链接格式无效。') from None
 
 
-def remaining(deadline):
+def remaining(deadline, *, stage='budget', downloaded_bytes=0):
     value = deadline - time.monotonic()
     if value <= 0:
-        raise WebError('网页读取超时，请稍后重试或换一个公开链接。')
+        raise WebError(
+            '网页读取超时，请稍后重试或换一个公开链接。',
+            code='local_budget_timeout',
+            origin='local',
+            stage=stage,
+            retryable=True,
+            downloaded_bytes=downloaded_bytes,
+        )
     return value
 
 
@@ -254,9 +577,29 @@ def trusted_public_dns(host, timeout):
         if cached and cached[0] > time.monotonic():
             return list(cached[1])
     endpoint = 'https://dns.google/resolve?' + urlencode({'name': host, 'type': 'A', 'edns_client_subnet': '0.0.0.0/0'})
-    reply = transport(endpoint, '8.8.8.8', timeout, 65536)
+    try:
+        reply = transport(endpoint, '8.8.8.8', timeout, 65536)
+    except WebError as exc:
+        if exc.retryable or exc.code in ASYNC_RETRYABLE_CODES:
+            raise WebError(
+                '公开域名解析超时，请稍后重试。',
+                code='local_dns_timeout',
+                origin='local',
+                stage='dns',
+                retryable=True,
+            ) from None
+        raise
     if reply['status'] != 200:
-        raise WebError('公开域名解析服务暂时不可用。')
+        st = int(reply['status'])
+        retryable_dns = st in _HTTP_TIMEOUT_STATUSES or st in _HTTP_5XX_STATUSES
+        raise WebError(
+            '公开域名解析服务暂时不可用。',
+            code='local_dns_timeout' if retryable_dns else 'remote_http_error',
+            origin='local' if retryable_dns else 'remote',
+            stage='dns',
+            http_status=st,
+            retryable=retryable_dns,
+        )
     try:
         data = json.loads(reply['body'])
         if data.get('Status') != 0 or data.get('TC'):
@@ -282,7 +625,13 @@ def resolve_public(host, port, timeout, *, allow_fake_ip_fallback=True):
     except ValueError:
         pass
     if not _DNS_SLOTS.acquire(blocking=False):
-        raise WebError('网络解析暂时繁忙，请稍后重试。')
+        raise WebError(
+            '网络解析暂时繁忙，请稍后重试。',
+            code='local_dns_timeout',
+            origin='local',
+            stage='dns',
+            retryable=True,
+        )
     result = queue.Queue(maxsize=1)
 
     def lookup():
@@ -297,7 +646,13 @@ def resolve_public(host, port, timeout, *, allow_fake_ip_fallback=True):
     try:
         records = result.get(timeout=timeout)
     except queue.Empty:
-        raise WebError('网页域名解析超时，请稍后重试。') from None
+        raise WebError(
+            '网页域名解析超时，请稍后重试。',
+            code='local_dns_timeout',
+            origin='local',
+            stage='dns',
+            retryable=True,
+        ) from None
     if not records:
         raise WebError('无法解析网页域名，请检查链接或稍后重试。')
     # Some user-configured VPNs return reserved benchmark addresses. Resolve the
@@ -306,7 +661,17 @@ def resolve_public(host, port, timeout, *, allow_fake_ip_fallback=True):
     fake_v4 = ipaddress.ip_network('198.18.0.0/15')
     fake_v6 = ipaddress.ip_network('2001:2::/48')
     if allow_fake_ip_fallback and all(value in (fake_v4 if value.version == 4 else fake_v6) for value in values):
-        return trusted_public_dns(host, remaining(deadline))
+        try:
+            dns_rem = remaining(deadline, stage='dns')
+        except WebError:
+            raise WebError(
+                '网页域名解析超时，请稍后重试。',
+                code='local_dns_timeout',
+                origin='local',
+                stage='dns',
+                retryable=True,
+            ) from None
+        return trusted_public_dns(host, dns_rem)
     # Reject mixed public/private answers rather than choosing the convenient one.
     addresses = {public_ip(record[4][0]) for record in records}
     return sorted(addresses, key=lambda value: (ipaddress.ip_address(value).version, value))[:4]
@@ -342,6 +707,34 @@ def open_socket(address, port, scheme, timeout, *, allow_proxy=True):
             result = tunnel.sock
             tunnel.sock = None
             return result
+        except (TimeoutError, socket.timeout):
+            raise ConnectionFailure(
+                '本机代理隧道连接超时，请稍后重试。',
+                code='local_proxy_timeout',
+                origin='local',
+                stage='proxy',
+                retryable=True,
+            ) from None
+        except (OSError, http.client.HTTPException) as exc:
+            m = re.search(r'Tunnel connection failed:\s*(\d{3})', str(exc))
+            if m:
+                st = int(m.group(1))
+                if st in (408, 502, 504, 522, 524):
+                    raise ConnectionFailure(
+                        f'代理隧道连接远端超时或失败（HTTP {st}），请稍后重试。',
+                        code='remote_connect_timeout',
+                        origin='remote',
+                        stage='connect',
+                        http_status=st,
+                        retryable=True,
+                    ) from None
+            raise ConnectionFailure(
+                '本机代理隧道超时或不可达，请稍后重试。',
+                code='local_proxy_timeout',
+                origin='local',
+                stage='proxy',
+                retryable=True,
+            ) from None
         finally:
             tunnel.close()
     return socket.create_connection((address, port), timeout=timeout)
@@ -1311,26 +1704,32 @@ def transport(url, address, timeout, max_bytes, *, extra_headers=None, allow_pro
     connection = http.client.HTTPConnection(host, port, timeout=min(timeout, 6))
     raw = None
     watchdog = None
+    watchdog_fired = threading.Event()
+    stage = 'connect'
+    raw_total = 0
     deadline = time.monotonic() + timeout
     try:
         # No further hostname resolution; the numeric address was already validated.
-        raw = open_socket(address, port, parsed.scheme, min(remaining(deadline), 6), allow_proxy=allow_proxy)
+        raw = open_socket(address, port, parsed.scheme, min(remaining(deadline, stage='connect'), 6), allow_proxy=allow_proxy)
         if parsed.scheme == 'https':
-            raw.settimeout(min(remaining(deadline), 6))
+            stage = 'tls'
+            raw.settimeout(min(remaining(deadline, stage='tls'), 6))
             context = ssl.create_default_context()
             context.set_alpn_protocols(['http/1.1'])
             raw = context.wrap_socket(raw, server_hostname=host)
         connection.sock = raw
 
         def interrupt():
+            watchdog_fired.set()
             try:
                 raw.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
 
-        watchdog = threading.Timer(remaining(deadline), interrupt)
+        watchdog = threading.Timer(remaining(deadline, stage='ttfb'), interrupt)
         watchdog.daemon = True
         watchdog.start()
+        stage = 'ttfb'
         path = parsed.path + (('?' + parsed.query) if parsed.query else '')
         accept_hdr = 'text/html,application/xhtml+xml,text/plain,application/rss+xml,application/atom+xml,application/xml,application/json;q=0.9'
         if pdf_max_bytes:
@@ -1350,26 +1749,48 @@ def transport(url, address, timeout, max_bytes, *, extra_headers=None, allow_pro
                         req_headers[hk] = clean_v
         connection.request('GET', path, headers=req_headers)
         response = connection.getresponse()
+        if watchdog_fired.is_set():
+            raise WebError(
+                '网页读取超出本地时间预算，已中止。',
+                code='local_budget_timeout',
+                origin='local',
+                stage='ttfb',
+                retryable=True,
+            )
         headers = {key.lower(): value for key, value in response.getheaders()}
         ce = headers.get('content-encoding', '').strip().lower()
         if ce not in {'', 'identity', 'gzip', 'deflate'}:
             raise WebError('网页返回了不支持的压缩格式，未读取正文。')
+        resp_ct = str(headers.get('content-type') or '')[:200]
         pdf_eligible = bool(
             pdf_max_bytes
             and pdf_max_bytes > max_bytes
-            and _is_pdf_header_eligible(url, headers.get('content-type', ''))
+            and _is_pdf_header_eligible(url, resp_ct)
         )
+        pdf_magic_verified = None
         active_limit = max_bytes
+        has_cl = 'content-length' in headers
         try:
             declared = int(headers.get('content-length', '0'))
         except ValueError:
             raise WebError('网页返回了无效的内容长度。') from None
         declared_cap = pdf_max_bytes if pdf_eligible else max_bytes
-        if declared < 0 or declared > declared_cap:
+        if declared < 0:
+            raise WebError('网页返回了无效的内容长度。')
+        if declared > declared_cap:
             limit_mib = max(1, declared_cap // (1024 * 1024))
-            raise WebError(f'网页内容超过{limit_mib} MiB读取上限，未读取正文。')
+            raise WebError(
+                f'网页内容超过{limit_mib} MiB读取上限，未读取正文。',
+                code='size_limit',
+                origin='policy',
+                stage='size',
+                retryable=False,
+                declared_bytes=declared,
+                content_type=resp_ct,
+                is_pdf_hint=(True if pdf_eligible else None),
+            )
+        stage = 'body'
         decoded = bytearray()
-        raw_total = 0
         head_buf = bytearray()
         decompressor = None
         if ce == 'gzip':
@@ -1379,13 +1800,41 @@ def transport(url, address, timeout, max_bytes, *, extra_headers=None, allow_pro
         while True:
             if response.isclosed():
                 break
-            remaining(deadline)
+            if watchdog_fired.is_set():
+                raise WebError(
+                    '网页读取超出本地时间预算，已中止。',
+                    code='local_budget_timeout',
+                    origin='local',
+                    stage='body',
+                    retryable=True,
+                    downloaded_bytes=raw_total,
+                )
+            remaining(deadline, stage='body', downloaded_bytes=raw_total)
             limit_mib = max(1, active_limit // (1024 * 1024))
             read_cap = min(65536, active_limit + 1 - raw_total)
             if read_cap <= 0:
-                raise WebError(f'网页内容超过{limit_mib} MiB读取上限，未读取正文。')
+                raise WebError(
+                    f'网页内容超过{limit_mib} MiB读取上限，未读取正文。',
+                    code='size_limit',
+                    origin='policy',
+                    stage='size',
+                    retryable=False,
+                    declared_bytes=(declared if has_cl else None),
+                    downloaded_bytes=raw_total,
+                    content_type=resp_ct,
+                    is_pdf_hint=(pdf_magic_verified if pdf_magic_verified is not None else (True if pdf_eligible else None)),
+                )
             chunk = response.read1(read_cap)
             if not chunk:
+                if watchdog_fired.is_set():
+                    raise WebError(
+                        '网页读取超出本地时间预算，已中止。',
+                        code='local_budget_timeout',
+                        origin='local',
+                        stage='body',
+                        retryable=True,
+                        downloaded_bytes=raw_total,
+                    )
                 break
             raw_total += len(chunk)
             pending = chunk
@@ -1408,18 +1857,61 @@ def transport(url, address, timeout, max_bytes, *, extra_headers=None, allow_pro
                     if len(head_buf) == 5:
                         pdf_eligible = False
                         if head_buf == b'%PDF-':
+                            pdf_magic_verified = True
                             active_limit = pdf_max_bytes
-                        elif declared > active_limit:
-                            raise WebError(f'网页内容超过{limit_mib} MiB读取上限，未读取正文。')
+                        else:
+                            pdf_magic_verified = False
+                            if declared > active_limit:
+                                raise WebError(
+                                    f'网页内容超过{limit_mib} MiB读取上限，未读取正文。',
+                                    code='size_limit',
+                                    origin='policy',
+                                    stage='size',
+                                    retryable=False,
+                                    declared_bytes=(declared if has_cl else None),
+                                    downloaded_bytes=raw_total,
+                                    content_type=resp_ct,
+                                    is_pdf_hint=False,
+                                )
                 if len(decoded) + len(out) > active_limit or raw_total > active_limit:
                     limit_mib = max(1, active_limit // (1024 * 1024))
-                    raise WebError(f'网页内容超过{limit_mib} MiB读取上限，未读取正文。')
+                    raise WebError(
+                        f'网页内容超过{limit_mib} MiB读取上限，未读取正文。',
+                        code='size_limit',
+                        origin='policy',
+                        stage='size',
+                        retryable=False,
+                        declared_bytes=(declared if has_cl else None),
+                        downloaded_bytes=raw_total,
+                        content_type=resp_ct,
+                        is_pdf_hint=(pdf_magic_verified if pdf_magic_verified is not None else (True if pdf_eligible else None)),
+                    )
                 decoded.extend(out)
+        if watchdog_fired.is_set():
+            raise WebError(
+                '网页读取超出本地时间预算，已中止。',
+                code='local_budget_timeout',
+                origin='local',
+                stage='body',
+                retryable=True,
+                downloaded_bytes=raw_total,
+            )
         if decompressor is not None and not decompressor.eof:
-            raise WebError('网页压缩内容不完整，未读取正文。')
+            raise WebError(
+                '网页压缩内容不完整，未读取正文。',
+                code='remote_connection_drop',
+                origin='remote',
+                stage='body',
+                retryable=True,
+                downloaded_bytes=raw_total,
+            )
         return {'status': response.status, 'headers': headers, 'body': bytes(decoded)}
-    except (OSError, http.client.HTTPException):
-        raise ConnectionFailure('网页连接失败、超时或证书验证未通过，请稍后重试。') from None
+    except WebError:
+        raise
+    except (OSError, http.client.HTTPException, EOFError) as exc:
+        raise _classify_transport_error(
+            exc, stage=stage, watchdog_fired=watchdog_fired, downloaded_bytes=raw_total,
+        ) from None
     finally:
         if watchdog:
             watchdog.cancel()
@@ -1823,10 +2315,26 @@ class WebAccess:
             if response is None:
                 raise WebError('网页连接未完成。')
             headers = {key.lower(): value for key, value in response['headers'].items()}
-            eff_max_bytes = MAX_PDF_BYTES if (allow_pdf and _is_pdf_response(current, headers, response['body'])) else max_bytes
+            is_verified_pdf = bool(allow_pdf and _is_pdf_response(current, headers, response['body']))
+            eff_max_bytes = MAX_PDF_BYTES if is_verified_pdf else max_bytes
             if len(response['body']) > eff_max_bytes:
                 limit_mib = max(1, eff_max_bytes // (1024 * 1024))
-                raise WebError(f'网页内容超过{limit_mib} MiB读取上限，未读取正文。')
+                cl_raw = headers.get('content-length', '')
+                try:
+                    decl = int(cl_raw) if str(cl_raw).strip().isdigit() else len(response['body'])
+                except ValueError:
+                    decl = len(response['body'])
+                raise WebError(
+                    f'网页内容超过{limit_mib} MiB读取上限，未读取正文。',
+                    code='size_limit',
+                    origin='policy',
+                    stage='size',
+                    retryable=False,
+                    declared_bytes=decl,
+                    downloaded_bytes=len(response['body']),
+                    content_type=str(headers.get('content-type') or '')[:200],
+                    is_pdf_hint=is_verified_pdf,
+                )
             if response['status'] in {301, 302, 303, 307, 308}:
                 location = headers.get('location')
                 redirect = urljoin(current, location) if location else ''
@@ -1850,7 +2358,7 @@ class WebAccess:
             if allow_304 and response['status'] == 304:
                 return current, headers, b'', 304
             if response['status'] != 200:
-                raise WebError('网页返回 HTTP %s，可能需要登录、已删除或暂时不可访问。' % response['status'])
+                raise _http_status_error(response['status'], headers)
             return (current, headers, response['body'], 200) if allow_304 else (current, headers, response['body'])
         raise WebError('网页跳转未完成。')
 
@@ -2090,6 +2598,23 @@ class WebAccess:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
         if parsed.get('status') != 'ready':
+            err_code = str(parsed.get('error_code') or '')
+            if err_code == 'local_parse_timeout':
+                raise WebError(
+                    parsed.get('message') or 'PDF 解析超过时间上限；原文件已保存，可换较小文件重试。',
+                    code='local_parse_timeout',
+                    origin='local',
+                    stage='parse',
+                    retryable=True,
+                )
+            if err_code == 'local_memory_limit':
+                raise WebError(
+                    parsed.get('message') or 'PDF 解析超过内存限制；原文件已保存。',
+                    code='local_memory_limit',
+                    origin='local',
+                    stage='parse',
+                    retryable=False,
+                )
             raise WebError(parsed.get('message') or '无法安全读取此公开 PDF 正文。')
         pages = [p for p in (parsed.get('pages') or []) if isinstance(p, dict)]
         marked_parts = []
@@ -2178,10 +2703,12 @@ class WebAccess:
 
             # 2) Exact arXiv /abs/{id} upgrade: try same-version HTML -> PDF -> labeled abstract
             arxiv_id = _parse_arxiv_abs_url(clean_url)
+            arxiv_pdf_fallback = None
             if arxiv_id:
                 budget = remaining(deadline)
                 upgrade_deadline = deadline - min(3.0, budget * 0.30)
                 html_url = f'https://arxiv.org/html/{arxiv_id}'
+                html_retryable_err = None
                 try:
                     h_final, h_headers, h_body = self._download(
                         html_url, min(upgrade_deadline, time.monotonic() + min(8.0, budget * 0.35)),
@@ -2204,11 +2731,14 @@ class WebAccess:
                         return result
                 except BlockedWebTarget:
                     raise
+                except WebError as h_err:
+                    if h_err.retryable or h_err.code in ASYNC_RETRYABLE_CODES:
+                        html_retryable_err = h_err
                 except Exception:
                     pass
 
+                pdf_url = f'https://arxiv.org/pdf/{arxiv_id}'
                 if upgrade_deadline > time.monotonic():
-                    pdf_url = f'https://arxiv.org/pdf/{arxiv_id}'
                     try:
                         p_final, p_headers, p_body = self._download(
                             pdf_url, upgrade_deadline,
@@ -2236,8 +2766,29 @@ class WebAccess:
                             return result
                     except BlockedWebTarget:
                         raise
+                    except WebError as pdf_err:
+                        if (pdf_err.retryable or pdf_err.code in ASYNC_RETRYABLE_CODES
+                                or (pdf_err.code == 'size_limit'
+                                    and (pdf_err.declared_bytes is None or pdf_err.declared_bytes <= ASYNC_MAX_PDF_BYTES))):
+                            arxiv_pdf_fallback = {
+                                'arxiv_pdf_url': pdf_url,
+                                'arxiv_pdf_error_kind': pdf_err.code or 'local_budget_timeout',
+                                'arxiv_pdf_error_origin': pdf_err.origin or 'local',
+                                'arxiv_pdf_error_stage': pdf_err.stage or 'body',
+                                'arxiv_pdf_retryable': True,
+                                'arxiv_pdf_declared_bytes': pdf_err.declared_bytes,
+                            }
                     except Exception:
                         pass
+                elif html_retryable_err is not None:
+                    arxiv_pdf_fallback = {
+                        'arxiv_pdf_url': pdf_url,
+                        'arxiv_pdf_error_kind': html_retryable_err.code or 'local_budget_timeout',
+                        'arxiv_pdf_error_origin': html_retryable_err.origin or 'local',
+                        'arxiv_pdf_error_stage': html_retryable_err.stage or 'budget',
+                        'arxiv_pdf_retryable': True,
+                        'arxiv_pdf_declared_bytes': None,
+                    }
 
             # 3) Standard bounded download (supports verified PDFs up to 16 MiB)
             final, headers, body = self._download(
@@ -2270,15 +2821,952 @@ class WebAccess:
             if arxiv_id:
                 result['source_kind'] = 'arxiv_abstract'
                 result['coverage_note'] = f'未能取得 arXiv {arxiv_id} HTML/PDF 全文，以下仅为摘要页内容（未假称读完全文）。'
+                if arxiv_pdf_fallback is not None:
+                    result.update(arxiv_pdf_fallback)
         except BlockedWebTarget as error:
             result.update(blocked=True, error=str(error))
+            _attach_web_error_fields(result, error)
         except WebError as error:
             result['error'] = str(error)
+            _attach_web_error_fields(result, error)
             if x_public.parse_x_status_url(url) is not None:
                 result['x_needs_auth'] = True
         except Exception:
             result['error'] = '网页读取未完成，请稍后重试；未生成虚构正文。'
         return result
+
+    def stream_download_to_file(
+        self,
+        url,
+        part_path,
+        *,
+        meta_path=None,
+        max_bytes=ASYNC_MAX_PDF_BYTES,
+        non_pdf_max_bytes=ASYNC_MAX_DOC_BYTES,
+        slice_timeout=90.0,
+        connect_timeout=15.0,
+        read_timeout=45.0,
+        reject_secret_query=True,
+        on_progress=None,
+        cancel_check=None,
+        require_pdf=False,
+    ):
+        """Stream a public URL directly to disk with per-hop SSRF validation and RFC 9110 Range resume."""
+        part_p = Path(part_path)
+        meta_p = Path(meta_path) if meta_path is not None else Path(str(part_p) + '.meta.json')
+        max_b = max(1024, int(max_bytes))
+        non_pdf_b = max(1024, min(int(non_pdf_max_bytes), max_b))
+        slice_s = max(0.2, float(slice_timeout))
+        conn_s = max(0.2, float(connect_timeout))
+        read_s = max(0.2, float(read_timeout))
+        nofollow = getattr(os, 'O_NOFOLLOW', 0)
+
+        def _check_cancel(dl_bytes=0):
+            if cancel_check is not None and cancel_check():
+                raise WebError(
+                    '下载任务已取消。',
+                    code='cancelled',
+                    origin='local',
+                    stage='cancelled',
+                    retryable=False,
+                    downloaded_bytes=dl_bytes,
+                )
+
+        def _unlink_quiet(p):
+            try:
+                os.unlink(str(p))
+            except OSError:
+                pass
+
+        def _load_meta():
+            if meta_p.is_symlink():
+                raise WebError('下载元数据文件不能是符号链接。', code='blocked', origin='policy', stage='policy')
+            try:
+                fd = os.open(str(meta_p), os.O_RDONLY | nofollow)
+            except FileNotFoundError:
+                return {}
+            except OSError:
+                return {}
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 16384:
+                    return {}
+                with os.fdopen(fd, 'rb') as fh:
+                    fd = -1
+                    doc = json.loads(fh.read().decode('utf-8'))
+                return doc if isinstance(doc, dict) else {}
+            except (ValueError, OSError, UnicodeError):
+                return {}
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        def _save_meta(doc):
+            if meta_p.is_symlink():
+                raise WebError('下载元数据文件不能是符号链接。', code='blocked', origin='policy', stage='policy')
+            safe_doc = {
+                'url_hash': str(doc.get('url_hash') or ''),
+                'final_url_hash': str(doc.get('final_url_hash') or ''),
+                'etag': _sanitize_validator(doc.get('etag', '')),
+                'last_modified': _sanitize_validator(doc.get('last_modified', '')),
+                'total_bytes': (int(doc['total_bytes']) if isinstance(doc.get('total_bytes'), int) and doc['total_bytes'] >= 0 else None),
+                'content_type': str(doc.get('content_type') or '')[:200],
+                'range_supported': bool(doc.get('range_supported', False)),
+            }
+            tmp_fd, tmp_name = tempfile.mkstemp(prefix='.dlmeta-', dir=str(meta_p.parent))
+            try:
+                os.fchmod(tmp_fd, 0o600)
+                with os.fdopen(tmp_fd, 'w', encoding='utf-8') as mfh:
+                    tmp_fd = -1
+                    json.dump(safe_doc, mfh, ensure_ascii=True)
+                    mfh.flush()
+                os.chmod(tmp_name, 0o600)
+                os.replace(tmp_name, str(meta_p))
+            finally:
+                if tmp_fd >= 0:
+                    try:
+                        os.close(tmp_fd)
+                    except OSError:
+                        pass
+                if os.path.exists(tmp_name):
+                    _unlink_quiet(tmp_name)
+
+        def _open_part(*, truncate=False):
+            if part_p.is_symlink():
+                raise WebError('下载临时文件不能是符号链接。', code='blocked', origin='policy', stage='policy')
+            flags = os.O_RDWR | os.O_CREAT | nofollow | (os.O_TRUNC if truncate else 0)
+            fd = os.open(str(part_p), flags, 0o600)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise WebError('下载临时路径不是普通文件。', code='blocked', origin='policy', stage='policy')
+                os.fchmod(fd, 0o600)
+                fh = os.fdopen(fd, 'r+b')
+                fd = -1
+                if not truncate:
+                    fh.seek(0, os.SEEK_END)
+                return fh
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        def _notify_progress(cur_sz, tot_sz):
+            if on_progress is not None:
+                try:
+                    on_progress(int(cur_sz), int(tot_sz) if tot_sz is not None else None)
+                except Exception:
+                    pass
+
+        if part_p.is_symlink() or meta_p.is_symlink():
+            raise WebError('下载路径不能包含符号链接。', code='blocked', origin='policy', stage='policy')
+
+        _check_cancel(0)
+        https_only = self.strict_tenant_egress
+        max_redirects = 0 if self.strict_tenant_egress else MAX_REDIRECTS
+        if is_blocked_public_url(url):
+            raise BlockedWebTarget('该外部链接属于受拦截域名，未访问。')
+        clean_url = validate_public_url(url, reject_secret_query=reject_secret_query, https_only=https_only)
+        url_hash = hashlib.sha256(clean_url.encode('utf-8')).hexdigest()
+
+        saved_meta = _load_meta()
+        offset = 0
+        saved_etag = ''
+        saved_lm = ''
+        saved_if_range = ''
+        saved_final_url_hash = ''
+        saved_total = None
+        saved_ct = ''
+        existing_head = bytearray()
+
+        if part_p.exists():
+            reset_part = False
+            try:
+                pfd = os.open(str(part_p), os.O_RDONLY | nofollow)
+                try:
+                    pst = os.fstat(pfd)
+                    if not stat.S_ISREG(pst.st_mode):
+                        raise WebError('下载临时路径不是普通文件。', code='blocked', origin='policy', stage='policy')
+                    cand_etag = _sanitize_validator(saved_meta.get('etag', ''))
+                    cand_lm = _sanitize_validator(saved_meta.get('last_modified', ''))
+                    if_range_val, _ = _usable_if_range_validator(cand_etag, cand_lm)
+                    if (pst.st_size > 0
+                            and saved_meta.get('url_hash') == url_hash
+                            and pst.st_size <= max_b
+                            and if_range_val):
+                        offset = int(pst.st_size)
+                        saved_etag = cand_etag
+                        saved_lm = cand_lm
+                        saved_if_range = if_range_val
+                        saved_final_url_hash = str(saved_meta.get('final_url_hash') or '')
+                        raw_tot = saved_meta.get('total_bytes')
+                        saved_total = int(raw_tot) if isinstance(raw_tot, int) and raw_tot > 0 else None
+                        saved_ct = str(saved_meta.get('content_type') or '')[:200]
+                        existing_head.extend(os.read(pfd, 5))
+                    else:
+                        reset_part = True
+                finally:
+                    os.close(pfd)
+            except WebError:
+                raise
+            except OSError:
+                offset = 0
+                reset_part = True
+            if reset_part:
+                # Never risk splicing bytes without a strong ETag or Last-Modified If-Range validator.
+                _unlink_quiet(part_p)
+                _unlink_quiet(meta_p)
+
+        deadline = time.monotonic() + slice_s
+        reset_attempted = False
+
+        while True:
+            current = clean_url
+            restart_from_zero = False
+            for hop in range(max_redirects + 1):
+                _check_cancel(offset)
+                parsed = urlsplit(current)
+                host = parsed.hostname
+                port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+                addresses = self.resolver(
+                    host, port,
+                    min(remaining(deadline, stage='dns', downloaded_bytes=offset), conn_s),
+                )
+                if isinstance(addresses, str):
+                    addresses = [addresses]
+                addresses = [public_ip(a) for a in addresses]
+                if not addresses:
+                    raise WebError('网页域名未解析到可用地址。', downloaded_bytes=offset)
+
+                redirect_target = None
+                last_conn_err = None
+                for address in addresses[:4]:
+                    _check_cancel(offset)
+                    connection = http.client.HTTPConnection(
+                        host, port,
+                        timeout=min(remaining(deadline, stage='connect', downloaded_bytes=offset), conn_s),
+                    )
+                    raw = None
+                    watchdog = None
+                    watchdog_fired = threading.Event()
+                    stage = 'connect'
+                    part_fh = None
+                    current_size = offset
+                    bytes_added = 0
+                    meta_dirty = False
+                    allow_resume_meta = True
+                    active_meta = None
+                    try:
+                        raw = open_socket(
+                            address, port, parsed.scheme,
+                            min(remaining(deadline, stage='connect', downloaded_bytes=offset), conn_s),
+                            allow_proxy=(not self.strict_tenant_egress),
+                        )
+                        if parsed.scheme == 'https':
+                            stage = 'tls'
+                            raw.settimeout(min(remaining(deadline, stage='tls', downloaded_bytes=offset), conn_s))
+                            ctx = ssl.create_default_context()
+                            ctx.set_alpn_protocols(['http/1.1'])
+                            raw = ctx.wrap_socket(raw, server_hostname=host)
+                        connection.sock = raw
+
+                        def _interrupt(sock_ref=raw, fired_ref=watchdog_fired):
+                            fired_ref.set()
+                            try:
+                                sock_ref.shutdown(socket.SHUT_RDWR)
+                            except OSError:
+                                pass
+
+                        watchdog = threading.Timer(
+                            remaining(deadline, stage='ttfb', downloaded_bytes=offset),
+                            _interrupt,
+                        )
+                        watchdog.daemon = True
+                        watchdog.start()
+                        stage = 'ttfb'
+                        raw.settimeout(min(remaining(deadline, stage='ttfb', downloaded_bytes=offset), read_s))
+
+                        path = parsed.path + (('?' + parsed.query) if parsed.query else '')
+                        req_headers = {
+                            'User-Agent': USER_AGENT,
+                            'Accept-Encoding': 'identity',
+                            'Accept': 'application/pdf,application/octet-stream;q=0.9,text/html,application/xhtml+xml,text/plain;q=0.8,*/*;q=0.5',
+                        }
+                        cur_url_hash = hashlib.sha256(current.encode('utf-8')).hexdigest()
+                        # Only attach Range/If-Range on the matching target URL so unchanged multi-hop
+                        # redirect chains preserve .part without leaking Range onto a changed target.
+                        target_matches = (not saved_final_url_hash) or (cur_url_hash == saved_final_url_hash)
+                        sent_range = bool(offset > 0 and saved_if_range and target_matches)
+                        if sent_range:
+                            req_headers['Range'] = f'bytes={offset}-'
+                            req_headers['If-Range'] = saved_if_range
+
+                        connection.request('GET', path, headers=req_headers)
+                        response = connection.getresponse()
+                        if watchdog_fired.is_set():
+                            raise WebError(
+                                '下载超出单次分片时间预算，已保留进度准备续传。',
+                                code='local_budget_timeout',
+                                origin='local',
+                                stage='ttfb',
+                                retryable=True,
+                                downloaded_bytes=offset,
+                            )
+
+                        headers = {k.lower(): v for k, v in response.getheaders()}
+                        status = int(response.status)
+                        final_url_hash = hashlib.sha256(current.encode('utf-8')).hexdigest()
+
+                        if status in {301, 302, 303, 307, 308}:
+                            location = headers.get('location')
+                            redirect = urljoin(current, location) if location else ''
+                            if redirect and is_blocked_public_url(redirect):
+                                raise BlockedWebTarget('网页跳转目标属于受拦截域名，未继续访问。')
+                            if hop >= max_redirects or not location:
+                                raise WebError(
+                                    '租户模式禁止跟随 HTTP 重定向。' if self.strict_tenant_egress else '网页跳转次数过多或目标无效，未继续读取。',
+                                    code='remote_http_error',
+                                    origin='policy' if self.strict_tenant_egress else 'remote',
+                                    stage='http',
+                                    http_status=status,
+                                    retryable=False,
+                                    downloaded_bytes=offset,
+                                )
+                            redirect_target = validate_public_url(
+                                redirect,
+                                reject_secret_query=reject_secret_query,
+                                https_only=https_only,
+                            )
+                            break
+
+                        if status == 416 and sent_range:
+                            cr_raw = headers.get('content-range', '').strip()
+                            m_unsat = _CONTENT_RANGE_UNSAT_RE.match(cr_raw)
+                            resp_416_etag = _sanitize_validator(headers.get('etag', ''))
+                            resp_416_lm = _sanitize_validator(headers.get('last-modified', ''))
+                            url_matches_416 = (not saved_final_url_hash or final_url_hash == saved_final_url_hash)
+                            val_matches_416 = (
+                                not (saved_etag and resp_416_etag and resp_416_etag != saved_etag)
+                                and not (not saved_etag and saved_lm and resp_416_lm and resp_416_lm != saved_lm)
+                            )
+                            if (url_matches_416 and val_matches_416 and m_unsat
+                                    and int(m_unsat.group(1)) == offset and 0 < offset <= max_b):
+                                is_pdf = bytes(existing_head[:5]) == b'%PDF-'
+                                if require_pdf and not is_pdf:
+                                    _unlink_quiet(part_p)
+                                    _unlink_quiet(meta_p)
+                                    raise WebError(
+                                        '目标链接内容不是有效的 PDF 文档。',
+                                        code='not_pdf',
+                                        origin='policy',
+                                        stage='content',
+                                        retryable=False,
+                                    )
+                                if not is_pdf and offset > non_pdf_b:
+                                    _unlink_quiet(part_p)
+                                    _unlink_quiet(meta_p)
+                                    limit_mib = max(1, non_pdf_b // (1024 * 1024))
+                                    raise WebError(
+                                        f'非 PDF 内容超过{limit_mib} MiB下载上限。',
+                                        code='size_limit',
+                                        origin='policy',
+                                        stage='size',
+                                        retryable=False,
+                                        declared_bytes=offset,
+                                    )
+                                _save_meta({
+                                    'url_hash': url_hash,
+                                    'final_url_hash': final_url_hash,
+                                    'etag': saved_etag,
+                                    'last_modified': saved_lm,
+                                    'total_bytes': offset,
+                                    'content_type': saved_ct or headers.get('content-type', ''),
+                                    'range_supported': True,
+                                })
+                                return {
+                                    'final_url': current,
+                                    'content_type': saved_ct or headers.get('content-type', ''),
+                                    'size': offset,
+                                    'total_bytes': offset,
+                                    'is_pdf': is_pdf,
+                                    'resumed': True,
+                                    'range_supported': True,
+                                    'etag': saved_etag,
+                                    'last_modified': saved_lm,
+                                    'bytes_added': 0,
+                                }
+                            _unlink_quiet(part_p)
+                            _unlink_quiet(meta_p)
+                            raise WebError(
+                                '远端返回 HTTP 416，已重置本地分片等待重新下载。',
+                                code='remote_connection_drop',
+                                origin='remote',
+                                stage='http',
+                                http_status=416,
+                                retryable=True,
+                                downloaded_bytes=0,
+                            )
+
+                        ce = headers.get('content-encoding', '').strip().lower()
+                        resp_etag = _sanitize_validator(headers.get('etag', ''))
+                        resp_lm = _sanitize_validator(headers.get('last-modified', ''))
+                        ct = str(headers.get('content-type') or '')[:200]
+
+                        if status == 206:
+                            if not sent_range:
+                                raise WebError(
+                                    '远端在未请求分片时返回 HTTP 206。',
+                                    code='remote_connection_drop',
+                                    origin='remote',
+                                    stage='http',
+                                    http_status=206,
+                                    retryable=True,
+                                    downloaded_bytes=offset,
+                                )
+                            if ce not in {'', 'identity'}:
+                                _unlink_quiet(part_p)
+                                _unlink_quiet(meta_p)
+                                if not reset_attempted:
+                                    reset_attempted = True
+                                    offset = 0
+                                    saved_etag = saved_lm = saved_if_range = saved_final_url_hash = saved_ct = ''
+                                    saved_total = None
+                                    existing_head.clear()
+                                    restart_from_zero = True
+                                    break
+                                raise WebError(
+                                    '远端 206 分片响应含不支持的压缩编码。',
+                                    code='remote_connection_drop',
+                                    origin='remote',
+                                    stage='http',
+                                    http_status=206,
+                                    retryable=True,
+                                    downloaded_bytes=0,
+                                )
+                            cr_raw = headers.get('content-range', '').strip()
+                            m_cr = _CONTENT_RANGE_RE.match(cr_raw)
+                            conflict = m_cr is None
+                            cr_start = cr_end = 0
+                            cr_total = None
+                            if not conflict:
+                                cr_start = int(m_cr.group(1))
+                                cr_end = int(m_cr.group(2))
+                                cr_total = int(m_cr.group(3)) if m_cr.group(3) != '*' else None
+                                if saved_final_url_hash and final_url_hash != saved_final_url_hash:
+                                    conflict = True
+                                elif cr_start != offset or cr_end < cr_start:
+                                    conflict = True
+                                elif cr_total is not None and cr_end >= cr_total:
+                                    conflict = True
+                                elif saved_total is not None and cr_total is not None and cr_total != saved_total:
+                                    conflict = True
+                                elif saved_etag and resp_etag and resp_etag != saved_etag:
+                                    conflict = True
+                                elif _usable_if_range_validator(saved_etag, '')[1] != 'etag' and saved_lm and resp_lm and resp_lm != saved_lm:
+                                    conflict = True
+                            if not conflict and 'content-length' in headers:
+                                try:
+                                    part_cl = int(headers['content-length'])
+                                except ValueError:
+                                    conflict = True
+                                else:
+                                    if part_cl != (cr_end - cr_start + 1):
+                                        conflict = True
+                            if conflict:
+                                _unlink_quiet(part_p)
+                                _unlink_quiet(meta_p)
+                                if not reset_attempted:
+                                    reset_attempted = True
+                                    offset = 0
+                                    saved_etag = saved_lm = saved_if_range = saved_final_url_hash = saved_ct = ''
+                                    saved_total = None
+                                    existing_head.clear()
+                                    restart_from_zero = True
+                                    break
+                                raise WebError(
+                                    '远端分片校验不一致，已重置缓存等待重试。',
+                                    code='remote_connection_drop',
+                                    origin='remote',
+                                    stage='http',
+                                    http_status=206,
+                                    retryable=True,
+                                    downloaded_bytes=0,
+                                )
+                            if cr_total is not None and cr_total > max_b:
+                                _unlink_quiet(part_p)
+                                _unlink_quiet(meta_p)
+                                limit_mib = max(1, max_b // (1024 * 1024))
+                                raise WebError(
+                                    f'网页内容超过{limit_mib} MiB下载上限，未继续下载。',
+                                    code='size_limit',
+                                    origin='policy',
+                                    stage='size',
+                                    retryable=False,
+                                    declared_bytes=cr_total,
+                                )
+                            resumed = True
+                            range_supported = True
+                            expected_part_len = cr_end - cr_start + 1
+                            cr_total_explicit = cr_total
+                            total_known = cr_total if cr_total is not None else saved_total
+                            eff_etag = resp_etag or saved_etag
+                            eff_lm = resp_lm or saved_lm
+                            eff_ct = ct or saved_ct
+                            head_buf = bytearray(existing_head[:5])
+                            decompressor = None
+                            allow_resume_meta = True
+                            part_fh = _open_part(truncate=False)
+                            current_size = part_fh.tell()
+                            if current_size != offset:
+                                part_fh.close()
+                                part_fh = None
+                                _unlink_quiet(part_p)
+                                _unlink_quiet(meta_p)
+                                raise WebError(
+                                    '本地分片长度发生变化，已重置等待重试。',
+                                    code='remote_connection_drop',
+                                    origin='remote',
+                                    stage='body',
+                                    retryable=True,
+                                    downloaded_bytes=0,
+                                )
+                        elif status == 200:
+                            if ce not in {'', 'identity', 'gzip', 'deflate'}:
+                                raise WebError('网页返回了不支持的压缩格式，未读取正文。')
+                            declared = None
+                            if 'content-length' in headers:
+                                try:
+                                    declared = int(headers['content-length'])
+                                except ValueError:
+                                    raise WebError('网页返回了无效的内容长度。') from None
+                                if declared < 0:
+                                    raise WebError('网页返回了无效的内容长度。')
+                                if declared > max_b:
+                                    _unlink_quiet(part_p)
+                                    _unlink_quiet(meta_p)
+                                    limit_mib = max(1, max_b // (1024 * 1024))
+                                    raise WebError(
+                                        f'网页内容超过{limit_mib} MiB下载上限，未继续下载。',
+                                        code='size_limit',
+                                        origin='policy',
+                                        stage='size',
+                                        retryable=False,
+                                        declared_bytes=declared,
+                                    )
+                            resumed = False
+                            range_supported = 'bytes' in headers.get('accept-ranges', '').lower()
+                            expected_part_len = declared if ce in {'', 'identity'} else None
+                            total_known = declared if ce in {'', 'identity'} else None
+                            eff_etag = resp_etag
+                            eff_lm = resp_lm
+                            eff_ct = ct
+                            head_buf = bytearray()
+                            if ce == 'gzip':
+                                decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                                allow_resume_meta = False
+                            elif ce == 'deflate':
+                                decompressor = zlib.decompressobj()
+                                allow_resume_meta = False
+                            else:
+                                decompressor = None
+                                allow_resume_meta = True
+                            part_fh = _open_part(truncate=True)
+                            current_size = 0
+                            offset = 0
+                            existing_head.clear()
+                            if not allow_resume_meta:
+                                _unlink_quiet(meta_p)
+                        else:
+                            raise _http_status_error(status, headers, downloaded_bytes=offset)
+
+                        active_limit = max_b
+                        magic_checked = False
+                        if len(head_buf) == 5:
+                            magic_checked = True
+                            is_pdf_so_far = bytes(head_buf) == b'%PDF-'
+                            if not is_pdf_so_far:
+                                if require_pdf:
+                                    part_fh.close()
+                                    part_fh = None
+                                    _unlink_quiet(part_p)
+                                    _unlink_quiet(meta_p)
+                                    raise WebError(
+                                        '目标链接内容不是有效的 PDF 文档。',
+                                        code='not_pdf',
+                                        origin='policy',
+                                        stage='content',
+                                        retryable=False,
+                                    )
+                                active_limit = non_pdf_b
+                                if current_size > active_limit or (total_known is not None and total_known > active_limit):
+                                    part_fh.close()
+                                    part_fh = None
+                                    _unlink_quiet(part_p)
+                                    _unlink_quiet(meta_p)
+                                    limit_mib = max(1, active_limit // (1024 * 1024))
+                                    raise WebError(
+                                        f'非 PDF 内容超过{limit_mib} MiB下载上限。',
+                                        code='size_limit',
+                                        origin='policy',
+                                        stage='size',
+                                        retryable=False,
+                                        declared_bytes=total_known,
+                                    )
+
+                        active_meta = {
+                            'url_hash': url_hash,
+                            'final_url_hash': final_url_hash,
+                            'etag': eff_etag,
+                            'last_modified': eff_lm,
+                            'total_bytes': total_known,
+                            'content_type': eff_ct,
+                            'range_supported': range_supported,
+                        }
+                        if allow_resume_meta:
+                            _save_meta(active_meta)
+
+                        stage = 'body'
+                        raw_read_total = 0
+                        last_meta_save_bytes = current_size
+                        last_meta_save_at = time.monotonic()
+                        last_progress_bytes = current_size
+
+                        while True:
+                            _check_cancel(current_size)
+                            if response.isclosed():
+                                break
+                            if watchdog_fired.is_set():
+                                raise WebError(
+                                    '下载超出单次分片时间预算，已保留进度准备续传。',
+                                    code='local_budget_timeout',
+                                    origin='local',
+                                    stage='body',
+                                    retryable=True,
+                                    downloaded_bytes=current_size,
+                                )
+                            rem_s = remaining(deadline, stage='body', downloaded_bytes=current_size)
+                            raw.settimeout(min(rem_s, read_s))
+                            read_cap = min(65536, active_limit + 1 - (raw_read_total if decompressor is not None else current_size))
+                            if read_cap <= 0:
+                                allow_resume_meta = False
+                                part_fh.close()
+                                part_fh = None
+                                _unlink_quiet(part_p)
+                                _unlink_quiet(meta_p)
+                                limit_mib = max(1, active_limit // (1024 * 1024))
+                                raise WebError(
+                                    f'网页内容超过{limit_mib} MiB下载上限，未继续下载。',
+                                    code='size_limit',
+                                    origin='policy',
+                                    stage='size',
+                                    retryable=False,
+                                    declared_bytes=total_known,
+                                    downloaded_bytes=current_size,
+                                )
+                            chunk = response.read1(read_cap)
+                            if not chunk:
+                                if watchdog_fired.is_set():
+                                    raise WebError(
+                                        '下载超出单次分片时间预算，已保留进度准备续传。',
+                                        code='local_budget_timeout',
+                                        origin='local',
+                                        stage='body',
+                                        retryable=True,
+                                        downloaded_bytes=current_size,
+                                    )
+                                break
+                            raw_read_total += len(chunk)
+                            pending = chunk
+                            while pending:
+                                if decompressor is None:
+                                    out = pending
+                                    pending = b''
+                                else:
+                                    budget = (5 - len(head_buf)) if not magic_checked else (active_limit + 1 - current_size)
+                                    try:
+                                        out = decompressor.decompress(pending, max(1, budget))
+                                    except zlib.error:
+                                        allow_resume_meta = False
+                                        raise WebError('网页压缩内容损坏，未完成下载。') from None
+                                    pending = decompressor.unconsumed_tail
+                                    if decompressor.unused_data:
+                                        allow_resume_meta = False
+                                        raise WebError('网页压缩内容包含未支持的附加数据。')
+                                if not magic_checked and out:
+                                    need = 5 - len(head_buf)
+                                    head_buf.extend(out[:need])
+                                    if len(head_buf) == 5:
+                                        magic_checked = True
+                                        if bytes(head_buf) != b'%PDF-':
+                                            if require_pdf:
+                                                allow_resume_meta = False
+                                                part_fh.close()
+                                                part_fh = None
+                                                _unlink_quiet(part_p)
+                                                _unlink_quiet(meta_p)
+                                                raise WebError(
+                                                    '目标链接内容不是有效的 PDF 文档。',
+                                                    code='not_pdf',
+                                                    origin='policy',
+                                                    stage='content',
+                                                    retryable=False,
+                                                )
+                                            active_limit = non_pdf_b
+                                            if total_known is not None and total_known > active_limit:
+                                                allow_resume_meta = False
+                                                part_fh.close()
+                                                part_fh = None
+                                                _unlink_quiet(part_p)
+                                                _unlink_quiet(meta_p)
+                                                limit_mib = max(1, active_limit // (1024 * 1024))
+                                                raise WebError(
+                                                    f'非 PDF 内容超过{limit_mib} MiB下载上限。',
+                                                    code='size_limit',
+                                                    origin='policy',
+                                                    stage='size',
+                                                    retryable=False,
+                                                    declared_bytes=total_known,
+                                                )
+                                if (current_size + len(out) > active_limit) or (decompressor is not None and raw_read_total > active_limit):
+                                    allow_resume_meta = False
+                                    part_fh.close()
+                                    part_fh = None
+                                    _unlink_quiet(part_p)
+                                    _unlink_quiet(meta_p)
+                                    limit_mib = max(1, active_limit // (1024 * 1024))
+                                    raise WebError(
+                                        f'网页内容超过{limit_mib} MiB下载上限，未继续下载。',
+                                        code='size_limit',
+                                        origin='policy',
+                                        stage='size',
+                                        retryable=False,
+                                        declared_bytes=total_known,
+                                        downloaded_bytes=current_size,
+                                    )
+                                if out:
+                                    if expected_part_len is not None and bytes_added + len(out) > expected_part_len:
+                                        allow_resume_meta = False
+                                        part_fh.close()
+                                        part_fh = None
+                                        _unlink_quiet(part_p)
+                                        _unlink_quiet(meta_p)
+                                        raise WebError(
+                                            '远端分片正文长度超出声明范围，已重置本地缓存准备重试。',
+                                            code='remote_connection_drop',
+                                            origin='remote',
+                                            stage='body',
+                                            http_status=status,
+                                            retryable=True,
+                                            downloaded_bytes=0,
+                                        )
+                                    part_fh.write(out)
+                                    current_size += len(out)
+                                    bytes_added += len(out)
+                                    meta_dirty = True
+                            now_tick = time.monotonic()
+                            if allow_resume_meta and meta_dirty and (
+                                current_size - last_meta_save_bytes >= 512 * 1024
+                                or now_tick - last_meta_save_at >= 2.0
+                            ):
+                                part_fh.flush()
+                                _save_meta(active_meta)
+                                meta_dirty = False
+                                last_meta_save_bytes = current_size
+                                last_meta_save_at = now_tick
+                            if current_size - last_progress_bytes >= 256 * 1024:
+                                _notify_progress(current_size, total_known)
+                                last_progress_bytes = current_size
+
+                        if watchdog_fired.is_set():
+                            raise WebError(
+                                '下载超出单次分片时间预算，已保留进度准备续传。',
+                                code='local_budget_timeout',
+                                origin='local',
+                                stage='body',
+                                retryable=True,
+                                downloaded_bytes=current_size,
+                            )
+                        if decompressor is not None and not decompressor.eof:
+                            allow_resume_meta = False
+                            part_fh.close()
+                            part_fh = None
+                            _unlink_quiet(part_p)
+                            _unlink_quiet(meta_p)
+                            raise WebError(
+                                '网页压缩内容不完整，未完成下载。',
+                                code='remote_connection_drop',
+                                origin='remote',
+                                stage='body',
+                                retryable=True,
+                                downloaded_bytes=0,
+                            )
+                        if expected_part_len is not None and bytes_added != expected_part_len:
+                            if bytes_added > expected_part_len:
+                                allow_resume_meta = False
+                                part_fh.close()
+                                part_fh = None
+                                _unlink_quiet(part_p)
+                                _unlink_quiet(meta_p)
+                                raise WebError(
+                                    '远端分片正文长度超出声明范围，已重置本地缓存准备重试。',
+                                    code='remote_connection_drop',
+                                    origin='remote',
+                                    stage='body',
+                                    http_status=status,
+                                    retryable=True,
+                                    downloaded_bytes=0,
+                                )
+                            raise WebError(
+                                '远端连接提前结束，已保留进度准备续传。',
+                                code='remote_connection_drop',
+                                origin='remote',
+                                stage='body',
+                                retryable=True,
+                                downloaded_bytes=current_size,
+                            )
+                        if status == 206:
+                            if cr_total_explicit is None:
+                                raise WebError(
+                                    '远端 206 分片未声明总大小，已保留进度继续续传以确认文件末尾。',
+                                    code='remote_connection_drop',
+                                    origin='remote',
+                                    stage='body',
+                                    http_status=206,
+                                    retryable=True,
+                                    downloaded_bytes=current_size,
+                                )
+                            if current_size < total_known:
+                                raise WebError(
+                                    '远端返回部分分片，已保留进度继续续传。',
+                                    code='remote_connection_drop',
+                                    origin='remote',
+                                    stage='body',
+                                    http_status=206,
+                                    retryable=True,
+                                    downloaded_bytes=current_size,
+                                )
+                            if current_size > total_known:
+                                allow_resume_meta = False
+                                part_fh.close()
+                                part_fh = None
+                                _unlink_quiet(part_p)
+                                _unlink_quiet(meta_p)
+                                raise WebError(
+                                    '远端 206 累计字节超过声明总大小，已重置本地缓存准备重试。',
+                                    code='remote_connection_drop',
+                                    origin='remote',
+                                    stage='body',
+                                    http_status=206,
+                                    retryable=True,
+                                    downloaded_bytes=0,
+                                )
+                        is_pdf_final = bytes(head_buf[:5]) == b'%PDF-'
+                        if require_pdf and not is_pdf_final:
+                            allow_resume_meta = False
+                            part_fh.close()
+                            part_fh = None
+                            _unlink_quiet(part_p)
+                            _unlink_quiet(meta_p)
+                            raise WebError(
+                                '目标链接内容不是有效的 PDF 文档。',
+                                code='not_pdf',
+                                origin='policy',
+                                stage='content',
+                                retryable=False,
+                            )
+                        if not is_pdf_final and current_size > non_pdf_b:
+                            allow_resume_meta = False
+                            part_fh.close()
+                            part_fh = None
+                            _unlink_quiet(part_p)
+                            _unlink_quiet(meta_p)
+                            limit_mib = max(1, non_pdf_b // (1024 * 1024))
+                            raise WebError(
+                                f'非 PDF 内容超过{limit_mib} MiB下载上限。',
+                                code='size_limit',
+                                origin='policy',
+                                stage='size',
+                                retryable=False,
+                                declared_bytes=current_size,
+                            )
+                        part_fh.flush()
+                        os.fsync(part_fh.fileno())
+                        active_meta['total_bytes'] = current_size
+                        if allow_resume_meta:
+                            _save_meta(active_meta)
+                        meta_dirty = False
+                        _notify_progress(current_size, current_size)
+                        return {
+                            'final_url': current,
+                            'content_type': eff_ct,
+                            'size': current_size,
+                            'total_bytes': current_size,
+                            'is_pdf': is_pdf_final,
+                            'resumed': resumed,
+                            'range_supported': range_supported,
+                            'etag': eff_etag,
+                            'last_modified': eff_lm,
+                            'bytes_added': bytes_added,
+                        }
+                    except ConnectionFailure as exc:
+                        last_conn_err = exc
+                        if stage in ('body', 'ttfb') and bytes_added > 0:
+                            raise
+                        if exc.code == 'local_budget_timeout' or address == addresses[:4][-1]:
+                            raise
+                    except WebError:
+                        raise
+                    except (OSError, http.client.HTTPException, EOFError) as exc:
+                        classified = _classify_transport_error(
+                            exc,
+                            stage=stage,
+                            watchdog_fired=watchdog_fired,
+                            downloaded_bytes=current_size,
+                        )
+                        last_conn_err = classified
+                        if bytes_added > 0 or classified.code == 'local_budget_timeout' or address == addresses[:4][-1]:
+                            raise classified from None
+                    finally:
+                        if watchdog is not None:
+                            watchdog.cancel()
+                        if part_fh is not None:
+                            try:
+                                part_fh.flush()
+                                if allow_resume_meta and meta_dirty and active_meta is not None:
+                                    _save_meta(active_meta)
+                            except OSError:
+                                pass
+                            try:
+                                part_fh.close()
+                            except OSError:
+                                pass
+                        if not allow_resume_meta and part_p.exists() and meta_dirty:
+                            _unlink_quiet(part_p)
+                            _unlink_quiet(meta_p)
+                        connection.close()
+                        if raw is not None:
+                            try:
+                                raw.close()
+                            except OSError:
+                                pass
+
+                if restart_from_zero:
+                    break
+                if redirect_target is not None:
+                    current = redirect_target
+                    continue
+                if last_conn_err is not None:
+                    raise last_conn_err
+                raise WebError('网页连接未完成。', downloaded_bytes=offset)
+
+            if restart_from_zero:
+                continue
+            raise WebError('网页跳转未完成。', downloaded_bytes=offset)
 
     def _unwrap_search_url(self, raw_url, *, provider):
         """Unwrap search-engine redirect wrappers ONLY on known search-provider wrapper hosts."""

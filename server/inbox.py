@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,12 @@ def max_file_bytes_for(filename, content_type=''):
 
 def sample_pdf_pages_for_budget(meta, pages, budget):
     """Build a page-marked text slice covering head + middle + tail pages within char budget."""
+    text, coverage, truncated, _ = sample_pdf_pages_with_selection(meta, pages, budget)
+    return text, coverage, truncated
+
+
+def sample_pdf_pages_with_selection(meta, pages, budget):
+    """Also return page numbers represented in a sample, or None when all page text fits."""
     nonempty = [p for p in (pages or []) if str(p.get('text') or '').strip()]
     total_pages = int((meta or {}).get('total_pages') or len(pages or []))
     pages_parsed = int((meta or {}).get('pages_parsed') or len(pages or []))
@@ -69,7 +76,7 @@ def sample_pdf_pages_for_budget(meta, pages, budget):
             cov += f'；后续第 {pages_parsed + 1}–{total_pages} 页未解析'
         if total_pages >= 2 and sparse_pages >= max(1, int(pages_parsed * 0.6)):
             cov += f'；其中 {sparse_pages} 页文字稀疏，可能含扫描件/图片需 OCR 补充'
-        return joined, cov + limit_note, (pages_parsed < total_pages or char_limited)
+        return joined, cov + limit_note, (pages_parsed < total_pages or char_limited), None
 
     # Sample head (~45%), middle (~25%), tail (~30%) so later sections and conclusions are included.
     n = len(nonempty)
@@ -105,10 +112,14 @@ def sample_pdf_pages_for_budget(meta, pages, budget):
     tail_taken = _take(range(n - 1, -1, -1), tail_budget)
 
     chosen = sorted(head_taken + mid_taken + tail_taken, key=lambda row: row[0])
-    sampled_pages = [row[1] for row in chosen]
-    text = '\n\n'.join(row[2] for row in chosen)
-    if len(text) > budget:
-        text = text[:budget]
+    text = '\n\n'.join(row[2] for row in chosen)[:budget]
+    sampled_pages = []
+    offset = 0
+    for _, page, block in chosen:
+        if offset + len(f'[第 {page} 页]\n') >= len(text):
+            break
+        sampled_pages.append(page)
+        offset += len(block) + 2
     page_desc = ', '.join(str(p) for p in sampled_pages[:12]) + ('…' if len(sampled_pages) > 12 else '')
     cov = (
         f'文档共 {total_pages} 页（已解析第 1–{pages_parsed} 页，有字 {nonempty_count} 页），'
@@ -116,7 +127,7 @@ def sample_pdf_pages_for_budget(meta, pages, budget):
     )
     if total_pages >= 2 and sparse_pages >= max(1, int(pages_parsed * 0.6)):
         cov += f'；其中 {sparse_pages} 页文字稀疏，可能含扫描件/图片需 OCR 补充'
-    return text, cov + limit_note, True
+    return text, cov + limit_note, True, sampled_pages
 
 
 def extraction_feedback(text, status, message, filename):
@@ -785,6 +796,269 @@ class Inbox:
             finally:
                 if os.path.exists(temporary):
                     os.unlink(temporary)
+
+    def import_file_from_path(
+        self,
+        src_path,
+        *,
+        request_id,
+        title='',
+        filename='document.pdf',
+        source='web_download',
+        content_type='application/pdf',
+        max_bytes=None,
+        pdf_timeout=None,
+        pdf_cpu_limit=None,
+        isolated_public=True,
+    ):
+        """Stream a verified local regular file into inbox without loading full PDF bytes into RAM."""
+        from . import pdf_worker as pw
+        from . import web_access
+        from .store import now_iso, string, uid
+
+        src = Path(src_path)
+        if src.is_symlink():
+            raise ValueError('待导入文件不能是符号链接')
+        req_id = string(request_id, 'request_id', 400)
+        src_label = string(source or 'web_download', 'source', 60)
+        clean_name = string(filename or 'document.pdf', 'filename', 255).replace('\\', '/').split('/')[-1]
+        clean_name = ''.join(c for c in clean_name if ord(c) >= 32).strip() or 'document.pdf'
+        clean_ct = string(content_type or 'application/octet-stream', 'content_type', 200)
+        clean_title = string((title or clean_name)[:160], 'title', 160)
+        tenant_mode = getattr(self.app, 'tenant_mode', False)
+
+        nofollow = getattr(os, 'O_NOFOLLOW', 0)
+        try:
+            src_fd = os.open(str(src), os.O_RDONLY | nofollow)
+        except OSError as exc:
+            raise ValueError('待导入文件不存在或无法安全打开') from exc
+        try:
+            st = os.fstat(src_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError('待导入路径不是普通文件')
+            hasher = hashlib.sha256()
+            head = bytearray()
+            size = 0
+            hard_cap = max(MAX_PDF_FILE, int(max_bytes)) if max_bytes is not None else MAX_PDF_FILE
+            while True:
+                chunk = os.read(src_fd, 65536)
+                if not chunk:
+                    break
+                if len(head) < 16:
+                    head.extend(chunk[:16 - len(head)])
+                size += len(chunk)
+                if size > hard_cap:
+                    limit_mib = max(1, hard_cap // (1024 * 1024))
+                    raise OverflowError(f'文件不能超过{limit_mib} MiB')
+                hasher.update(chunk)
+            if size <= 0:
+                raise ValueError('待导入文件为空')
+            is_pdf = bytes(head[:5]) == b'%PDF-'
+            if is_pdf:
+                eff_max = int(max_bytes) if max_bytes is not None else MAX_PDF_FILE
+            else:
+                eff_max = min(int(max_bytes), MAX_FILE) if max_bytes is not None else MAX_FILE
+            if size > eff_max:
+                limit_mib = max(1, eff_max // (1024 * 1024))
+                raise OverflowError(
+                    f'文件不能超过{limit_mib} MiB' if is_pdf else f'非 PDF 文件不能超过{limit_mib} MiB'
+                )
+            digest_hex = hasher.hexdigest()
+            mime = clean_ct.split(';', 1)[0].strip().lower()
+            suffix = Path(clean_name).suffix.lower()
+            is_html_auto_title = bool(
+                not is_pdf
+                and clean_title == clean_name
+                and (mime in {'text/html', 'application/xhtml+xml'} or suffix in {'.html', '.htm'})
+            )
+
+            def _compute_fp(entry_title):
+                return hashlib.sha256(
+                    json.dumps(
+                        [src_label, entry_title, clean_name, clean_ct, digest_hex],
+                        ensure_ascii=False,
+                    ).encode('utf-8')
+                ).hexdigest()
+
+            def _matches_existing_fp(old_row, cur_title):
+                if old_row['fingerprint'] == _compute_fp(cur_title):
+                    return True
+                if is_html_auto_title:
+                    try:
+                        os.lseek(src_fd, 0, os.SEEK_SET)
+                        raw_html = bytearray()
+                        while len(raw_html) < eff_max:
+                            blk = os.read(src_fd, min(65536, eff_max - len(raw_html)))
+                            if not blk:
+                                break
+                            raw_html.extend(blk)
+                        if len(raw_html) == size and hashlib.sha256(raw_html).hexdigest() == digest_hex:
+                            pg_title, _ = web_access.parsed_page(bytes(raw_html), clean_ct or 'text/html')
+                            if pg_title:
+                                derived_t = string(pg_title[:160], 'title', 160)
+                                return old_row['fingerprint'] == _compute_fp(derived_t)
+                    except (OSError, ValueError, web_access.WebError):
+                        return False
+                return False
+
+            fingerprint = _compute_fp(clean_title)
+
+            def _replay_result(entry_id):
+                entry = self.get(entry_id)
+                pmeta, ppages = self.get_pdf_index(entry_id, rebuild_if_missing=False)
+                return {
+                    'entry': entry,
+                    'pdf_meta': pmeta,
+                    'pdf_pages': ppages,
+                    'parse_error_code': '',
+                    'replayed': True,
+                }
+
+            lock_key = 'tenant-quota' if tenant_mode else req_id
+            with self.store.acquire_dispatch_lock('inbox_upload', lock_key):
+                with self.store.read_connection() as conn:
+                    old = conn.execute('SELECT id, fingerprint, title FROM inbox_entries WHERE request_id=?', (req_id,)).fetchone()
+                if old:
+                    if not _matches_existing_fp(old, clean_title):
+                        raise ValueError('相同 request_id 不能用于不同资料')
+                    return _replay_result(old['id'])
+
+                with self.upload_lock:
+                    with self.store.read_connection() as conn:
+                        old = conn.execute('SELECT id, fingerprint, title FROM inbox_entries WHERE request_id=?', (req_id,)).fetchone()
+                    if old:
+                        if not _matches_existing_fp(old, clean_title):
+                            raise ValueError('相同 request_id 不能用于不同资料')
+                        return _replay_result(old['id'])
+                    if tenant_mode:
+                        self._check_tenant_quota(size)
+
+                    new_entry_id = uid()
+                    target = self.files / (new_entry_id + '.bin')
+                    dst_fd, temporary = tempfile.mkstemp(prefix='.import-', dir=str(self.files))
+                    committed = False
+                    parse_error_code = ''
+                    try:
+                        os.lseek(src_fd, 0, os.SEEK_SET)
+                        verify_hash = hashlib.sha256()
+                        copied = 0
+                        os.fchmod(dst_fd, 0o600)
+                        with os.fdopen(dst_fd, 'wb') as out_stream:
+                            dst_fd = -1
+                            while True:
+                                buf = os.read(src_fd, 65536)
+                                if not buf:
+                                    break
+                                copied += len(buf)
+                                if copied > eff_max:
+                                    raise OverflowError(f'文件不能超过{max(1, eff_max // (1024 * 1024))} MiB')
+                                out_stream.write(buf)
+                                verify_hash.update(buf)
+                            out_stream.flush()
+                            os.fsync(out_stream.fileno())
+                        if copied != size or verify_hash.hexdigest() != digest_hex:
+                            raise ValueError('待导入文件在复制过程中发生变化')
+                        os.chmod(temporary, 0o600)
+                        os.replace(temporary, target)
+
+                        mime = clean_ct.split(';', 1)[0].strip().lower()
+                        suffix = Path(clean_name).suffix.lower()
+                        try:
+                            if is_pdf:
+                                mem = TENANT_PDF_MEMORY if tenant_mode else PDF_MEMORY
+                                eff_timeout = PDF_TIMEOUT if pdf_timeout is None else max(1.0, float(pdf_timeout))
+                                raw_pdf = pw.extract_pdf_structured(
+                                    target,
+                                    memory_limit=mem,
+                                    timeout=eff_timeout,
+                                    cpu_limit=pdf_cpu_limit,
+                                    isolated_public=isolated_public,
+                                )
+                                parse_error_code = str(raw_pdf.get('error_code') or '')
+                                parsed = _structured_to_inbox_result(raw_pdf)
+                            elif mime in {'text/html', 'application/xhtml+xml'} or suffix in {'.html', '.htm'}:
+                                raw_bytes = target.read_bytes()
+                                try:
+                                    page_title, page_text = web_access.parsed_page(raw_bytes, clean_ct or 'text/html')
+                                    if page_title and clean_title == clean_name:
+                                        clean_title = string(page_title[:160], 'title', 160)
+                                    parsed = extracted(page_text, '已提取网页正文。')
+                                except web_access.WebError as exc:
+                                    parsed = parse_failure('error', str(exc))
+                            elif suffix == '.docx':
+                                parsed = extract_docx(target.read_bytes())
+                            elif mime.startswith('text/') or mime in {'application/json', 'application/xml'} or suffix in TEXT_SUFFIXES:
+                                raw_bytes = target.read_bytes()
+                                try:
+                                    txt = raw_bytes.decode('utf-8-sig')
+                                except UnicodeDecodeError:
+                                    try:
+                                        txt = web_access.decode_body(raw_bytes, clean_ct or 'text/plain')
+                                    except web_access.WebError:
+                                        txt = None
+                                if txt is None:
+                                    parsed = parse_failure('error', '文本编码无法识别；原文件已保存。')
+                                else:
+                                    parsed = extracted(txt)
+                            else:
+                                parsed = parse_failure('unsupported', '此格式暂不支持提取正文；原文件已保存。')
+                        except Exception:
+                            parsed = parse_failure('error', '提取过程未完成；原文件已保存，可以稍后重试。')
+
+                        # Recompute fingerprint from the final stored title so cloud_backup.py
+                        # verification matches 100% even when HTML title extraction updates clean_title.
+                        fingerprint = _compute_fp(clean_title)
+                        try:
+                            ts_now = now_iso()
+                            with self.store.transaction():
+                                self.store.db.execute(
+                                    'INSERT INTO inbox_entries VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                                    (
+                                        new_entry_id, req_id, fingerprint, clean_title, src_label,
+                                        clean_name, clean_ct, size, ts_now,
+                                        parsed['parse_status'], parsed['parse_message'],
+                                        parsed['extracted_text'], '', '[]', target.name,
+                                    ),
+                                )
+                                if parsed.get('pdf_meta') and parsed.get('pdf_pages') is not None:
+                                    self._save_pdf_index_in_tx(new_entry_id, parsed['pdf_meta'], parsed['pdf_pages'], ts_now)
+                            committed = True
+                        except sqlite3.IntegrityError:
+                            if target.exists():
+                                target.unlink()
+                            with self.store.read_connection() as conn:
+                                old = conn.execute('SELECT id, fingerprint FROM inbox_entries WHERE request_id=?', (req_id,)).fetchone()
+                            if not old:
+                                raise
+                            if old['fingerprint'] != fingerprint:
+                                raise ValueError('相同 request_id 不能用于不同资料')
+                            committed = True
+                            return _replay_result(old['id'])
+                    except Exception:
+                        if not committed and target.exists():
+                            target.unlink()
+                        raise
+                    finally:
+                        if dst_fd >= 0:
+                            try:
+                                os.close(dst_fd)
+                            except OSError:
+                                pass
+                        if os.path.exists(temporary):
+                            os.unlink(temporary)
+
+                    return {
+                        'entry': self.get(new_entry_id),
+                        'pdf_meta': parsed.get('pdf_meta'),
+                        'pdf_pages': parsed.get('pdf_pages') or [],
+                        'parse_error_code': parse_error_code,
+                        'replayed': False,
+                    }
+        finally:
+            try:
+                os.close(src_fd)
+            except OSError:
+                pass
 
     def _run_quick_summary_bounded(self, entry_id, wait_seconds):
         # Keep the cross-instance dispatch lock until the owning caller has frozen its

@@ -32,11 +32,23 @@ class IMGatewayWechatBackend(BackendAPI):
         self.connector_id = connector_id
 
     def call(self, method, path, payload=None):
-        timeout = 240 if path in ('/api/v1/im/media', '/api/wechat/media') else 120
+        upper_method = str(method or '').upper()
+        headers = {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + self.token}
+        if path in ('/api/v1/im/media', '/api/wechat/media'):
+            timeout = 240
+        elif path in ('/api/v1/im/files', '/api/inbox'):
+            timeout = 180
+        elif upper_method == 'POST' and path in ('/api/v1/im/messages', '/api/messages'):
+            timeout = 3660
+            headers['Accept'] = 'text/event-stream'
+        elif upper_method == 'POST' and path in ('/api/v1/im/image-turn', '/api/wechat/image-turn'):
+            timeout = 360
+        else:
+            timeout = 120
         return self.http.request(
             method,
             self.baseurl + path,
-            {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + self.token},
+            headers,
             payload,
             timeout=timeout,
         )

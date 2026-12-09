@@ -12,7 +12,7 @@ Design guarantees:
 - Background scheduler is opt-in ONLY (`start()` invoked by production `cloud_entry.py serve` when
   `PA_PROACTIVE_SCHEDULER=1`), with startup grace so first-cutover count checks never race.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import re
@@ -23,12 +23,13 @@ from . import harnesses as harnesses_mod
 from . import memory as personal
 from . import proactive_commands as pcmd
 from . import proactive_policy as policy
+from . import rsi_policy
 from . import web_access
 
-DEFAULT_SCAN_WINDOW_HOURS = 72
+DEFAULT_SCAN_WINDOW_HOURS = policy.DEFAULT_SCAN_WINDOW_HOURS
 EXTENDED_SCAN_WINDOW_DAYS = 14
 LEASE_TTL_SECONDS = 180
-ACTION_EXPIRY_HOURS = 36
+ACTION_EXPIRY_HOURS = policy.ACTION_EXPIRY_HOURS
 BRIEF_EXPIRY_HOURS = 72
 POLISH_TIMEOUT_SECONDS = 14.0
 
@@ -40,10 +41,7 @@ _AUTO_MEM_PATTERNS = (
     ('project', re.compile(r'我最近(?:一直在|正在|重点在)(?:做|推进|写|筹备|重构|调研)([^\n。！？!?，,]{3,36})')),
 )
 
-# Open-loop / implicit reminder cue in verified owner utterances.
-_OPEN_LOOP_RE = re.compile(
-    r'(?:回头|有空|下周|明天|后天|这周末|月底前|周五前|周四前|周三前).{0,16}(?:得|要|记得|需要|打算|准备|看看|确认|提交|发给|联系|买|订)([^\n。！？!?]{3,40})'
-)
+_OPEN_LOOP_RE = policy.OPEN_LOOP_RE
 
 # Transient / chatter / negation exclusions for proactive memory capture.
 _MEM_EXCLUDE_RE = re.compile(
@@ -120,31 +118,50 @@ def _extract_memory_candidates(messages):
     return candidates
 
 
+_ITEM_INTERVAL_RE = re.compile(
+    r'(?<!\d)(\d{1,2})[:：](\d{2})\s*[-~～—至到]\s*(\d{1,2})[:：](\d{2})(?!\d)'
+)
+_DEADLINE_TITLE_RE = re.compile(r'\d{1,2}[:：点]\d{0,2}\s*(?:前|之前|截止|提交|交)')
+_PASSPORT_EXPIRY_RE = re.compile(
+    r'护照[^\n，,。！？!?]{0,10}(?:有效期|到期|截止|有效)[^\d]{0,6}(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})[日号]?'
+)
+_THIRD_PARTY_SUBJECT_RE = re.compile(
+    r'(?:同事|朋友|老板|客户|家人|孩子|儿子|女儿|妻子|老婆|丈夫|老公|父母|爸妈|表[哥弟姐妹]|他|她)的?护照'
+)
+_INBOX_GENERIC_TERMS = frozenset({
+    '参考', '论文', '文档', '资料', '文件', '材料', '综述', '报告', '模板', '示例', '草稿', '归档', '附件',
+    'pdf', 'docx', 'doc', 'xlsx', 'xls', 'pptx', 'ppt', 'txt', 'md', 'csv', 'json',
+    '年度', '提交', '完成', '工作', '总结', '计划', '技术', '演讲', '项目', '对比', '分析', '版本', '最新',
+    '周一', '周二', '周三', '周四', '周五', '周六', '周日', '明天', '后天', '本周', '下周', '参考论文',
+    '论文一', '论文二', '论文三', '一', '二', '三', '非签署', '签署', '条款', '基准',
+})
+
+
+def _chrono_verified_messages(messages):
+    """Prefer causal ingest order; fixtures without rowids fall back to chronological order."""
+    rows = [msg for msg in messages or () if isinstance(msg, dict)
+            and msg.get('verified_owner') and not msg.get('is_synthetic')]
+    if all(msg.get('source_order') is not None for msg in rows):
+        return sorted(rows, key=lambda msg: int(msg['source_order']))
+    oldest = datetime.min.replace(tzinfo=timezone.utc)
+    keyed = [(_parse_iso(msg.get('created_at')) or oldest,
+              int(msg['source_order']) if msg.get('source_order') is not None else -idx, msg)
+             for idx, msg in enumerate(rows)]
+    return [msg for _, _, msg in sorted(keyed, key=lambda row: row[:2])]
+
+
 def _extract_open_loop_candidates(messages, open_items):
-    """Detect owner commitments/open-loops not yet tracked in open items."""
+    """Prepare a draft for each surviving owner commitment without a corresponding open item."""
     item_norms = [personal.normalized(i.get('title') or '') for i in open_items]
+    active = policy.active_open_loop_sources(_chrono_verified_messages(messages))
     candidates = []
-    seen = set()
-    for msg in messages:
-        if not msg.get('verified_owner') or msg.get('is_synthetic'):
-            continue
-        text = (msg.get('text') or '').strip()
-        if not 8 <= len(text) <= 240 or text.startswith('/') or personal.contains_secret(text):
-            continue
-        m = _OPEN_LOOP_RE.search(text)
-        if not m:
-            continue
-        snippet = re.sub(r'\s+', ' ', m.group(0)).strip('，,。.！! ')
+    for msg, snippet in reversed(active):
         norm = personal.normalized(snippet)
         if any(norm and (norm in it or it in norm) for it in item_norms if len(it) >= 4):
             continue
-        if norm in seen:
-            continue
-        seen.add(norm)
-        tkey = policy.canonical_topic_key(snippet)
         candidates.append({
             'kind': 'followup_draft',
-            'topic_key': tkey,
+            'topic_key': policy.canonical_topic_key(snippet),
             'topic_label': snippet[:28],
             'title': f'是否需要跟进：{snippet[:36]}',
             'suggestion_text': f'你之前提到「{snippet[:48]}」，要我帮你建个待办或设个提醒吗？',
@@ -159,11 +176,425 @@ def _extract_open_loop_candidates(messages, open_items):
     return candidates
 
 
-def _extract_research_and_thread_candidates(snapshot, now):
+def _extract_self_correction_advisories(messages, open_items):
+    """Build tentative L0 local advisories for unambiguous intra-utterance self-corrections."""
+    item_norms = [personal.normalized(i.get('title') or '') for i in open_items]
+    advisories = []
+    for msg in _chrono_verified_messages(messages):
+        text = (msg.get('text') or '').strip()
+        if not 8 <= len(text) <= 240 or personal.contains_secret(text):
+            continue
+        parsed = policy.parse_self_correction(text)
+        if parsed is None:
+            if advisories:
+                pairs = [(a['topic_key'], f"{a['title']} {a['result_text']}") for a in advisories]
+                rk, _ = policy.find_uniquely_resolved_candidates(text, pairs)
+                if rk:
+                    advisories = [a for a in advisories if a['topic_key'] not in rk]
+            continue
+        anchor, action = parsed
+        norm_act = personal.normalized(action)
+        if any(norm_act and norm_act in it for it in item_norms if len(it) >= 4):
+            continue
+        clean_title = f'{anchor}再考虑{action}'[:48]
+        tkey = policy.canonical_topic_key(f'{anchor} {action}')
+        advisories.append({
+            'advisory_type': 'tentative_self_correction',
+            'tier': 'L0',
+            'topic_key': tkey,
+            'title': clean_title,
+            'result_text': f'你提到「{clean_title}」，已先静默备忘（发 /proactive confirm {{id}} 标记已知晓，或 /proactive dismiss {{id}} 忽略）。',
+            'dedupe_key': f"advisory:selfcorr:{msg['id']}:{_dedupe_hash(anchor, action)}",
+            'evidence_ids': [msg['id']],
+            'source_channel': msg.get('channel') or '',
+            'source_item_id': '',
+            'payload': {
+                'advisory_type': 'tentative_self_correction',
+                'revised_anchor': anchor,
+                'action': action,
+                'source_message_id': msg['id'],
+            },
+        })
+    return list(reversed(advisories))
+
+
+def _advisory_plan_turns(messages):
+    """Walk newest first so cancellations apply only to plans that precede them."""
+    later_cancellations = []
+    for msg in reversed(_chrono_verified_messages(messages)):
+        text = (msg.get('text') or '').strip()
+        if not text or text.startswith('/') or personal.contains_secret(text) or policy._THIRD_PARTY_TRAVEL_RE.search(text):
+            continue
+        resolution = policy.classify_open_loop_resolution(text)
+        if resolution == 'cancelled':
+            later_cancellations.append(msg)
+        elif not resolution:
+            yield msg, text, later_cancellations
+
+
+def _extract_schedule_overlap_advisories(messages, open_items, now):
+    """Detect definite [start, end) overlaps between a verified appointment message and an open scheduled item."""
+    advisories = []
+    seen = set()
+    # Pre-index verified open/waiting items with explicit HH:MM-HH:MM range and dated due_at.
+    scheduled = []
+    for item in (open_items or ()):
+        if item.get('status') not in ('open', 'waiting'):
+            continue
+        if not item.get('title_verified_owner', item.get('source_verified_owner')):
+            continue
+        title = str(item.get('title') or '').strip()
+        if not title or personal.SECRET.search(title) or _DEADLINE_TITLE_RE.search(title):
+            continue
+        due_dt = _parse_iso(item.get('due_at'))
+        if due_dt is None:
+            continue
+        m_iv = _ITEM_INTERVAL_RE.search(title)
+        if not m_iv:
+            continue
+        sh, sm, eh, em = int(m_iv.group(1)), int(m_iv.group(2)), int(m_iv.group(3)), int(m_iv.group(4))
+        if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59):
+            continue
+        start_m = sh * 60 + sm
+        end_m = eh * 60 + em
+        if end_m <= start_m:
+            continue
+        due_local = policy.to_shanghai(due_dt)
+        scheduled.append((item, due_local.date(), start_m, end_m, f'{sh:02d}:{sm:02d}-{eh:02d}:{em:02d}'))
+    if not scheduled:
+        return advisories
+
+    for msg, text, later_cancellations in _advisory_plan_turns(messages):
+        if re.search(r'[？?]$|^(?:如果|要是)', text):
+            continue
+        if _DEADLINE_TITLE_RE.search(text):
+            continue
+        m = policy.APPOINTMENT_TIME_RE.search(text)
+        if not m:
+            continue
+        appt_m = policy.appointment_minutes(m)
+        if appt_m is None:
+            continue
+        hr, mn = divmod(appt_m, 60)
+        msg_dt = _parse_iso(msg.get('created_at')) or now
+        appt_date = policy.appointment_day(msg_dt, m.group('prefix'), m.group('wd'))
+        appointment = {'appointment_text': text, 'appointment_date': appt_date.isoformat()}
+        if any(policy.advisory_plan_cancelled(appointment, turn['text'], turn.get('created_at') or now)
+               for turn in later_cancellations):
+            continue
+        for item, item_date, s_m, e_m, iv_str in scheduled:
+            if msg.get('id') and msg['id'] == item.get('source_message_id'):
+                continue
+            if item_date != appt_date:
+                continue
+            # Strict half-open interval [start, end): 15:00 overlaps [14:00,16:00), 16:00 does NOT.
+            if not (s_m <= appt_m < e_m):
+                continue
+            dk = f"advisory:overlap:{item['id']}:{msg['id']}:{appt_date.isoformat()}:{appt_m}"
+            if dk in seen:
+                continue
+            seen.add(dk)
+            appt_hm = f'{hr:02d}:{mn:02d}'
+            advisories.append({
+                'advisory_type': 'schedule_overlap',
+                'tier': 'L1',
+                'topic_key': policy.canonical_topic_key(f"{item['title']} {text[:24]}"),
+                'title': f"时间冲突提醒：{appt_date.strftime('%m-%d')} {appt_hm}",
+                'result_text': (
+                    f"「{text[:36]}」（{appt_date.isoformat()} {appt_hm}）与已有安排「{item['title'][:40]}」"
+                    f"（{iv_str}）时间重叠，建议核对是否需要改期（仅本地提示，未改动你的事项）。"
+                ),
+                'dedupe_key': dk,
+                'evidence_ids': [e for e in (msg['id'], item.get('source_message_id') or item['id']) if e],
+                'source_channel': msg.get('channel') or '',
+                'source_item_id': item['id'],
+                'payload': {
+                    'advisory_type': 'schedule_overlap',
+                    'appointment_text': text[:80],
+                    'appointment_date': appt_date.isoformat(),
+                    'appointment_time': appt_hm,
+                    'expected_item_title': item['title'],
+                    'expected_item_due_at': item.get('due_at') or '',
+                    'interval': iv_str,
+                },
+            })
+    return advisories
+
+
+def _extract_passport_advisories(messages, memories, now):
+    """Local-only <180-day passport validity advisory anchored to memory revision (zero outbound calls)."""
+    passports = []
+    for mem in (memories or ()):
+        txt = str(mem.get('text') or '').strip()
+        if not txt or _THIRD_PARTY_SUBJECT_RE.search(txt) or personal.SECRET.search(txt):
+            continue
+        m = _PASSPORT_EXPIRY_RE.search(txt)
+        if not m:
+            continue
+        try:
+            exp_d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            continue
+        passports.append((mem, exp_d))
+    if not passports:
+        return []
+
+    advisories = []
+    seen = set()
+    now_d = policy.to_shanghai(now).date()
+    for msg, text, later_cancellations in _advisory_plan_turns(messages):
+        if not policy._TRAVEL_INTENT_RE.search(text):
+            continue
+        cities = policy._public_cities_in(text)
+        if len(cities) != 1:
+            continue
+        city = cities[0]
+        if city.casefold() not in policy.INTERNATIONAL_PASSPORT_CITIES:
+            continue
+        msg_dt = _parse_iso(msg.get('created_at')) or now
+        rng = policy.infer_trip_date_range(text, msg_dt)
+        if rng is None:
+            continue
+        earliest, latest = rng
+        if latest < now_d:
+            continue
+        trip = {'destination': city, 'trip_earliest': earliest.isoformat(), 'trip_latest': latest.isoformat()}
+        if any(policy.advisory_plan_cancelled(trip, turn['text'], turn['created_at']) for turn in later_cancellations):
+            continue
+        for mem, exp_d in passports:
+            rem_min = (exp_d - latest).days
+            rem_max = (exp_d - earliest).days
+            if rem_min >= 180:
+                continue
+            mid = str(mem.get('id') or '')
+            m_upd = str(mem.get('updated_at') or '')
+            dk = f"advisory:passport:{mid}:{m_upd}:{city.casefold()}:{earliest.isoformat()}"
+            if dk in seen:
+                continue
+            seen.add(dk)
+            if exp_d < earliest:
+                detail = f'已记录护照有效期至 {exp_d.isoformat()}，在计划前往{city}（{earliest.isoformat()}）前已到期，请提前核验续签。'
+            elif rem_max < 180:
+                detail = (
+                    f'已记录护照有效期至 {exp_d.isoformat()}，距前往{city}（约 {earliest.isoformat()}）'
+                    f'剩余不足 6 个月（约 {max(0, rem_min)}–{rem_max} 天），建议提前核对目的地入境有效期要求。'
+                )
+            else:
+                detail = (
+                    f'已记录护照有效期至 {exp_d.isoformat()}，前往{city}（{earliest.isoformat()}~{latest.isoformat()}）'
+                    f'的日期区间跨过 180 天线，建议确认具体出发日并核对入境要求。'
+                )
+            advisories.append({
+                'advisory_type': 'passport_validity',
+                'tier': 'L1',
+                'topic_key': policy.canonical_topic_key(f'{city} 护照有效期', [city, 'passport']),
+                'title': f'出行前核验护照有效期（{city}）',
+                'result_text': detail + '（仅本地核对，未外发任何个人信息）',
+                'dedupe_key': dk,
+                'evidence_ids': [e for e in (msg['id'], mem.get('source_message_id') or mid) if e],
+                'source_channel': msg.get('channel') or '',
+                'source_item_id': '',
+                'payload': {
+                    'advisory_type': 'passport_validity',
+                    **trip,
+                    'expiry_date': exp_d.isoformat(),
+                    'memory_id': mid,
+                    'expected_memory_updated_at': m_upd,
+                },
+            })
+            break
+    return advisories
+
+
+def _distinctive_title_terms(text):
+    raw = str(text or '').strip()
+    terms = set()
+    for kw in personal.extract_keywords(raw, 'other', limit=16):
+        k = str(kw or '').strip().casefold()
+        if len(k) >= 2 and k not in _INBOX_GENERIC_TERMS and not k.isdigit():
+            terms.add(k)
+    for tok in re.findall(r'[A-Za-z][A-Za-z0-9_-]{2,20}|[\u3400-\u9fff]{2,8}', raw):
+        tl = tok.casefold()
+        if tl in _INBOX_GENERIC_TERMS or len(tl) < 2:
+            continue
+        if tl.isascii():
+            terms.add(tl)
+        elif len(tl) <= 4:
+            terms.add(tl)
+        else:
+            for i in range(len(tl) - 1):
+                bg = tl[i:i + 2]
+                if bg not in _INBOX_GENERIC_TERMS and not any(ch in bg for ch in '的是了和与及在：:（）()'):
+                    terms.add(bg)
+    return terms
+
+
+def _extract_inbox_reference_advisories(open_items, inbox_entries, now):
+    """Build local-only L0 reference outlines from bounded inbox titles (NEVER reads document bodies)."""
+    if not open_items or not inbox_entries:
+        return []
+    # Deduplicate inbox entries by normalized title so duplicate uploads never satisfy >=2 threshold.
+    uniq_docs = []
+    seen_titles = set()
+    for ent in inbox_entries:
+        t = str(ent.get('title') or '').strip()
+        if not t or personal.SECRET.search(t):
+            continue
+        nt = personal.normalized(t)
+        if not nt or nt in seen_titles:
+            continue
+        seen_titles.add(nt)
+        uniq_docs.append((ent['id'], t[:100], _distinctive_title_terms(t)))
+    if len(uniq_docs) < 2:
+        return []
+
+    task_candidates = []
+    for item in open_items:
+        if item.get('status') not in ('open', 'waiting'):
+            continue
+        if not item.get('title_verified_owner', item.get('source_verified_owner')):
+            continue
+        title = str(item.get('title') or '').strip()
+        if not title or personal.SECRET.search(title):
+            continue
+        t_terms = _distinctive_title_terms(title)
+        if not t_terms:
+            continue
+        matched = []
+        for did, dtitle, dterms in uniq_docs:
+            shared = t_terms & dterms
+            if shared:
+                matched.append((did, dtitle, sorted(shared)))
+        if len(matched) >= 2:
+            task_candidates.append((item, matched))
+
+    # Avoid ambiguous attachment when two competing tasks match the exact same document set.
+    docset_counts = {}
+    for _, matched in task_candidates:
+        key = tuple(sorted(m[0] for m in matched))
+        docset_counts[key] = docset_counts.get(key, 0) + 1
+
+    advisories = []
+    for item, matched in task_candidates:
+        dkey = tuple(sorted(m[0] for m in matched))
+        if docset_counts.get(dkey, 0) > 1:
+            continue
+        doc_ids = [m[0] for m in matched[:5]]
+        doc_titles = [m[1] for m in matched[:5]]
+        shared_terms = sorted({t for m in matched for t in m[2]})[:6]
+        advisories.append({
+            'advisory_type': 'inbox_reference_prep',
+            'tier': 'L0',
+            'topic_key': policy.canonical_topic_key(item['title']),
+            'title': f"本地参考清单：{item['title'][:32]}",
+            'result_text': (
+                f"为「{item['title'][:36]}」整理了 {len(doc_titles)} 份相关本地收件箱标题（关联词：{', '.join(shared_terms)}）："
+                + '；'.join(f'《{dt[:36]}》' for dt in doc_titles)
+            ),
+            'dedupe_key': f"advisory:inboxref:{item['id']}:{_dedupe_hash(*sorted(doc_ids))}",
+            'evidence_ids': [item.get('source_message_id') or item['id'], *doc_ids],
+            'source_channel': item.get('source_channel') or '',
+            'source_item_id': item['id'],
+            'payload': {
+                'advisory_type': 'inbox_reference_prep',
+                'inbox_ids': doc_ids,
+                'inbox_titles': doc_titles,
+                'shared_terms': shared_terms,
+            },
+        })
+    return advisories
+
+
+def _research_segments(rows, field):
+    for row in rows:
+        for segment in policy.research_topic_segments((row.get(field) or '').strip()):
+            yield row, segment.strip()
+
+
+def _collect_research_modifiers(messages, now):
+    """Scan verified owner turns oldest -> newest for deferred topics, opt-out topics, and rescheduled trip cities."""
+    deferred_topics = set()
+    opted_out_topics = set()
+    rescheduled_cities = set()
+    for msg, text in _research_segments(_chrono_verified_messages(messages), 'text'):
+        if not text or text.startswith('/') or personal.contains_secret(text):
+            continue
+        msg_dt = _parse_iso(msg.get('created_at')) or now
+        # Check trip reschedule amendments (PR-03 weather restraint)
+        is_amd, amd_cities, far_enough = policy.is_trip_reschedule_amendment(text, ref_dt=msg_dt, now_dt=now)
+        if is_amd and far_enough and amd_cities:
+            for c in amd_cities:
+                rescheduled_cities.add(c.casefold())
+        elif policy.is_explicit_immediate_weather_request(text):
+            for c in policy._public_cities_in(text):
+                rescheduled_cities.discard(c.casefold())
+
+        spec = policy.build_public_research_spec(text)
+        if spec:
+            tkey = spec['topic_key']
+            ent_tokens = spec['entity'].split()
+            if policy.is_explicit_no_research(text):
+                opted_out_topics.add(tkey)
+                deferred_topics.add(tkey)
+            elif policy.is_topic_deferred_low_urgency(text, ent_tokens):
+                deferred_topics.add(tkey)
+            else:
+                # A later verified non-deferred return to the same topic clears prior deferral/opt-out.
+                deferred_topics.discard(tkey)
+                opted_out_topics.discard(tkey)
+        else:
+            # Allow a follow-up deferral like "Python 和 Rust 先不急了" without repeating release/compare keyword.
+            low = text.casefold()
+            matched_tech = [
+                canon for tech_low, canon in policy._PUBLIC_TECH_LOOKUP.items()
+                if re.search(r'(?<![A-Za-z0-9])' + re.escape(tech_low) + r'(?![A-Za-z0-9])', low)
+            ]
+            if 1 <= len(matched_tech) <= 2:
+                ents = matched_tech[:2]
+                tkey = policy.canonical_topic_key(' '.join(ents), ents)
+                if policy.is_explicit_no_research(text):
+                    opted_out_topics.add(tkey)
+                    deferred_topics.add(tkey)
+                elif policy.is_topic_deferred_low_urgency(text, ents):
+                    deferred_topics.add(tkey)
+    return deferred_topics, opted_out_topics, rescheduled_cities
+
+
+def _extract_research_and_thread_candidates(snapshot, now, *, require_verified_sources=True):
     """Synthesize active threads and strictly vetted public research gaps across the 6 local sources."""
     threads_by_key = {}
     research_candidates = []
     seen_queries = set()
+    deferred_topics, opted_out_topics, rescheduled_cities = _collect_research_modifiers(
+        snapshot.get('messages', []), now,
+    )
+    owner_turns = _chrono_verified_messages(snapshot.get('messages', []))
+    message_order = {m['id']: int(m['source_order']) if m.get('source_order') is not None else i
+                     for i, m in enumerate(owner_turns)}
+    cancellations = [m for m in owner_turns if policy.classify_open_loop_resolution(m.get('text')) == 'cancelled'
+                     and not personal.contains_secret(m['text'])]
+
+    def cancelled_weather_source(city, text, source_order, ref_dt, due=None):
+        if policy._THIRD_PARTY_TRAVEL_RE.search(text):
+            return True
+        if policy.is_explicit_immediate_weather_request(text):
+            return False
+        if policy.classify_open_loop_resolution(text) == 'cancelled':
+            return True
+        trip = {'destination': city}
+        if not policy._TRIP_PLAN_RE.search(text):
+            return False
+        dates = policy.infer_trip_date_range(text, ref_dt)
+        if dates is None and due:
+            dates = (policy.to_shanghai(due).date(),) * 2
+        if dates:
+            trip.update(trip_earliest=dates[0].isoformat(), trip_latest=dates[1].isoformat())
+        for turn in cancellations:
+            cancel_dt = _parse_iso(turn.get('created_at')) or now
+            later = (message_order[turn['id']] > source_order if source_order is not None else cancel_dt >= ref_dt)
+            if later and policy.advisory_plan_cancelled(trip, turn['text'], cancel_dt):
+                return True
+        return False
 
     def _touch_thread(tkey, label, heat_delta, evidence_id, verified=False, item_id=None, channel=''):
         entry = threads_by_key.get(tkey)
@@ -189,9 +620,8 @@ def _extract_research_and_thread_candidates(snapshot, now):
             entry['channel'] = channel
         return entry
 
-    # 1) Verified owner messages (highest signal, deduplicated by original message id)
-    for msg in snapshot.get('messages', []):
-        text = (msg.get('text') or '').strip()
+    # 1) Verified owner messages (enforce verified provenance BEFORE query dedup so unverified mentions cannot displace verified ones!)
+    for msg, text in _research_segments(snapshot.get('messages', []), 'text'):
         if not text or text.startswith('/') or msg.get('is_synthetic'):
             continue
         verified = bool(msg.get('verified_owner'))
@@ -199,16 +629,30 @@ def _extract_research_and_thread_candidates(snapshot, now):
             # Unverified messages (first contact, forwards, quoted, legacy without provenance)
             # NEVER trigger external public research queries.
             continue
+        if policy.is_explicit_no_research(text):
+            continue
         spec = policy.build_public_research_spec(text)
         if spec:
-            _touch_thread(
+            msg_dt = _parse_iso(msg.get('created_at')) or now
+            if spec['topic_key'] in opted_out_topics:
+                continue
+            if spec['intent'] == 'weather':
+                city_cf = spec['entity'].casefold()
+                if cancelled_weather_source(spec['entity'], text, message_order.get(msg['id']), msg_dt):
+                    continue
+                if city_cf in rescheduled_cities and not policy.is_explicit_immediate_weather_request(text):
+                    continue
+                if policy.is_trip_weather_too_distant(text, ref_dt=msg_dt, now_dt=now):
+                    continue
+            th = _touch_thread(
                 spec['topic_key'], spec['topic_label'],
                 heat_delta=2.0,
                 evidence_id=msg['id'], verified=True, channel=msg.get('channel') or '',
             )
             if spec['query'] not in seen_queries:
                 seen_queries.add(spec['query'])
-                urgency = 0.80 if spec['intent'] == 'weather' else 0.60
+                is_deferred = spec['topic_key'] in deferred_topics
+                urgency = 0.25 if is_deferred else (0.80 if spec['intent'] == 'weather' else 0.60)
                 research_candidates.append({
                     'kind': 'research',
                     'spec': spec,
@@ -220,30 +664,40 @@ def _extract_research_and_thread_candidates(snapshot, now):
                     'channel': msg.get('channel') or '',
                     'verified_owner': True,
                     'urgency': urgency,
+                    'max_tier': 'L0' if is_deferred else 'L2',
                 })
         elif _UNRESOLVED_QUESTION_RE.search(text) and not personal.SECRET.search(text):
             tkey = policy.canonical_topic_key(text)
             _touch_thread(tkey, text[:32], heat_delta=1.2, evidence_id=msg['id'], verified=True, channel=msg.get('channel') or '')
 
-    # 2) Open / waiting items (deduplicated against source_message_id; never double-count)
+    # 2) Open / waiting items (deduplicated against source_message_id; rejects unverified post-creation title renames)
     open_items = snapshot.get('items', [])
-    for item in open_items:
-        title = (item.get('title') or '').strip()
+    for item, title in _research_segments(open_items, 'title'):
         if not title or item.get('status') not in ('open', 'waiting'):
             continue
         ev_id = item.get('source_message_id') or item['id']
-        verified_item = bool(item.get('source_verified_owner'))
-        # Do not read raw copied external document facts into external queries; require verified owner item.
-        spec = (
-            policy.build_public_research_spec(title)
-            if (verified_item and item.get('source_channel') not in ('inbox', 'dashboard'))
-            else None
-        )
+        verified_item = bool(item.get('title_verified_owner', item.get('source_verified_owner')))
+        item_ch = item.get('source_channel') or ''
+        # Do not read raw copied external document facts into external queries; use only title.
+        eligible_source = item_ch not in ('inbox', 'dashboard')
+        spec = None
+        if eligible_source and (verified_item or not require_verified_sources) and not policy.is_explicit_no_research(title):
+            spec = policy.build_public_research_spec(title)
         due_dt = _parse_iso(item.get('due_at'))
         urgent_due = bool(due_dt and timedelta(0) <= (due_dt - now) <= timedelta(hours=48))
         if spec:
-            item_ch = item.get('source_channel') or ''
-            _touch_thread(
+            item_ref_dt = _parse_iso(item.get('updated_at')) or _parse_iso(item.get('created_at')) or now
+            if spec['topic_key'] in opted_out_topics:
+                spec = None
+            elif spec['intent'] == 'weather':
+                source_order = item.get('title_source_order', message_order.get(ev_id))
+                if (spec['entity'].casefold() in rescheduled_cities
+                        or cancelled_weather_source(spec['entity'], title, source_order, item_ref_dt, due_dt)):
+                    spec = None
+                elif policy.is_trip_weather_too_distant(title, ref_dt=item_ref_dt, now_dt=now, item_due_dt=due_dt):
+                    spec = None
+        if spec:
+            th = _touch_thread(
                 spec['topic_key'], spec['topic_label'],
                 heat_delta=2.5 if urgent_due else 1.5,
                 evidence_id=ev_id, verified=True, item_id=item['id'],
@@ -251,6 +705,8 @@ def _extract_research_and_thread_candidates(snapshot, now):
             )
             if spec['query'] not in seen_queries:
                 seen_queries.add(spec['query'])
+                is_deferred = (spec['topic_key'] in deferred_topics
+                               or policy.is_topic_deferred_low_urgency(title, spec['entity'].split()))
                 research_candidates.append({
                     'kind': 'research',
                     'spec': spec,
@@ -260,8 +716,9 @@ def _extract_research_and_thread_candidates(snapshot, now):
                     'source_message_id': item.get('source_message_id') or '',
                     'source_item_id': item['id'],
                     'channel': item_ch,
-                    'verified_owner': True,
-                    'urgency': 0.85 if urgent_due else 0.55,
+                    'verified_owner': verified_item,
+                    'urgency': 0.25 if is_deferred else (0.85 if urgent_due else 0.55),
+                    'max_tier': 'L0' if is_deferred else 'L2',
                 })
             else:
                 for cand in research_candidates:
@@ -368,6 +825,7 @@ class ProactiveEngine:
         self.metrics = metrics
         self._summarizer = summarizer
         self.watch = None
+        self.rsi = None
         self._local_lock = threading.Lock()
         self._sched_stop = threading.Event()
         self._sched_thread = None
@@ -565,7 +1023,10 @@ class ProactiveEngine:
             if not mem_enabled_before:
                 snapshot['messages'] = []
                 snapshot['memory_messages'] = []
-            threads, research_cands, stuck_cands = _extract_research_and_thread_candidates(snapshot, now_dt)
+            threads, research_cands, stuck_cands = _extract_research_and_thread_candidates(
+                snapshot, now_dt, require_verified_sources=True,
+            )
+            deferred_topics, _, _ = _collect_research_modifiers(snapshot.get('messages', []), now_dt)
             mem_source_msgs = snapshot.get('memory_messages') if 'memory_messages' in snapshot else snapshot.get('messages', [])
             mem_cands = _extract_memory_candidates(mem_source_msgs) if mem_enabled_before else []
             hygiene_cands = (
@@ -575,6 +1036,13 @@ class ProactiveEngine:
                 if mem_enabled_before else []
             )
             loop_cands = _extract_open_loop_candidates(snapshot.get('messages', []), snapshot.get('items', []))
+            local_advisories = (
+                _extract_schedule_overlap_advisories(snapshot.get('messages', []), snapshot.get('items', []), now_dt)
+                + (_extract_passport_advisories(snapshot.get('messages', []), snapshot.get('memories', []), now_dt)
+                   if mem_enabled_before else [])
+                + _extract_self_correction_advisories(snapshot.get('messages', []), snapshot.get('items', []))
+                + _extract_inbox_reference_advisories(snapshot.get('items', []), snapshot.get('inbox_entries', []), now_dt)
+            )
 
             # Phase 2: Perform strictly read-only public web research OUTSIDE any SQLite transaction.
             researched = []
@@ -614,6 +1082,23 @@ class ProactiveEngine:
                 if mem_ver_now != mem_ver_before:
                     self.store.finish_proactive_run_lease(lease_id, now_iso, 'context_changed')
                     return {'ok': True, 'ran': False, 'reason': 'context_changed', 'actions': []}
+
+                # The owner may report a new location while public research is in flight.
+                travel_zones = self.store.active_travel_zones(now_dt) if researched else []
+                tenant_mode = getattr(self.agent, 'tenant_mode', False) or getattr(self.store, 'tenant_mode', False)
+                rsi_prof = None if tenant_mode else (
+                    self.store.active_rsi_profile() if hasattr(self.store, 'active_rsi_profile') else None
+                )
+                rsi_cd_mult = rsi_policy.effective_cooldown_multiplier(rsi_prof) if rsi_prof is not None else 1.0
+                # Reconcile cross-scan cancellations/completions & later topic deferrals atomically.
+                for cm in _chrono_verified_messages(snapshot.get('messages', [])):
+                    txt = (cm.get('text') or '').strip()
+                    if txt and policy.classify_open_loop_resolution(txt):
+                        self.store.invalidate_resolved_followup_drafts_for_text(
+                            txt, resolver_message_id=cm['id'], now_iso=now_iso,
+                        )
+                for dt_key in sorted(deferred_topics):
+                    self.store.downgrade_deferred_research_topic(dt_key, now_iso=now_iso)
 
                 # Upsert active threads
                 for th in threads:
@@ -744,7 +1229,6 @@ class ProactiveEngine:
                     quota = self.store.proactive_quota_state(now_dt)
                     tstate = self.store.get_proactive_thread(cand['topic_key'])
                     last_act = self.store.proactive_last_owner_activity()
-                    tenant_mode = getattr(self.agent, 'tenant_mode', False)
                     if tenant_mode:
                         ws_row = self.store.db.execute("SELECT value FROM meta WHERE key='wechat_sender'").fetchone()
                         l2_ok = bool(getattr(self.agent, 'tenant_wechat_enabled', False) and ws_row and (ws_row['value'] or '').strip())
@@ -762,6 +1246,10 @@ class ProactiveEngine:
                         verified_owner_evidence=bool(cand.get('verified_owner')),
                         l2_delivery_enabled=l2_ok,
                         source_fresh=source_fresh,
+                        extra_quiet_zones=travel_zones,
+                        rsi_profile=rsi_prof,
+                        kind='research',
+                        urgency=urgency,
                     )
                     dedupe_key = f"research:{cand['topic_key']}:{res['content_hash']}"
                     if self.store.proactive_action_exists(dedupe_key):
@@ -773,7 +1261,34 @@ class ProactiveEngine:
                         src_footer = f"\n参考来源：{s0['title']}（{s0['url']}）"
                     brief_text = f"顺手查了「{cand['topic_label']}」的最新公开信息：\n{res['summary']}{src_footer}"
 
-                    if gate['decision'] == 'allow_l2':
+                    if cand.get('max_tier') == 'L0':
+                        if gate['reason'] not in ('topic_muted', 'level_off', 'source_stale'):
+                            act = self.store.create_proactive_action(
+                                topic_key=cand['topic_key'],
+                                kind='research',
+                                tier='L0',
+                                status='ready',
+                                title=cand['topic_label'],
+                                result_text=brief_text,
+                                dedupe_key=dedupe_key,
+                                evidence_ids=cand['evidence_ids'],
+                                source_channel=cand.get('channel') or '',
+                                source_item_id=cand.get('source_item_id') or '',
+                                payload={
+                                    'query': res['query'],
+                                    'summary': res['summary'],
+                                    'sources': res['sources'],
+                                    'content_hash': res['content_hash'],
+                                    'value_score': val_score,
+                                    'gate_reason': 'owner_deferred_l0',
+                                },
+                                expires_at=_utc_iso(now_dt + timedelta(hours=BRIEF_EXPIRY_HOURS)),
+                                memory_context_version=mem_ver_now,
+                                now_iso=now_iso,
+                            )
+                            created_actions.append(act)
+                        decision_reason = 'ok_l0_deferred'
+                    elif gate['decision'] == 'allow_l2':
                         act = self.store.create_proactive_action(
                             topic_key=cand['topic_key'],
                             kind='research',
@@ -791,6 +1306,7 @@ class ProactiveEngine:
                                 'sources': res['sources'],
                                 'content_hash': res['content_hash'],
                                 'value_score': val_score,
+                                'urgency': float(urgency),
                                 'gate_reason': gate['reason'],
                             },
                             expires_at=_utc_iso(now_dt + timedelta(hours=ACTION_EXPIRY_HOURS)),
@@ -806,7 +1322,8 @@ class ProactiveEngine:
                         created_actions.append(act)
                         decision_reason = 'ok_l2_queued'
                     elif gate['decision'] in ('defer_l1', 'defer_later'):
-                        tier = 'L1' if gate['decision'] == 'defer_l1' else 'L0'
+                        in_quiet_now = policy.is_in_quiet_hours(now_dt, cfg_now.get('quiet_hours'), extra_zones=travel_zones)
+                        tier = 'L0' if (gate['decision'] == 'defer_later' or in_quiet_now) else 'L1'
                         act = self.store.create_proactive_action(
                             topic_key=cand['topic_key'],
                             kind='research',
@@ -824,6 +1341,7 @@ class ProactiveEngine:
                                 'sources': res['sources'],
                                 'content_hash': res['content_hash'],
                                 'value_score': val_score,
+                                'urgency': float(urgency),
                                 'gate_reason': gate['reason'],
                             },
                             expires_at=_utc_iso(now_dt + timedelta(hours=BRIEF_EXPIRY_HOURS)),
@@ -874,16 +1392,17 @@ class ProactiveEngine:
                         continue
                     if tstate and tstate.get('last_surfaced_at'):
                         elapsed = (now_dt - policy.to_shanghai(tstate['last_surfaced_at'])).total_seconds()
-                        if elapsed < policy.TOPIC_COOLDOWN_SECONDS:
+                        if elapsed < policy.topic_cooldown_seconds(tstate, multiplier=rsi_cd_mult):
                             continue
                     if self.store.has_active_or_recent_followup(fc['topic_key'], src_item_id, now=now_dt):
                         continue
                     # Each lease is unique even when maintenance and a rescan share a second.
                     dedupe_key = f"followup:{lease_id}:{src_item_id or fc['topic_key']}"
+                    fu_tier = 'L0' if (rsi_prof is not None and rsi_policy.effective_kind_cap(rsi_prof, 'followup_draft') == 'L0') else 'L1'
                     act = self.store.create_proactive_action(
                         topic_key=fc['topic_key'],
                         kind='followup_draft',
-                        tier='L1',
+                        tier=fu_tier,
                         status='ready',
                         title=fc['title'],
                         result_text=fc['suggestion_text'],
@@ -901,14 +1420,50 @@ class ProactiveEngine:
                     if decision_reason == 'no_candidates':
                         decision_reason = 'ok_l1_followup'
 
+                # C2) Local-only informational advisories (schedule overlap, passport <180d, self-correction L0, inbox ref L0)
+                self.store.invalidate_cancelled_advisories(now_iso)
+                created_advisories = 0
+                for adv in local_advisories:
+                    if created_advisories >= 3:
+                        break
+                    if self.store.proactive_action_exists(adv['dedupe_key']) or self.store.advisory_plan_cancelled(adv):
+                        continue
+                    tstate = self.store.get_proactive_thread(adv['topic_key'])
+                    if tstate and tstate.get('muted_until') and now_dt < policy.to_shanghai(tstate['muted_until']):
+                        continue
+                    adv_tier = adv['tier']
+                    if adv_tier == 'L1' and rsi_prof is not None and rsi_policy.effective_kind_cap(rsi_prof, 'local_advisory') == 'L0':
+                        adv_tier = 'L0'
+                    act = self.store.create_proactive_action(
+                        topic_key=adv['topic_key'],
+                        kind='local_advisory',
+                        tier=adv_tier,
+                        status='ready',
+                        title=adv['title'],
+                        result_text=adv['result_text'],
+                        dedupe_key=adv['dedupe_key'],
+                        evidence_ids=adv['evidence_ids'],
+                        source_channel=adv.get('source_channel') or '',
+                        source_item_id=adv.get('source_item_id') or '',
+                        payload=adv['payload'],
+                        expires_at=_utc_iso(now_dt + timedelta(hours=BRIEF_EXPIRY_HOURS)),
+                        memory_context_version=mem_ver_now,
+                        now_iso=now_iso,
+                    )
+                    created_advisories += 1
+                    created_actions.append(act)
+                    if decision_reason == 'no_candidates':
+                        decision_reason = f"ok_{adv['tier'].lower()}_local_advisory"
+
                 # D) Implicit L1 Watch topic suggestion (asks once before adding; never silently subscribes)
                 if self.watch is not None:
                     for ws in self.watch.discover_implicit_watch_suggestions(snapshot, now_dt):
                         dedupe_key = f"watch_suggest:{ws['topic_key']}"
+                        ws_tier = 'L0' if (rsi_prof is not None and rsi_policy.effective_kind_cap(rsi_prof, 'watch_suggest') == 'L0') else 'L1'
                         act = self.store.create_proactive_action(
                             topic_key=ws['topic_key'],
                             kind='watch_suggest',
-                            tier='L1',
+                            tier=ws_tier,
                             status='ready',
                             title=f"建议开启盯盘：{ws['display_name']}",
                             result_text=(
@@ -968,6 +1523,11 @@ class ProactiveEngine:
                     if self.watch is not None and not self._sched_stop.is_set():
                         try:
                             self.watch.run_cycle(mode='run', trigger='scheduler', force_ignore_interval=False)
+                        except Exception:
+                            pass
+                    if self.rsi is not None and not getattr(self.store, 'tenant_mode', False) and not self._sched_stop.is_set():
+                        try:
+                            self.rsi.run_cycle(trigger='scheduler', force=False)
                         except Exception:
                             pass
                     if self._sched_stop.wait(tick):

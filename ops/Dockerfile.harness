@@ -10,7 +10,7 @@ RUN npm install --global --prefix /opt/cli --no-audit --no-fund @anthropic-ai/cl
 FROM python:3.12-slim-bookworm AS worker
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-COPY server/__init__.py server/telemetry.py server/media_payload.py server/moa_protocol.py server/harness_worker.py server/grokbot_env.py server/adapter_output.py server/net_security.py ./server/
+COPY server/__init__.py server/telemetry.py server/sse.py server/media_payload.py server/moa_protocol.py server/harness_worker.py server/grokbot_env.py server/adapter_output.py server/net_security.py ./server/
 RUN chmod 0555 /app/server && chmod 0444 /app/server/*.py
 USER 10001:10001
 RUN python -m server.harness_worker --help > /dev/null

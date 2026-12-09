@@ -41,6 +41,16 @@ class ExternalMemoryDuplicate(ValueError):
     """Let an MCP retry roll back its synthetic source and return an empty duplicate receipt."""
 
 
+_LEGACY_PUBLIC_CITY = '|'.join(re.escape(c) for c in proactive_policy.PUBLIC_CITIES if not c.isascii())
+# Require the *whole* legacy value to describe the owner's residence. A quote
+# or a narrative such as “我住在南京的朋友喜欢登山” is a different fact.
+_LEGACY_OWNER_RESIDENCE = re.compile(
+    r'我(?:目前|现在|长期|平时|已经|刚刚?|最近|上个?月|今年|去年)?'
+    r'(?:(?:住在|常住在?|定居在?|搬到|搬去)(?:[\u3400-\u9fff]{2,4}|[\u3400-\u9fff]{2,9}[市省区县州旗]|[A-Za-z]{2,16})'
+    rf'|住(?:{_LEGACY_PUBLIC_CITY})(?:市)?(?:[\u3400-\u9fff]{{1,6}}[区县市])?)(?:定居|生活|常住)?了?'
+)
+
+
 class MemoryRepository:
     def _migrate_memory(self):
         from . import store_migrations
@@ -235,7 +245,7 @@ class MemoryRepository:
             outcome = self._classify_memory_candidate(self.db, fact)['outcome']
             if outcome == 'duplicate':
                 raise ExternalMemoryDuplicate()
-            if outcome == 'conflict':
+            if outcome != 'new':
                 raise ValueError('与已有长期记忆槽位冲突，外部写入不得静默覆盖主人记忆')
             return self._insert_memory_row(source_message_id, fact, 'explicit')
 
@@ -245,7 +255,7 @@ class MemoryRepository:
                                 (-1 if limit is None else limit,))
             return [self._memory_row(r) for r in rows]
 
-    def update_memory(self, memory_id, text, topic=None, *, require_enabled=False):
+    def update_memory(self, memory_id, text, topic=None, *, require_enabled=False, source_message_id=None):
         text = string(text, 'memory', 2000)
         if personal.contains_secret(text):
             raise ValueError('凭据和个人号码不适合保存为长期记忆')
@@ -255,6 +265,8 @@ class MemoryRepository:
             old = self.db.execute('SELECT * FROM memories WHERE id=?', (memory_id,)).fetchone()
             if not old:
                 raise KeyError('记忆不存在')
+            if source_message_id is not None:
+                self._source(source_message_id)
             fact = personal.make_fact(text, topic or old['topic'] or 'other')
             clash = self.db.execute("SELECT 1 FROM memories WHERE superseded='0' AND id<>? AND (text=? OR slot=?)",
                                     (memory_id, text, fact.slot)).fetchone()
@@ -269,8 +281,9 @@ class MemoryRepository:
             imp = personal.compute_importance(text, fact.topic, 'edited')
             tags_json = json.dumps(personal.extract_keywords(text, fact.topic), ensure_ascii=False)
             self.db.execute(
-                "UPDATE memories SET text=?,topic=?,slot=?,kind='edited',updated_at=?,importance=?,tags=? WHERE id=?",
-                (text, fact.topic, fact.slot, stamp, imp, tags_json, memory_id),
+                """UPDATE memories SET text=?,topic=?,slot=?,kind='edited',updated_at=?,importance=?,tags=?,
+                   source_message_id=? WHERE id=?""",
+                (text, fact.topic, fact.slot, stamp, imp, tags_json, source_message_id or old['source_message_id'], memory_id),
             )
             return self._memory_row(self.db.execute('SELECT * FROM memories WHERE id=?', (memory_id,)).fetchone())
 
@@ -312,6 +325,8 @@ class MemoryRepository:
             self._exclude_past(row['slot'])
             self._reset_conversation_context()
             self._invalidate_proactive_on_memory_change('memory_deleted', memory_id=memory_id, forgotten_text=row['text'])
+            if hasattr(self, '_on_rsi_privacy_revocation_in_tx'):
+                self._on_rsi_privacy_revocation_in_tx('memory_deleted', now=stamp)
             self.db.execute('DELETE FROM memory_versions WHERE memory_id=? OR slot=?', (memory_id, row['slot']))
             self.db.execute("DELETE FROM memories WHERE id=? OR (superseded='1' AND slot=?)", (memory_id, row['slot']))
             return {'deleted': memory_id}
@@ -328,6 +343,8 @@ class MemoryRepository:
             self.db.execute('DELETE FROM memories')
             self._reset_conversation_context()
             self._invalidate_proactive_on_memory_change('memory_cleared')
+            if hasattr(self, '_on_rsi_privacy_revocation_in_tx'):
+                self._on_rsi_privacy_revocation_in_tx('memory_cleared')
             return {'cleared': len(rows)}
 
     def search_memory(self, query, *, channel, before_message_id=None, scope='all',
@@ -574,7 +591,7 @@ class MemoryRepository:
                 """UPDATE proactive_actions
                    SET status='invalidated', updated_at=?
                    WHERE status IN ('ready', 'pending_delivery')
-                      OR (status='surfaced' AND kind IN ('remember_draft', 'memory_hygiene'))""",
+                      OR (status='surfaced' AND kind IN ('remember_draft', 'memory_hygiene', 'local_advisory'))""",
                 (when,),
             )
             self._cancel_memory_deliveries(reason, when)
@@ -584,7 +601,7 @@ class MemoryRepository:
         rows = self.db.execute(
             """SELECT id, title, result_text, payload_json FROM proactive_actions
                WHERE status IN ('ready', 'pending_delivery')
-                  OR (status='surfaced' AND kind IN ('remember_draft', 'memory_hygiene'))"""
+                  OR (status='surfaced' AND kind IN ('remember_draft', 'memory_hygiene', 'local_advisory'))"""
         ).fetchall()
         for r in rows:
             blob = f"{r['title']} {r['result_text']} {r['payload_json']}".casefold()
@@ -705,7 +722,7 @@ class MemoryRepository:
             )
 
     def classify_proactive_memory_candidate(self, text, topic, *, source_message_id=''):
-        """Classify candidate as 'new', 'duplicate', or 'conflict' WITHOUT mutating memories."""
+        """Find a new, duplicate, conflicting, or ambiguous memory without changing any row."""
         fact = personal.make_fact(text, topic or 'other')
         with self.read_connection() as conn:
             return self._classify_memory_candidate(conn, fact, source_message_id=source_message_id)
@@ -717,6 +734,17 @@ class MemoryRepository:
             "SELECT id, text, source_message_id FROM memories WHERE superseded='0' AND (slot=? OR text=?) LIMIT 1",
             (fact.slot, fact.text),
         ).fetchone()
+        if fact.topic == 'location':
+            other_rows = conn.execute(
+                "SELECT id, text FROM memories WHERE superseded='0' AND topic='other'"
+            )
+            for row in other_rows:
+                text = row['text'].strip().rstrip('。.!！')
+                if personal._LOCATION_UNSAFE_RE.search(text) or not _LEGACY_OWNER_RESIDENCE.fullmatch(text):
+                    continue
+                if exact is not None and exact['id'] != row['id']:
+                    return {'outcome': 'ambiguous_conflict', 'existing_id': None}
+                exact = row
         if exact is not None:
             if personal.normalized(exact['text']) == norm_new:
                 return {'outcome': 'duplicate', 'existing_id': exact['id']}
@@ -820,6 +848,8 @@ class MemoryRepository:
                 'SELECT * FROM proactive_actions WHERE dedupe_key=?', (dedupe_key,)
             ).fetchone()
             probe = self._classify_memory_candidate(self.db, fact, source_message_id=source_message_id)
+            if probe['outcome'] == 'ambiguous_conflict':
+                return {'status': 'ambiguous_conflict'}
             if existing_act is not None:
                 prior = self._proactive_action_row(existing_act)
                 if not explicit or probe['outcome'] != 'new' or source_message_id in prior['evidence_ids']:
@@ -837,6 +867,10 @@ class MemoryRepository:
             if probe['outcome'] == 'duplicate':
                 return {'status': 'duplicate', 'existing_id': probe['existing_id']}
             eff_mode = 'confirm' if memory_mode == 'confirm' else cfg['memory_mode']
+            if (not explicit and eff_mode == 'auto' and not getattr(self, 'tenant_mode', False)
+                    and hasattr(self, '_active_rsi_profile_conn')):
+                if self._active_rsi_profile_conn(self.db).get('memory_capture_caution'):
+                    eff_mode = 'confirm'
             mem_ver_now = self.memory_context_version()
             if probe['outcome'] == 'new' and (explicit or (eff_mode == 'auto' and float(confidence) >= 0.85)):
                 self._source(source_message_id)

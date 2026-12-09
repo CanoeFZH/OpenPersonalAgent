@@ -10,6 +10,7 @@ import sqlite3
 from . import memory as personal
 from . import proactive_commands
 from . import proactive_policy
+from . import rsi_policy
 from . import store_delivery_fsm as delivery_fsm
 from . import watch_commands
 from . import watch_presets
@@ -256,6 +257,7 @@ class ProactiveRepository:
                 verified = bool(r['verified_owner']) and not is_synth
                 messages.append({
                     'id': r['id'],
+                    'source_order': r['source_order'],
                     'channel': r['channel'],
                     'text': r['text'][:600],
                     'created_at': r['created_at'],
@@ -272,7 +274,7 @@ class ProactiveRepository:
                    WHERE m.rowid>:floor
                      AND m.created_at >= :recent
                      AND m.result IS NOT NULL AND m.result != ''
-                     AND p.channel=m.channel AND (m.channel='debug' OR m.channel GLOB 'wechat:*')
+                     AND p.channel=m.channel AND (m.channel='debug' OR m.channel GLOB 'wechat:*' OR m.channel GLOB 'im:*')
                      AND p.verified_owner=1 AND p.is_synthetic=0 AND p.is_standalone=1 AND p.memory_eligible=1
                      AND NOT EXISTS (SELECT 1 FROM memory_forgotten_terms f
                                      WHERE f.source_message_id=m.id AND f.through_rowid>=m.rowid)
@@ -306,7 +308,7 @@ class ProactiveRepository:
             item_rows = conn.execute(
                 sources + """SELECT i.id, i.type, i.title, i.status, i.due_at, i.next_followup, i.source_message_id,
                           i.created_at, i.updated_at,
-                          m.channel AS source_channel,
+                          m.channel AS source_channel, m.source_order AS title_source_order,
                           COALESCE(m.verified_owner, 0) AS source_verified_owner,
                           EXISTS(SELECT 1 FROM outbox o WHERE o.item_id=i.id AND o.status='queued') AS has_pending_reminder
                    FROM items i
@@ -314,7 +316,39 @@ class ProactiveRepository:
                    WHERE i.status IN ('open', 'waiting')
                    ORDER BY i.updated_at DESC LIMIT 40""", bounds,
             ).fetchall()
-            items = [dict(r) for r in item_rows]
+            items = []
+            for r in item_rows:
+                it = dict(r)
+                title_verified = bool(it.get('source_verified_owner'))
+                if title_verified:
+                    # Reject unverified post-creation item renames from inheriting creator authorization.
+                    ev_rows = conn.execute(
+                        """SELECT m.rowid AS source_order, e.snapshot, COALESCE(p.verified_owner, 0) AS ev_verified,
+                                  COALESCE(p.is_synthetic, 0) AS ev_synth, m.channel AS ev_channel
+                           FROM events e
+                           JOIN messages m ON m.id = e.source_message_id
+                           LEFT JOIN message_provenance p ON p.message_id = e.source_message_id
+                           WHERE e.item_id=? ORDER BY e.created_at ASC, e.rowid ASC""",
+                        (it['id'],),
+                    ).fetchall()
+                    prev_title = None
+                    for ev in ev_rows:
+                        snap_title = None
+                        try:
+                            snap = json.loads(ev['snapshot']) if ev['snapshot'] else {}
+                            if isinstance(snap, dict):
+                                snap_title = snap.get('title')
+                        except ValueError:
+                            snap_title = None
+                        if prev_title is not None and snap_title is not None and snap_title != prev_title:
+                            ev_ok = (bool(ev['ev_verified']) and not bool(ev['ev_synth'])
+                                     and ev['ev_channel'] not in ('inbox', 'dashboard'))
+                            title_verified = ev_ok
+                            it['title_source_order'] = ev['source_order']
+                        if snap_title is not None:
+                            prev_title = snap_title
+                it['title_verified_owner'] = title_verified
+                items.append(it)
 
             # Apply reminder and cooldown gates before LIMIT so blocked tasks do not occupy the pool.
             topic = 'proactive_topic_key(i.title)'
@@ -367,7 +401,7 @@ class ProactiveRepository:
                               m.text AS source_text FROM memories a
                        JOIN messages m ON m.id=a.source_message_id
                        LEFT JOIN message_provenance p ON p.message_id=m.id
-                       WHERE a.superseded='0' AND (m.channel GLOB 'wechat:*' OR m.channel='debug')
+                       WHERE a.superseded='0' AND (m.channel GLOB 'wechat:*' OR m.channel GLOB 'im:*' OR m.channel='debug')
                          AND (p.message_id IS NULL OR
                              (p.memory_eligible=1 AND p.verified_owner=1 AND p.is_synthetic=0
                               AND p.is_standalone=1 AND p.channel=m.channel))
@@ -665,7 +699,7 @@ class ProactiveRepository:
         payload = act['payload']
         if probe['outcome'] == 'new':
             return not payload.get('conflict')
-        if not payload.get('conflict'):
+        if probe['outcome'] != 'conflict' or not payload.get('conflict'):
             return False
         existing_id = payload.get('existing_memory_id')
         if existing_id and existing_id != probe['existing_id']:
@@ -726,7 +760,8 @@ class ProactiveRepository:
                     )
                     msg = f'已新增长期记忆：「{mem["text"]}」。可发送 /proactive undo {key} 撤销。'
                 else:
-                    mem = self.update_memory(probe['existing_id'], fact_text, topic=topic, require_enabled=True)
+                    mem = self.update_memory(probe['existing_id'], fact_text, topic=topic, require_enabled=True,
+                                             source_message_id=src_mid)
                     msg = f'已确认更新既有记忆：「{mem["text"]}」。旧内容已保存在版本历史中。'
             elif act['kind'] == 'memory_hygiene':
                 if not self.memory_enabled():
@@ -774,6 +809,12 @@ class ProactiveRepository:
             elif act['kind'] == 'followup_draft':
                 if self._followup_sibling_already_handled(act):
                     raise ValueError('同组跟进草稿已经顺提或处理过了。')
+                if self._is_followup_resolved_by_later_turn_conn(self.db, act):
+                    self.db.execute(
+                        "UPDATE proactive_actions SET status='invalidated', updated_at=? WHERE id=?",
+                        (when, key),
+                    )
+                    raise ValueError('该跟进草稿已被你后续的取消或完成消息关闭。')
                 title = str(payload.get('title') or act['title'] or '').replace('是否需要跟进：', '').strip()[:120]
                 src_mid = str(act['evidence_ids'][0]) if act['evidence_ids'] else ''
                 if act['source_item_id']:
@@ -787,6 +828,11 @@ class ProactiveRepository:
                 else:
                     raise ValueError('跟进草稿缺少原始消息，无法创建待办。')
                 self._invalidate_sibling_followup_duplicates(act, when)
+            elif act['kind'] == 'local_advisory':
+                # Purely informational local note/advisory: side-effect-free acknowledgement (never creates items/reminders).
+                if not self._proactive_context_eligible(act, proactive_policy.to_shanghai(when)):
+                    raise ValueError('本地提示的来源或安排已变化。')
+                msg = f'已标记本地提示「{act["title"][:48]}」为已知晓。'
             elif act['kind'] == 'watch_alert':
                 self.db.execute(
                     """UPDATE watch_events SET status='delivered', updated_at=?
@@ -940,7 +986,154 @@ class ProactiveRepository:
             )
             return dict(self.db.execute('SELECT * FROM proactive_deliveries WHERE id=?', (did,)).fetchone())
 
-    def _check_proactive_delivery_eligibility(self, drow, arow, now_sh):
+    def _active_travel_zones_conn(self, conn, now_sh, *, max_age_days=7):
+        cutoff = (now_sh.astimezone(timezone.utc) - timedelta(days=max(1, int(max_age_days)))).isoformat(timespec='seconds')
+        floor_row = conn.execute("SELECT value FROM meta WHERE key='memory_cleared_floor'").fetchone()
+        floor = int(floor_row[0]) if floor_row and str(floor_row[0]).isdigit() else 0
+        rows = conn.execute(
+            """SELECT m.rowid AS source_order, m.text, m.created_at, m.channel, m.result
+               FROM messages m
+               INNER JOIN message_provenance p ON p.message_id = m.id
+               WHERE m.rowid > ? AND m.created_at >= ?
+                 AND p.verified_owner = 1 AND p.is_synthetic = 0 AND COALESCE(p.memory_eligible, 1) = 1
+                 AND m.channel NOT IN ('inbox', 'dashboard')
+               ORDER BY m.created_at DESC, m.rowid DESC LIMIT 40""",
+            (floor, cutoff),
+        ).fetchall()
+        msgs = []
+        for r in rows:
+            res_obj = {}
+            if r['result']:
+                try:
+                    res_obj = json.loads(r['result'])
+                except ValueError:
+                    res_obj = {}
+            if isinstance(res_obj, dict) and res_obj.get('control_turn'):
+                continue
+            txt = r['text'] or ''
+            if personal.contains_secret(txt):
+                continue
+            msgs.append({
+                'source_order': r['source_order'],
+                'text': txt[:400],
+                'created_at': r['created_at'],
+                'verified_owner': True,
+                'is_synthetic': False,
+            })
+        return proactive_policy.extract_active_travel_zones(msgs, now_sh, max_age_days=max_age_days)
+
+    def active_travel_zones(self, now=None, *, max_age_days=7):
+        """Return bounded active non-Shanghai travel IANA zones from recent verified owner turns."""
+        now_sh = proactive_policy.to_shanghai(now)
+        with self.read_connection() as conn:
+            return self._active_travel_zones_conn(conn, now_sh, max_age_days=max_age_days)
+
+    def _later_verified_turns_conn(self, conn, source_message_id):
+        """Stream eligible owner turns in ingest order, including an in-progress incoming turn."""
+        rows = conn.execute(
+            f"""SELECT m.rowid AS source_order, m.text, m.created_at
+               FROM messages m
+               JOIN message_provenance p ON p.message_id=m.id AND p.channel=m.channel
+               WHERE m.rowid > (SELECT rowid FROM messages WHERE id=?)
+                 AND p.verified_owner = 1 AND p.is_synthetic = 0 AND COALESCE(p.memory_eligible, 1) = 1
+                 AND m.channel NOT IN ('inbox', 'dashboard')
+                 AND COALESCE(({_MESSAGE_CONTROL_KIND}), '') = ''
+               ORDER BY m.rowid""", (source_message_id,),
+        )
+        for row in rows:
+            if row['text'] and not personal.contains_secret(row['text']):
+                yield row
+
+    def _resolved_followups_before_rowid(self, conn, text, resolver_rowid):
+        drafts = conn.execute(
+            """SELECT a.id, src.id AS source_id FROM proactive_actions a
+               JOIN messages src ON src.id=CASE WHEN json_valid(a.evidence_json)
+                                               THEN json_extract(a.evidence_json, '$[0]') END
+               WHERE a.kind='followup_draft' AND a.source_item_id=''
+                 AND a.status IN ('ready','surfaced','pending_delivery') AND src.rowid < ?""",
+            (resolver_rowid,),
+        ).fetchall()
+        if not drafts:
+            return []
+        # Replay the source turns as of this resolver, even if its strongest match never
+        # produced a draft or that draft was invalidated by an earlier scan.
+        horizon_days = (proactive_policy.DEFAULT_SCAN_WINDOW_HOURS + proactive_policy.ACTION_EXPIRY_HOURS) / 24
+        turns = conn.execute(
+            f"""SELECT m.id, m.text FROM messages m
+                JOIN message_provenance p ON p.message_id=m.id AND p.channel=m.channel
+                WHERE m.rowid < :resolver
+                  AND julianday(m.created_at) >= (SELECT julianday(created_at) - :days FROM messages WHERE rowid=:resolver)
+                  AND m.rowid > COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='memory_cleared_floor'),0)
+                  AND NOT EXISTS (SELECT 1 FROM memory_forgotten_terms f
+                                  WHERE f.source_message_id=m.id AND f.through_rowid>=m.rowid)
+                  AND p.verified_owner=1 AND p.is_synthetic=0 AND COALESCE(p.memory_eligible,1)=1
+                  AND m.channel NOT IN ('inbox','dashboard') AND COALESCE(({_MESSAGE_CONTROL_KIND}), '')=''
+                ORDER BY m.rowid""", {'resolver': resolver_rowid, 'days': horizon_days},
+        )
+        pairs = [(msg['id'], snippet) for msg, snippet in proactive_policy.active_open_loop_sources(turns)]
+        matched, _ = proactive_policy.find_uniquely_resolved_candidates(text, pairs)
+        return [draft['id'] for draft in drafts if draft['source_id'] in matched]
+
+    def _is_followup_resolved_by_later_turn_conn(self, conn, act):
+        evidence_ids = act.get('evidence_ids')
+        if act.get('kind') != 'followup_draft' or act.get('source_item_id') or not evidence_ids:
+            return False
+        for turn in self._later_verified_turns_conn(conn, evidence_ids[0]):
+            if proactive_policy.classify_open_loop_resolution(turn['text']):
+                if act['id'] in self._resolved_followups_before_rowid(conn, turn['text'], turn['source_order']):
+                    return True
+        return False
+
+    def invalidate_resolved_followup_drafts_for_text(self, text, *, resolver_message_id, now_iso=None):
+        """Invalidate a uniquely matched unconfirmed followup_draft when a verified owner turn cancels/completes it."""
+        if not proactive_policy.classify_open_loop_resolution(text):
+            return []
+        when = now_iso or current_now_iso()
+        invalidated = []
+        with self.transaction():
+            resolver = self.db.execute('SELECT rowid FROM messages WHERE id=?', (resolver_message_id,)).fetchone()
+            if resolver is None:
+                return []
+            matched = self._resolved_followups_before_rowid(self.db, text, resolver[0])
+            for aid in sorted(matched):
+                self.db.execute(
+                    "UPDATE proactive_actions SET status='invalidated', updated_at=? WHERE id=?",
+                    (when, aid),
+                )
+                delivery_fsm.cancel_proactive_deliveries(
+                    self.db, lane='normal', reason='followup_resolved', when=when,
+                    where_sql='action_id=?', params=(aid,),
+                )
+                invalidated.append(aid)
+        return invalidated
+
+    def downgrade_deferred_research_topic(self, topic_key, *, now_iso=None):
+        """Downgrade ready L1 or unsent L2 research actions for topic_key to silent L0 on explicit owner deferral."""
+        when = now_iso or current_now_iso()
+        if not topic_key:
+            return 0
+        with self.transaction():
+            rows = self.db.execute(
+                """SELECT id, tier, status FROM proactive_actions
+                   WHERE topic_key=? AND kind='research'
+                     AND ((tier='L1' AND status='ready') OR (tier='L2' AND status='pending_delivery'))""",
+                (topic_key,),
+            ).fetchall()
+            changed = 0
+            for r in rows:
+                if r['status'] == 'pending_delivery':
+                    delivery_fsm.cancel_proactive_deliveries(
+                        self.db, lane='all', reason='owner_deferred', when=when,
+                        where_sql='action_id=?', params=(r['id'],),
+                    )
+                cur = self.db.execute(
+                    "UPDATE proactive_actions SET tier='L0', status='ready', updated_at=? WHERE id=?",
+                    (when, r['id']),
+                )
+                changed += cur.rowcount
+            return changed
+
+    def _check_proactive_delivery_eligibility(self, drow, arow, now_sh, *, extra_quiet_zones=None):
         """Re-verify every proactive policy gate immediately before offering or sending a delivery."""
         cfg = self.proactive_config()
         if cfg['level'] != 'balanced' or cfg['max_l2_per_day'] <= 0:
@@ -958,6 +1151,41 @@ class ProactiveRepository:
                     return False, 'source_item_closed'
             except KeyError:
                 return False, 'source_item_missing'
+
+        rsi_prof = (
+            None if getattr(self, 'tenant_mode', False)
+            else (self._active_rsi_profile_conn(self.db) if hasattr(self, '_active_rsi_profile_conn') else None)
+        )
+        cd_mult = rsi_policy.effective_cooldown_multiplier(rsi_prof) if rsi_prof is not None else 1.0
+        if rsi_prof is not None and arow['kind'] in (rsi_prof.get('kind_tier_caps') or {}):
+            kind_cap = rsi_policy.effective_kind_cap(rsi_prof, arow['kind'])
+            if kind_cap == 'L0':
+                return False, 'rsi_kind_cap_l0'
+            if kind_cap == 'L1':
+                return False, 'rsi_kind_cap_l1'
+
+        try:
+            payload = json.loads(arow['payload_json']) if arow['payload_json'] else {}
+            if not isinstance(payload, dict):
+                payload = {}
+        except ValueError:
+            payload = {}
+
+        if rsi_prof is not None:
+            eff_thresh = rsi_policy.effective_l2_threshold(rsi_prof)
+            raw_val = payload.get('value_score')
+            if raw_val is None and arow['kind'] == 'watch_alert' and payload.get('materiality_score') is not None:
+                try:
+                    raw_val = min(1.0, float(payload['materiality_score']) / 100.0)
+                except (TypeError, ValueError):
+                    raw_val = None
+            if raw_val is not None:
+                try:
+                    if float(raw_val) < eff_thresh:
+                        return False, 'rsi_below_l2_threshold'
+                except (TypeError, ValueError):
+                    pass
+
         if arow['kind'] == 'watch_alert':
             with self.read_connection() as conn:
                 members = conn.execute(
@@ -965,7 +1193,7 @@ class ProactiveRepository:
                 ).fetchall()
             member_keys = [m['topic_key'] for m in members] or [drow['topic_key']]
             for mk in member_keys:
-                if not self.is_watch_topic_deliverable(mk, now=now_sh):
+                if not self.is_watch_topic_deliverable(mk, now=now_sh, cooldown_multiplier=cd_mult):
                     return False, 'watch_member_invalid'
         else:
             tstate = self.get_proactive_thread(drow['topic_key'])
@@ -973,10 +1201,23 @@ class ProactiveRepository:
                 return False, 'topic_muted'
             if tstate and tstate.get('last_surfaced_at'):
                 elapsed = (now_sh - proactive_policy.to_shanghai(tstate['last_surfaced_at'])).total_seconds()
-                if elapsed < proactive_policy.topic_cooldown_seconds(tstate):
+                if elapsed < proactive_policy.topic_cooldown_seconds(tstate, multiplier=cd_mult):
                     return False, 'topic_cooldown'
-        if proactive_policy.is_in_quiet_hours(now_sh, cfg['quiet_hours']):
+        tz_extra = extra_quiet_zones
+        if tz_extra is None:
+            tz_extra = self._active_travel_zones_conn(self.db, now_sh)
+        if proactive_policy.is_in_quiet_hours(now_sh, cfg['quiet_hours'], extra_zones=tz_extra):
             return False, 'quiet_hours'
+        if rsi_prof is not None:
+            raw_urg = payload.get('urgency')
+            if raw_urg is None and arow['kind'] == 'watch_alert' and payload.get('materiality_score') is not None:
+                try:
+                    raw_urg = min(1.0, float(payload['materiality_score']) / 100.0)
+                except (TypeError, ValueError):
+                    raw_urg = 0.60
+            urg_val = 0.60 if raw_urg is None else raw_urg
+            if rsi_policy.is_outside_preferred_active_hours(now_sh, rsi_prof, urgency=urg_val):
+                return False, 'rsi_outside_active_hours'
         last_act = self.proactive_last_owner_activity()
         if last_act:
             act_elapsed = (now_sh - proactive_policy.to_shanghai(last_act)).total_seconds()
@@ -1003,13 +1244,20 @@ class ProactiveRepository:
         )
 
     def _handle_ineligible_delivery(self, delivery, action, reason, when):
-        """Release a permanent rejection or active-chat downgrade under the caller's write transaction."""
+        """Release a permanent rejection, RSI downgrade, active-chat downgrade, or stale reservation under writer tx."""
         if reason == 'active_chat_deferral' and action is not None and action['status'] == 'pending_delivery':
             reason = 'deferred_to_l1'
             self.db.execute(
                 "UPDATE proactive_actions SET tier='L1', status='ready', updated_at=? WHERE id=?",
                 (when, action['id']),
             )
+        elif reason in ('rsi_kind_cap_l0', 'rsi_kind_cap_l1', 'rsi_below_l2_threshold'):
+            target_tier = 'L0' if reason == 'rsi_kind_cap_l0' else 'L1'
+            if action is not None and action['status'] == 'pending_delivery':
+                self.db.execute(
+                    "UPDATE proactive_actions SET tier=?, status='ready', updated_at=? WHERE id=?",
+                    (target_tier, when, action['id']),
+                )
         elif reason in ('expired', 'source_item_closed', 'source_item_missing', 'topic_muted',
                         'action_inactive', 'watch_member_invalid', 'invalid_lane'):
             self.db.execute(
@@ -1017,6 +1265,13 @@ class ProactiveRepository:
                 ('expired' if reason == 'expired' else 'invalidated', when, delivery['action_id']),
             )
         else:
+            # For RSI active-hours deferral, release stale reservation back to pending so it
+            # neither holds a ghost quota slot nor dies permanently; keep legacy quiet_hours reservation semantics intact.
+            if reason == 'rsi_outside_active_hours' and delivery['status'] in ('reserved', 'watch_reserved'):
+                pending_st = 'watch_pending' if delivery['status'] == 'watch_reserved' else 'pending'
+                return delivery_fsm.transition_proactive_delivery(
+                    self.db, delivery['id'], pending_st, operation='release', when=when, reserved_at=None,
+                )
             return delivery
         self.db.execute(
             """UPDATE watch_events SET status='hold_l0', editorial_decision=?, updated_at=?
@@ -1048,8 +1303,8 @@ class ProactiveRepository:
         now_str = now_sh.astimezone(timezone.utc).isoformat(timespec='seconds')
         cap = max(1, min(int(limit), 50))
         offered = []
-
         def _scan(conn, *, mutate):
+            travel_zones = None
             last_rowid = 0
             while len(offered) < cap:
                 rows = conn.execute(
@@ -1061,6 +1316,8 @@ class ProactiveRepository:
                 ).fetchall()
                 if not rows:
                     break
+                if travel_zones is None:
+                    travel_zones = self._active_travel_zones_conn(conn, now_sh)
                 for row in rows:
                     last_rowid = int(row['_q_rowid'])
                     drow = dict(row)
@@ -1075,7 +1332,9 @@ class ProactiveRepository:
                         if filter_connector_id and target.get('connector_id') != filter_connector_id:
                             # Foreign connector row: skip WITHOUT mutating delivery, action, or Watch event.
                             continue
-                    ok, reason = self._check_proactive_delivery_eligibility(drow, arow, now_sh)
+                    ok, reason = self._check_proactive_delivery_eligibility(
+                        drow, arow, now_sh, extra_quiet_zones=travel_zones,
+                    )
                     if not ok:
                         if mutate:
                             self._handle_ineligible_delivery(drow, arow, reason, now_str)
@@ -1117,7 +1376,8 @@ class ProactiveRepository:
                 return {'delivery': dict(drow), 'active': False, 'reason': 'no_recipient', 'target': target, 'attempt_id': ''}
             if drow['status'] not in delivery_fsm.PRE_DISPATCH_STATES:
                 return {'delivery': dict(drow), 'active': False, 'reason': f'status_{drow["status"]}', 'target': target, 'attempt_id': ''}
-            ok, reason = self._check_proactive_delivery_eligibility(drow, arow, now_sh)
+            travel_zones = self._active_travel_zones_conn(self.db, now_sh)
+            ok, reason = self._check_proactive_delivery_eligibility(drow, arow, now_sh, extra_quiet_zones=travel_zones)
             attempt_id = ''
             if ok:
                 # Permanently mark dispatched AND record winning send attempt identity atomically!
@@ -1229,6 +1489,31 @@ class ProactiveRepository:
                 )
             return updated
 
+    def advisory_plan_cancelled(self, advisory):
+        payload = advisory.get('payload') or {}
+        if payload.get('advisory_type') not in ('schedule_overlap', 'passport_validity'):
+            return False
+        evidence = advisory.get('evidence_ids') or []
+        if not evidence:
+            return False
+        with self.read_connection() as conn:
+            return any(proactive_policy.advisory_plan_cancelled(payload, turn['text'], turn['created_at'])
+                       for turn in self._later_verified_turns_conn(conn, evidence[0]))
+
+    def invalidate_cancelled_advisories(self, now_iso):
+        with self.transaction():
+            rows = self.db.execute(
+                """SELECT * FROM proactive_actions WHERE kind='local_advisory' AND status IN ('ready','surfaced')
+                   AND (expires_at IS NULL OR proactive_after(expires_at, ?))""", (now_iso,)
+            ).fetchall()
+            for row in rows:
+                if self.advisory_plan_cancelled(self._proactive_action_row(row)):
+                    # A fresh commitment to the same trip may later reuse its destination/date key.
+                    self.db.execute(
+                        """UPDATE proactive_actions SET status='invalidated', updated_at=?,
+                           dedupe_key=dedupe_key || ':cancelled:' || id WHERE id=?""", (now_iso, row['id'])
+                    )
+
     def _proactive_context_eligible(self, act, now_sh):
         with self.read_connection() as conn:
             if act['expires_at'] and now_sh >= proactive_policy.to_shanghai(act['expires_at']):
@@ -1238,6 +1523,51 @@ class ProactiveRepository:
                     return False
                 if act['source_item_id'] and not self.is_stuck_task_eligible(act['source_item_id'], now=now_sh):
                     return False
+                if not act['source_item_id'] and self._is_followup_resolved_by_later_turn_conn(conn, act):
+                    return False
+            elif act['kind'] == 'local_advisory':
+                adv_type = str((act.get('payload') or {}).get('advisory_type') or '')
+                pl = act.get('payload') or {}
+                if self.advisory_plan_cancelled(act):
+                    return False
+                if adv_type == 'schedule_overlap':
+                    if not act['source_item_id']:
+                        return False
+                    irow = conn.execute(
+                        "SELECT title, due_at, status FROM items WHERE id=?", (act['source_item_id'],)
+                    ).fetchone()
+                    if (irow is None or irow['status'] not in ('open', 'waiting')
+                            or (pl.get('expected_item_title') and irow['title'] != pl['expected_item_title'])
+                            or (pl.get('expected_item_due_at') is not None and (irow['due_at'] or '') != (pl['expected_item_due_at'] or ''))):
+                        return False
+                elif adv_type == 'passport_validity':
+                    if not self.memory_enabled():
+                        return False
+                    mid = str(pl.get('memory_id') or '')
+                    mrow = conn.execute(
+                        "SELECT updated_at FROM memories WHERE id=? AND superseded='0'", (mid,)
+                    ).fetchone() if mid else None
+                    if mrow is None or (mrow['updated_at'] or '') != str(pl.get('expected_memory_updated_at') or ''):
+                        return False
+                elif adv_type == 'inbox_reference_prep':
+                    if act['source_item_id']:
+                        irow = conn.execute(
+                            "SELECT status FROM items WHERE id=?", (act['source_item_id'],)
+                        ).fetchone()
+                        if irow is None or irow['status'] not in ('open', 'waiting'):
+                            return False
+                    inb_ids = [str(x) for x in (pl.get('inbox_ids') or []) if x]
+                    if len(inb_ids) < 2:
+                        return False
+                    try:
+                        q_marks = ','.join('?' for _ in inb_ids)
+                        found = conn.execute(
+                            f'SELECT COUNT(*) FROM inbox_entries WHERE id IN ({q_marks})', tuple(inb_ids)
+                        ).fetchone()[0]
+                        if int(found) < len(inb_ids):
+                            return False
+                    except sqlite3.OperationalError:
+                        return False
             elif act['source_item_id'] and not conn.execute(
                 "SELECT 1 FROM items WHERE id=? AND status IN ('open','waiting')", (act['source_item_id'],)
             ).fetchone():
@@ -1320,12 +1650,27 @@ class ProactiveRepository:
                 return {'briefs': [], 'nudge': None, 'skipped_contended': False}
             q_kws = set(k.casefold() for k in personal.extract_keywords(text or '', 'other') if len(k) >= 2)
             q_norm = personal.normalized(text or '')
+            # Pre-compute any open followup_draft resolved by the current incoming turn itself (never surface on cancel turn!).
+            resolved_now = set()
+            if text and proactive_policy.classify_open_loop_resolution(text):
+                fu_pairs = [
+                    (r['id'], f"{r['title']} {r['result_text']}")
+                    for r in rows if r['kind'] == 'followup_draft' and not (r['source_item_id'] or '')
+                ]
+                if fu_pairs:
+                    resolved_now, _ = proactive_policy.find_uniquely_resolved_candidates(text, fu_pairs)
             briefs = []
             best_nudge = None
             best_score = 0.0
+            rsi_prof = (
+                None if getattr(self, 'tenant_mode', False)
+                else (self._active_rsi_profile_conn(conn) if hasattr(self, '_active_rsi_profile_conn') else None)
+            )
             for row in rows:
                 act = self._proactive_action_row(row)
                 if not self._im_channel_allows_chat(act.get('source_channel') or '', channel):
+                    continue
+                if act['id'] in resolved_now:
                     continue
                 if not self._proactive_context_eligible(act, now_sh):
                     continue
@@ -1348,7 +1693,8 @@ class ProactiveRepository:
                         'summary': (act.get('payload') or {}).get('summary') or act['result_text'][:300],
                         'sources': (act.get('payload') or {}).get('sources') or [],
                     })
-                if act['tier'] == 'L1' and score > best_score:
+                l1_capped_l0 = (rsi_prof is not None and rsi_policy.effective_kind_cap(rsi_prof, act['kind']) == 'L0')
+                if act['tier'] == 'L1' and not l1_capped_l0 and score > best_score:
                     best_score = score
                     best_nudge = act
             return {'briefs': briefs, 'nudge': best_nudge, 'skipped_contended': False}
@@ -1365,6 +1711,9 @@ class ProactiveRepository:
             act = self._proactive_action_row(row)
             if channel is not None and not self._im_channel_allows_chat(act.get('source_channel') or '', channel):
                 return None
+            if not getattr(self, 'tenant_mode', False) and hasattr(self, '_active_rsi_profile_conn'):
+                if rsi_policy.effective_kind_cap(self._active_rsi_profile_conn(self.db), act['kind']) == 'L0':
+                    return None
             if not self._proactive_context_eligible(act, proactive_policy.to_shanghai(when)):
                 return None
             self.db.execute(
@@ -1444,15 +1793,20 @@ class ProactiveRepository:
             cfg = self.proactive_config()
             quota = self.proactive_quota_state(now_sh)
             threads = self.list_proactive_threads(limit=10, now=now_sh)
-            actions = [
-                {
+            actions = []
+            for a in self.list_proactive_actions(limit=15):
+                title, detail = a['title'], a['result_text'][:400]
+                if a['kind'] == 'local_advisory' and (
+                    cfg['level'] == 'off' or a['status'] not in ('ready', 'surfaced')
+                    or not self._proactive_context_eligible(a, now_sh)
+                ):
+                    title, detail = '本地提示', ''
+                actions.append({
                     'id': a['id'], 'topic_key': a['topic_key'], 'kind': a['kind'],
-                    'tier': a['tier'], 'status': a['status'], 'title': a['title'],
-                    'result_text': a['result_text'][:400], 'created_at': a['created_at'],
+                    'tier': a['tier'], 'status': a['status'], 'title': title,
+                    'result_text': detail, 'created_at': a['created_at'],
                     'surfaced_at': a.get('surfaced_at'), 'expires_at': a.get('expires_at'),
-                }
-                for a in self.list_proactive_actions(limit=15)
-            ]
+                })
             last_run = self.latest_proactive_run()
             last_owner = self.proactive_last_owner_activity()
         return {

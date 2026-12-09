@@ -19,10 +19,10 @@ DELIVERY_STATES = (
 # Authoritative state transition table: every proactive_deliveries status mutation MUST be in this table.
 ALLOWED_DELIVERY_TRANSITIONS = {
     'pending': frozenset({'reserved', 'dispatched', 'cancelled', 'sent', 'failed', 'blocked', 'uncertain'}),
-    'reserved': frozenset({'reserved', 'dispatched', 'cancelled', 'sent', 'failed', 'blocked', 'uncertain'}),
+    'reserved': frozenset({'pending', 'reserved', 'dispatched', 'cancelled', 'sent', 'failed', 'blocked', 'uncertain'}),
     'dispatched': frozenset({'sent', 'failed', 'blocked', 'uncertain'}),
     'watch_pending': frozenset({'watch_reserved', 'watch_dispatched', 'cancelled', 'sent', 'failed', 'blocked', 'uncertain'}),
-    'watch_reserved': frozenset({'watch_reserved', 'watch_dispatched', 'cancelled', 'sent', 'failed', 'blocked', 'uncertain'}),
+    'watch_reserved': frozenset({'watch_pending', 'watch_reserved', 'watch_dispatched', 'cancelled', 'sent', 'failed', 'blocked', 'uncertain'}),
     'watch_dispatched': frozenset({'sent', 'failed', 'blocked', 'uncertain'}),
     'cancelled': frozenset({'sent', 'failed', 'blocked', 'uncertain'}),
     'sent': frozenset({'sent'}),
@@ -38,6 +38,10 @@ ALLOWED_TRANSITIONS_BY_OP = {
         'reserved': frozenset({'reserved'}),
         'watch_pending': frozenset({'watch_reserved'}),
         'watch_reserved': frozenset({'watch_reserved'}),
+    },
+    'release': {
+        'reserved': frozenset({'pending'}),
+        'watch_reserved': frozenset({'watch_pending'}),
     },
     'authorize': {
         'pending': frozenset({'dispatched'}),

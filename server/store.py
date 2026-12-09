@@ -51,10 +51,12 @@ from .store_jobs import JobsRepository
 from .store_memory import MemoryRepository
 from .store_migrations import MIGRATIONS, SCHEMA_VERSION
 from .store_proactive import ProactiveRepository
+from .store_rsi import RsiRepository
 from .store_watch import WatchRepository
 
 
 class Store(
+    RsiRepository,
     ItemsRepository,
     MemoryRepository,
     ProactiveRepository,
@@ -63,4 +65,4 @@ class Store(
     ImConnectorsRepository,
     StoreBase,
 ):
-    """Backward-compatible storage facade assembling the 6 domain repositories."""
+    """Backward-compatible storage facade assembling the 7 domain repositories."""

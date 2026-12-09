@@ -16,11 +16,13 @@ import urllib.error
 import urllib.request
 
 from .service_tokens import read_service_token
+from .sse import DEFAULT_IDLE_TIMEOUT_SECONDS, SSEError, SSEStreamError, is_sse_content_type, read_sse_stream
 from .telemetry import parse_retry_after, sanitize_label
 
 
 COMPOSE_ORIGIN = 'pa-gemini-proxy:8784'
 MAX_RESPONSE_BYTES = 12 * 1024 * 1024
+MAX_FOREGROUND_TIMEOUT = 3600.0
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -28,15 +30,20 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+TIMEOUT_SOURCES = frozenset({'local_slice', 'cli_deadline', 'upstream_504'})
+
+
 class GeminiAPIClientError(Exception):
     def __init__(self, message, *, stage='provider', kind='unknown',
-                 upstream_status='none', http_status=None, retry_after_seconds=None):
+                 upstream_status='none', http_status=None, retry_after_seconds=None,
+                 timeout_source=''):
         super().__init__(message)
         self.stage = sanitize_label('stage', stage)
         self.kind = sanitize_label('kind', kind)
         self.upstream_status = sanitize_label('status', upstream_status)
         self.http_status = http_status
         self.retry_after_seconds = retry_after_seconds
+        self.timeout_source = timeout_source if timeout_source in TIMEOUT_SOURCES else ''
 
 
 def validate_proxy_origin(value: str) -> str:
@@ -66,19 +73,17 @@ class GeminiAPIClient:
         self.directory = Path(state_dir).resolve()
         self.client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         self._cooldown_lock = threading.Lock()
-        self._cooldowns: dict[str, tuple[float, str]] = {}
+        self._cooldowns: dict[str, dict[str, float]] = {}
 
     def in_cooldown(self, scope: str) -> float:
         """Return remaining cooldown seconds (>0) if `scope` recently hit rate limit / overload."""
         now = time.monotonic()
         with self._cooldown_lock:
-            entry = self._cooldowns.get(scope)
-            if entry is None:
-                return 0.0
-            if entry[0] <= now:
+            expires = max(self._cooldowns.get(scope, {}).values(), default=0.0)
+            if expires <= now:
                 self._cooldowns.pop(scope, None)
                 return 0.0
-            return round(entry[0] - now, 1)
+            return round(expires - now, 1)
 
     def reset_cooldowns(self) -> None:
         with self._cooldown_lock:
@@ -92,6 +97,8 @@ class GeminiAPIClient:
             base = 45.0
             max_cap = 120.0
         elif exc.kind == 'provider_timeout':
+            if getattr(exc, 'timeout_source', '') in ('local_slice', 'cli_deadline'):
+                return
             base = 30.0
             max_cap = 90.0
         else:
@@ -104,12 +111,15 @@ class GeminiAPIClient:
                 dur = base
         with self._cooldown_lock:
             expires = time.monotonic() + dur
-            if expires >= self._cooldowns.get(scope, (0.0, ''))[0]:
-                self._cooldowns[scope] = (expires, exc.kind)
+            by_kind = self._cooldowns.setdefault(scope, {})
+            by_kind[exc.kind] = max(expires, by_kind.get(exc.kind, 0.0))
 
-    def _clear_cooldown(self, scope: str) -> None:
+    def _clear_cooldown(self, scope: str, *, preserve_quota: bool = False) -> None:
+        now = time.monotonic()
         with self._cooldown_lock:
-            self._cooldowns.pop(scope, None)
+            by_kind = self._cooldowns.pop(scope, {})
+            if preserve_quota and by_kind.get('provider_quota', 0.0) > now:
+                self._cooldowns[scope] = {'provider_quota': by_kind['provider_quota']}
 
     def config_path(self) -> Path:
         return self.directory / 'gemini_api.json'
@@ -146,6 +156,38 @@ class GeminiAPIClient:
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             raise GeminiAPIClientError('Gemini API 私有配置或令牌不可用。', stage='backend', kind='proxy_config') from None
 
+    @staticmethod
+    def _raise_error_doc(code: int, doc: object, *, retry_hdr=None) -> None:
+        stage, kind, up_status, retry_after, timeout_source = 'provider', 'unknown', str(code), retry_hdr, ''
+        msg = f'Gemini API 请求失败（HTTP {code}）。'
+        saw_up_status = False
+        if isinstance(doc, dict):
+            meta = doc['error'] if isinstance(doc.get('error'), dict) else doc
+            if isinstance(meta.get('message'), str) and meta['message'].strip():
+                msg = meta['message'][:300]
+            if isinstance(meta.get('stage'), str):
+                stage = meta['stage']
+            if isinstance(meta.get('kind'), str):
+                kind = meta['kind']
+            if meta.get('upstream_status') is not None:
+                up_status = str(meta['upstream_status'])
+                saw_up_status = True
+            if isinstance(meta.get('timeout_source'), str) and meta['timeout_source'] in TIMEOUT_SOURCES:
+                timeout_source = meta['timeout_source']
+            if meta.get('retry_after_seconds') is not None:
+                parsed_ra = parse_retry_after(meta['retry_after_seconds'])
+                if parsed_ra is not None:
+                    retry_after = parsed_ra
+        if timeout_source in ('local_slice', 'cli_deadline') and not saw_up_status:
+            up_status = 'none'
+        if code in (401, 403):
+            stage, kind = 'worker', 'backend_auth'
+        raise GeminiAPIClientError(
+            msg, stage=stage, kind=kind, upstream_status=up_status,
+            http_status=code, retry_after_seconds=retry_after,
+            timeout_source=timeout_source,
+        ) from None
+
     def _request(self, method: str, route: str, payload=None, *, timeout: float = 90.0,
                  extra_headers: dict | None = None, expected_origin: str | None = None) -> dict:
         origin, token = self._endpoint()
@@ -161,14 +203,33 @@ class GeminiAPIClient:
         try:
             seconds = float(timeout)
             if not math.isfinite(seconds) or seconds <= 0:
-                raise GeminiAPIClientError('Gemini API 请求时间已用尽。', kind='provider_timeout')
+                raise GeminiAPIClientError(
+                    'Gemini API 请求时间已用尽。', kind='provider_timeout',
+                    upstream_status='none', timeout_source='local_slice',
+                )
+            is_bg = headers.get('X-Personal-Agent-Priority') == 'background'
             if method == 'POST':
-                is_bg = headers.get('X-Personal-Agent-Priority') == 'background'
-                cap = 30.0 if is_bg else 180.0
+                if is_bg:
+                    cap = 30.0
+                elif route == '/v1/gemini-api/media':
+                    cap = 180.0
+                else:
+                    cap = MAX_FOREGROUND_TIMEOUT
                 inner_budget = (seconds - 1.5) if seconds > 3.0 else seconds * 0.8
                 headers['X-Personal-Agent-Timeout'] = str(min(cap, inner_budget))
+                if not is_bg and route in ('/v1/gemini-api/chat', '/v1/gemini-api/tool'):
+                    if not any(k.lower() == 'accept' for k in headers):
+                        headers['Accept'] = 'text/event-stream'
+            deadline = time.monotonic() + seconds
             req = urllib.request.Request(origin + route, data=data, headers=headers, method=method)
             with self.client.open(req, timeout=seconds) as resp:
+                resp_hdrs = getattr(resp, 'headers', None)
+                ctype = resp_hdrs.get('Content-Type') if resp_hdrs is not None else None
+                if is_sse_content_type(ctype):
+                    idle_to = getattr(self, 'sse_idle_timeout', DEFAULT_IDLE_TIMEOUT_SECONDS)
+                    return read_sse_stream(
+                        resp, idle_timeout=idle_to, deadline=deadline, max_payload_bytes=MAX_RESPONSE_BYTES,
+                    )
                 raw = resp.read(MAX_RESPONSE_BYTES + 1)
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise GeminiAPIClientError('Gemini API 响应超出大小限制。', stage='worker', kind='bad_json')
@@ -176,39 +237,33 @@ class GeminiAPIClient:
             if not isinstance(parsed, dict):
                 raise GeminiAPIClientError('Gemini API 响应格式无效。', stage='worker', kind='bad_json')
             return parsed
+        except SSEStreamError as exc:
+            self._raise_error_doc(exc.status or 502, exc.payload or {})
+        except SSEError as exc:
+            if exc.kind in ('idle_timeout', 'deadline'):
+                raise GeminiAPIClientError(
+                    'Gemini API 请求超时。', stage='provider', kind='provider_timeout',
+                    upstream_status='none', timeout_source='local_slice',
+                ) from None
+            if exc.kind in ('protocol', 'too_large'):
+                raise GeminiAPIClientError('Gemini API 响应格式无效。', stage='worker', kind='bad_json') from None
+            raise GeminiAPIClientError('无法连接 Gemini API 私有服务。', stage='worker', kind='network') from None
         except urllib.error.HTTPError as exc:
             code = exc.code
             raw_err = exc.read(8192)
             retry_hdr = parse_retry_after(exc.headers.get('Retry-After') if exc.headers else None)
             exc.close()
-            stage, kind, up_status, retry_after = 'provider', 'unknown', str(code), retry_hdr
-            msg = f'Gemini API 请求失败（HTTP {code}）。'
+            doc = {}
             try:
                 doc = json.loads(raw_err) if raw_err else {}
-                meta = doc.get('error') if isinstance(doc.get('error'), dict) else doc
-                if isinstance(meta, dict):
-                    if isinstance(meta.get('message'), str) and meta['message'].strip():
-                        msg = meta['message'][:300]
-                    if isinstance(meta.get('stage'), str):
-                        stage = meta['stage']
-                    if isinstance(meta.get('kind'), str):
-                        kind = meta['kind']
-                    if meta.get('upstream_status') is not None:
-                        up_status = str(meta['upstream_status'])
-                    if meta.get('retry_after_seconds') is not None:
-                        parsed_ra = parse_retry_after(meta['retry_after_seconds'])
-                        if parsed_ra is not None:
-                            retry_after = parsed_ra
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 pass
-            if code in (401, 403):
-                stage, kind = 'worker', 'backend_auth'
-            raise GeminiAPIClientError(
-                msg, stage=stage, kind=kind, upstream_status=up_status,
-                http_status=code, retry_after_seconds=retry_after,
-            ) from None
+            self._raise_error_doc(code, doc, retry_hdr=retry_hdr)
         except TimeoutError:
-            raise GeminiAPIClientError('Gemini API 请求超时。', stage='provider', kind='provider_timeout') from None
+            raise GeminiAPIClientError(
+                'Gemini API 请求超时。', stage='provider', kind='provider_timeout',
+                upstream_status='none', timeout_source='local_slice',
+            ) from None
         except (urllib.error.URLError, OSError, ValueError, TypeError):
             raise GeminiAPIClientError('无法连接 Gemini API 私有服务。', stage='worker', kind='network') from None
 
@@ -277,7 +332,10 @@ class GeminiAPIClient:
             res = self._request('POST', '/v1/gemini-api/tool', {'action': action, 'params': params}, timeout=timeout)
         except GeminiAPIClientError as exc:
             self._record_cooldown(scope, exc)
-            if action in ('generate', 'analyze'):
+            if action in ('generate', 'analyze') and (
+                exc.kind in ('provider_quota', 'provider_overloaded')
+                or (exc.kind == 'provider_timeout' and exc.timeout_source == 'upstream_504')
+            ):
                 self._record_cooldown('chat', exc)
             raise
         result = res.get('result')
@@ -285,5 +343,5 @@ class GeminiAPIClient:
             raise GeminiAPIClientError('Gemini API 工具返回格式无效。', stage='worker', kind='bad_json')
         self._clear_cooldown(scope)
         if action in ('generate', 'analyze'):
-            self._clear_cooldown('chat')
+            self._clear_cooldown('chat', preserve_quota=True)
         return result

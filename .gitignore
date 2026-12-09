@@ -11,6 +11,8 @@ build/
 
 # Runtime state, databases, tokens, and secrets (NEVER commit)
 .dev/
+tests/proactive_eval/external/
+tests/reports/
 .env
 .env.*
 !.env.example

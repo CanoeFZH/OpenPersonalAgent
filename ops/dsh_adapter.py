@@ -85,7 +85,7 @@ MOA_DISABLED_PLUGINS = (
     'tool-subagent-fork', 'otel', 'session-telemetry-otel',
 )
 MOA_SWARM_ONLY_PLUGINS = ('agent-team', 'tool-agent-team')
-MAX_INPUT = 256 * 1024
+MAX_INPUT = 4 * 1024 * 1024
 MOA_DEFAULT_TIMEOUT = 240
 MOA_MAX_TIMEOUT = 290
 
@@ -172,25 +172,27 @@ media_result = validate_media_analysis
 
 
 DEFAULT_REQUEST_TIMEOUT = 60.0
-MAX_REQUEST_TIMEOUT = 165.0
+DEFAULT_MEDIA_TIMEOUT = 95.0
+MAX_REQUEST_TIMEOUT = 3600.0
 REPAIR_MIN_REMAINING_SECONDS = 5.0
 
 
-def _request_timeout(timeout):
+def _request_timeout(timeout, *, media=False):
     seconds = float(timeout)
     if not math.isfinite(seconds) or seconds <= 0:
         raise ValueError('timeout 必须为正有限数值')
-    return min(seconds, MAX_REQUEST_TIMEOUT)
+    cap = DEFAULT_MEDIA_TIMEOUT if media else MAX_REQUEST_TIMEOUT
+    return min(seconds, cap)
 
 
 @contextmanager
-def _cli_deadline(timeout):
+def _cli_deadline(timeout, *, media=False):
     # The standalone adapter owns this process. The synchronous SDK applies its
     # request timeout per RPC; this timer also bounds startup and the second RPC.
     if timeout is None:
         yield None
         return
-    seconds = _request_timeout(timeout)
+    seconds = _request_timeout(timeout, media=media)
 
     def expired(*_):
         raise TimeoutError('DeepSeek Harness 执行超时')
@@ -233,7 +235,7 @@ def run_turn(harness, payload, key, directory, base_url=None, *, media=False, ti
         req_timeout = DEFAULT_REQUEST_TIMEOUT
         init_timeout = 20
     else:
-        req_timeout = _request_timeout(timeout)
+        req_timeout = _request_timeout(timeout, media=media)
         init_timeout = min(25.0 if req_timeout > DEFAULT_REQUEST_TIMEOUT else 20.0, req_timeout * 0.4)
 
     def finalize(raw_response):
@@ -482,7 +484,7 @@ def _run(args, base_url):
     key = os.environ.get('DEEPSEEK_API_KEY')
     limit = MAX_MEDIA_BODY if args.media else MAX_INPUT
     timeout = None if args.check or args.moa else args.timeout
-    with tempfile.TemporaryDirectory(prefix='pa-dsh-') as tmp, _cli_deadline(timeout) as deadline:
+    with tempfile.TemporaryDirectory(prefix='pa-dsh-') as tmp, _cli_deadline(timeout, media=args.media) as deadline:
         # The CLI is one process per call. SDK subprocesses inherit this private
         # environment, never the user's DSH_HOME, launch patches or provider URLs.
         _, home, cache, config_dir, _ = _prepare_runtime_dirs(tmp)
@@ -495,21 +497,23 @@ def _run(args, base_url):
             TMPDIR=tmp,
             LANG='en_US.UTF-8',
         )
-        harness = ensure_runtime()
         if args.check:
+            ensure_runtime()
             print('DeepSeek Harness SDK/runtime ' + VERSION)
             return
         raw = sys.stdin.buffer.read(limit + 1)
         if len(raw) > limit:
             raise ValueError('请求过长')
+        payload = json.loads(raw)
+        harness = ensure_runtime()
         if args.moa:
-            result = run_moa_turn(harness, json.loads(raw), key, tmp, base_url=base_url)
+            result = run_moa_turn(harness, payload, key, tmp, base_url=base_url)
         else:
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
                 raise TimeoutError('DeepSeek Harness 执行超时')
             result = run_turn(
-                harness, json.loads(raw), key, tmp, base_url=base_url,
+                harness, payload, key, tmp, base_url=base_url,
                 media=args.media, timeout=remaining,
             )
         print(json.dumps(result, ensure_ascii=False, separators=(',', ':'), allow_nan=False))

@@ -38,6 +38,7 @@ MAX_RPC_LINE = 1024 * 1024
 MAX_TEXT_CHARS = 512 * 1024
 MAX_UPDATES = 4096
 DEFAULT_TURN_TIMEOUT = 165.0
+MAX_TURN_TIMEOUT = 3600.0
 DEFAULT_MEDIA_TIMEOUT = 85.0
 DEFAULT_LOCK_TIMEOUT = 15.0
 
@@ -1405,7 +1406,7 @@ def run_turn(
     timeout = float(timeout)
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError('timeout 必须为正有限数值')
-    deadline = time.monotonic() + min(timeout, DEFAULT_MEDIA_TIMEOUT if media else DEFAULT_TURN_TIMEOUT)
+    deadline = time.monotonic() + min(timeout, DEFAULT_MEDIA_TIMEOUT if media else MAX_TURN_TIMEOUT)
     worker_managed = isinstance(lock_fd, int) and lock_fd >= 0
 
     def _run_locked(active_lock_fd):

@@ -58,6 +58,13 @@ ASPECT_RATIO_RE = re.compile(r'^[1-9]\d?:[1-9]\d?$')
 VOICE_RE = re.compile(r'^[a-zA-Z0-9_-]{1,64}$')
 LANGUAGE_RE = re.compile(r'^[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{2,8}){0,2}$')
 YOUTUBE_HOSTS = frozenset({'youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be'})
+TIMEOUT_SOURCES = frozenset({'local_slice', 'cli_deadline', 'upstream_504'})
+_UPSTREAM_504_RE = re.compile(
+    r'\bgateway[ \t_-]+timeout\b|'
+    r'(?:^[ \t]*|\b(?:http(?:/\d+(?:\.\d+)?)?|status|code|error|gateway)\b'
+    r'["\']?[ \t]*[:=]?[ \t]*["\']?)504\b(?!-)',
+    re.I | re.M,
+)
 SAFE_MEDIA_EXTS = frozenset({
     '.png', '.jpg', '.jpeg', '.webp', '.gif',
     '.wav', '.mp3', '.ogg', '.m4a', '.flac', '.aac',
@@ -68,8 +75,8 @@ SAFE_MEDIA_EXTS = frozenset({
 _VERSION_CACHE_LOCK = threading.Lock()
 _VERSION_CACHE: dict[str, str] = {}
 _COOLDOWN_LOCK = threading.Lock()
-# Keyed by (resolved_binary_path, target_name) -> (expires_monotonic, kind, message)
-_MODEL_COOLDOWNS: dict[tuple[str, str], tuple[float, str, str]] = {}
+# Keyed by (resolved_binary_path, target_name) -> (expires_monotonic, kind, message, upstream_status, timeout_source)
+_MODEL_COOLDOWNS: dict[tuple[str, str], tuple[float, str, str, str, str]] = {}
 
 
 def reset_model_cooldowns() -> None:
@@ -80,11 +87,15 @@ def reset_model_cooldowns() -> None:
 
 def _record_model_cooldown(binary: str, target: str, exc: 'GeminiCLIError') -> None:
     """Remember a throttled/overloaded model or managed agent so subsequent turns skip it fast."""
+    tsrc = str(getattr(exc, 'timeout_source', '') or '')
     if exc.kind == 'provider_quota':
         duration = COOLDOWN_ZERO_QUOTA_SECONDS if getattr(exc, 'zero_quota', False) else COOLDOWN_QUOTA_SECONDS
     elif exc.kind == 'provider_overloaded':
         duration = COOLDOWN_OVERLOADED_SECONDS
     elif exc.kind == 'provider_timeout':
+        # Local budget slices and unconfirmed CLI deadlines must not poison cross-turn shared cooldowns.
+        if tsrc in ('local_slice', 'cli_deadline'):
+            return
         duration = COOLDOWN_TIMEOUT_SECONDS
     else:
         return
@@ -93,11 +104,14 @@ def _record_model_cooldown(binary: str, target: str, exc: 'GeminiCLIError') -> N
             duration = max(15.0, min(COOLDOWN_ZERO_QUOTA_SECONDS, float(exc.retry_after_seconds)))
         except (TypeError, ValueError):
             pass
+    default_up = '429' if exc.kind == 'provider_quota' else ('503' if exc.kind == 'provider_overloaded' else 'none')
+    up_status = str(getattr(exc, 'upstream_status', '') or default_up)
     expires = time.monotonic() + duration
     with _COOLDOWN_LOCK:
         key = (binary, target)
-        if expires >= _MODEL_COOLDOWNS.get(key, (0.0, '', ''))[0]:
-            _MODEL_COOLDOWNS[key] = (expires, exc.kind, str(exc))
+        prev = _MODEL_COOLDOWNS.get(key)
+        if prev is None or expires >= prev[0]:
+            _MODEL_COOLDOWNS[key] = (expires, exc.kind, str(exc), up_status, tsrc)
 
 
 def _clear_model_cooldown(binary: str, target: str) -> None:
@@ -105,11 +119,11 @@ def _clear_model_cooldown(binary: str, target: str) -> None:
         _MODEL_COOLDOWNS.pop((binary, target), None)
 
 
-def _select_healthy_models(binary: str, candidates: list[str]) -> tuple[list[str], tuple[float, str, str] | None]:
+def _select_healthy_models(binary: str, candidates: list[str]) -> tuple[list[str], tuple[float, str, str, str, str] | None]:
     """Return non-cooled candidates; if all are cooling down, return ([], earliest_expiry_info)."""
     now = time.monotonic()
     healthy: list[str] = []
-    cooled: list[tuple[float, str, str]] = []
+    cooled: list[tuple[float, str, str, str, str]] = []
     with _COOLDOWN_LOCK:
         for cand in candidates:
             entry = _MODEL_COOLDOWNS.get((binary, cand))
@@ -117,7 +131,9 @@ def _select_healthy_models(binary: str, candidates: list[str]) -> tuple[list[str
                 _MODEL_COOLDOWNS.pop((binary, cand), None)
                 healthy.append(cand)
             else:
-                cooled.append((entry[0] - now, entry[1], entry[2]))
+                up = entry[3] if len(entry) >= 4 else ('429' if entry[1] == 'provider_quota' else ('503' if entry[1] == 'provider_overloaded' else 'none'))
+                tsrc = entry[4] if len(entry) >= 5 else ''
+                cooled.append((entry[0] - now, entry[1], entry[2], up, tsrc))
     if healthy:
         return healthy, None
     cooled.sort(key=lambda item: item[0])
@@ -129,8 +145,8 @@ def _active_cooled_targets(binary: str) -> list[str]:
     active: list[str] = []
     with _COOLDOWN_LOCK:
         stale = []
-        for (b, target), (exp, _kind, _msg) in _MODEL_COOLDOWNS.items():
-            if exp <= now:
+        for (b, target), entry in _MODEL_COOLDOWNS.items():
+            if entry[0] <= now:
                 stale.append((b, target))
             elif b == binary:
                 active.append(target)
@@ -139,16 +155,19 @@ def _active_cooled_targets(binary: str) -> list[str]:
     return sorted(active)
 
 
-def _raise_all_cooled(info: tuple[float, str, str] | None, *, default_msg: str = 'Gemini API 处于限流冷却期，请稍后重试。') -> None:
+def _raise_all_cooled(info: tuple | None, *, default_msg: str = 'Gemini API 处于限流冷却期，请稍后重试。') -> None:
     if info is None:
         raise GeminiCLIError(default_msg, status=503, stage='provider', kind='provider_overloaded', retryable=True)
-    rem, kind, msg = info
+    rem, kind, msg = info[0], info[1], info[2]
     status = 429 if kind == 'provider_quota' else (504 if kind == 'provider_timeout' else 502)
-    up = '429' if kind == 'provider_quota' else ('504' if kind == 'provider_timeout' else '503')
+    default_up = '429' if kind == 'provider_quota' else ('none' if kind == 'provider_timeout' else '503')
+    up = info[3] if len(info) >= 4 and info[3] else default_up
+    tsrc = info[4] if len(info) >= 5 else ''
     raise GeminiCLIError(
         msg or default_msg,
         status=status, stage='provider', kind=kind, upstream_status=up,
         retryable=False, retry_after_seconds=round(max(1.0, rem), 1),
+        timeout_source=tsrc,
     )
 
 
@@ -156,7 +175,8 @@ class GeminiCLIError(Exception):
     """Sanitized, structured error raised when a `gemini-api` CLI invocation fails."""
 
     def __init__(self, message, *, status=502, stage='provider', kind='unknown',
-                 upstream_status='none', retryable=False, retry_after_seconds=None, zero_quota=False):
+                 upstream_status='none', retryable=False, retry_after_seconds=None,
+                 zero_quota=False, timeout_source=''):
         super().__init__(message)
         self.status = int(status)
         self.stage = sanitize_label('stage', stage)
@@ -165,6 +185,7 @@ class GeminiCLIError(Exception):
         self.retryable = bool(retryable)
         self.retry_after_seconds = retry_after_seconds
         self.zero_quota = bool(zero_quota)
+        self.timeout_source = timeout_source if timeout_source in TIMEOUT_SOURCES else ''
 
 
 def resolve_binary(explicit: str | None = None) -> str | None:
@@ -190,7 +211,8 @@ def _remaining(deadline: float) -> float:
     budget = deadline - time.monotonic()
     if not math.isfinite(budget) or budget <= 0:
         raise GeminiCLIError('Gemini API CLI 执行超时。', status=504,
-                             stage='provider', kind='provider_timeout', retryable=True)
+                             stage='provider', kind='provider_timeout',
+                             upstream_status='none', retryable=True, timeout_source='local_slice')
     return budget
 
 
@@ -241,7 +263,8 @@ def _run_cli(binary: str, args: list[str], *, api_key: str, cwd: Path,
                     if remaining <= 0:
                         raise GeminiCLIError(
                             'Gemini API CLI 执行超时。', status=504,
-                            stage='provider', kind='provider_timeout', retryable=True,
+                            stage='provider', kind='provider_timeout',
+                            upstream_status='none', retryable=True, timeout_source='local_slice',
                         )
                     events = sel.select(min(remaining, 0.25))
                     if not events:
@@ -267,7 +290,8 @@ def _run_cli(binary: str, args: list[str], *, api_key: str, cwd: Path,
         except subprocess.TimeoutExpired:
             raise GeminiCLIError(
                 'Gemini API CLI 执行超时。', status=504,
-                stage='provider', kind='provider_timeout', retryable=True,
+                stage='provider', kind='provider_timeout',
+                upstream_status='none', retryable=True, timeout_source='local_slice',
             ) from None
         finally:
             # Kill descendants even if their leader exited with an inherited pipe still open.
@@ -316,11 +340,19 @@ def _classify_cli_failure(rc: int, stdout: bytes, stderr: bytes) -> GeminiCLIErr
             status=502, stage='provider', kind='provider_overloaded', upstream_status='503',
             retryable=True, retry_after_seconds=COOLDOWN_OVERLOADED_SECONDS,
         )
-    if '504' in blob or 'deadline exceeded' in blob or 'context deadline' in blob or 'timeout' in blob:
+    if _UPSTREAM_504_RE.search(blob):
         return GeminiCLIError(
-            'Gemini API 上游请求超时。',
+            'Gemini API 上游请求超时（504）。',
             status=504, stage='provider', kind='provider_timeout', upstream_status='504',
             retryable=True, retry_after_seconds=COOLDOWN_TIMEOUT_SECONDS,
+            timeout_source='upstream_504',
+        )
+    if 'deadline exceeded' in blob or 'context deadline' in blob or 'timeout' in blob:
+        return GeminiCLIError(
+            'Gemini API CLI 调用超时。',
+            status=504, stage='provider', kind='provider_timeout', upstream_status='none',
+            retryable=True, retry_after_seconds=COOLDOWN_TIMEOUT_SECONDS,
+            timeout_source='cli_deadline',
         )
     if 'returned no text' in blob or 'no text' in blob and 'transcribing' in blob:
         return GeminiCLIError(
@@ -534,8 +566,15 @@ def _model_candidates(model: str, fallback_model: str = '', *, allow_builtin_fal
     return ordered or [DEFAULT_TEXT_MODEL]
 
 
+MAX_FOREGROUND_ATTEMPT_TIMEOUT = 900.0
+
+
 def _chat_fallback_reserve(remaining: float) -> float:
-    return min(20.0, max(12.0, remaining * 0.25)) if remaining > 45.0 else 0.0
+    if remaining <= 45.0:
+        return 0.0
+    if remaining <= 120.0:
+        return min(20.0, max(12.0, remaining * 0.25))
+    return min(120.0, max(30.0, remaining * 0.25))
 
 
 def _attempt_timeout(remaining: float, *, has_more_candidates: bool, background: bool = False,
@@ -545,11 +584,15 @@ def _attempt_timeout(remaining: float, *, has_more_candidates: bool, background:
     if not foreground_long or background or remaining <= 45.0:
         cap = 25.0 if has_more_candidates else 45.0
         return min(remaining, cap)
+    if remaining <= 120.0:
+        if has_more_candidates:
+            # Give the foreground primary model (e.g. gemini-4-hydrogen) >25s on generous budgets
+            # while reserving a bounded slice for the configured fast fallback (e.g. gemini-3.5-flash).
+            return min(90.0, remaining - _chat_fallback_reserve(remaining))
+        return min(120.0, remaining)
     if has_more_candidates:
-        # Give the foreground primary model (e.g. gemini-4-hydrogen) >25s on generous budgets
-        # while reserving a bounded slice for the configured fast fallback (e.g. gemini-3.5-flash).
-        return min(90.0, remaining - _chat_fallback_reserve(remaining))
-    return min(120.0, remaining)
+        return min(MAX_FOREGROUND_ATTEMPT_TIMEOUT, remaining - _chat_fallback_reserve(remaining))
+    return min(MAX_FOREGROUND_ATTEMPT_TIMEOUT, remaining)
 
 
 def _chat_generation(binary, body_file, *, api_key, model, background, timeout, deadline):
@@ -598,6 +641,7 @@ def chat_plan(messages: list[dict], *, api_key: str, model: str = DEFAULT_TEXT_M
             if remaining <= 1.0:
                 last_err = last_err or GeminiCLIError(
                     'Gemini API CLI 剩余时间不足。', status=504, stage='provider', kind='provider_timeout',
+                    upstream_status='none', timeout_source='local_slice',
                 )
                 break
             if idx > 0 and remaining < 3.0:
@@ -660,6 +704,7 @@ def chat_plan(messages: list[dict], *, api_key: str, model: str = DEFAULT_TEXT_M
                     last_err = GeminiCLIError(
                         'Gemini API CLI 剩余时间不足，未继续执行 JSON 修复。',
                         status=504, stage='provider', kind='provider_timeout',
+                        upstream_status='none', timeout_source='local_slice',
                     )
                     if fallback_reserve:
                         continue
@@ -1024,7 +1069,11 @@ def run_tool(action: str, params: dict, *, api_key: str, model: str = DEFAULT_TE
                 for inp in inputs:
                     args.extend(['-i', inp])
                 args.extend(['--', question])
-                per_try = _attempt_timeout(_remaining(deadline), has_more_candidates=(idx + 1 < len(models_to_try)))
+                per_try = _attempt_timeout(
+                    _remaining(deadline),
+                    has_more_candidates=(idx + 1 < len(models_to_try)),
+                    foreground_long=True,
+                )
                 try:
                     rc, stdout, stderr = _run_cli(resolved, args, api_key=api_key, cwd=tmp, timeout=per_try)
                 except GeminiCLIError as exc:

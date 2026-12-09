@@ -29,11 +29,17 @@ from .store import Store, UNSET, iso, now_iso, string, strings, uid
 from .store_base import chat_text
 from .inbox import Inbox
 from .service_tokens import read_service_token
+from .sse import DEFAULT_HEARTBEAT_SECONDS, accepts_sse, stream_sse_response
 from .harnesses import Harnesses, HarnessError, PUBLIC_HEALTH_REASONS, TARGETS
+
+MAX_LONG_TURN_CONCURRENCY = 8
 from . import help_commands
 from . import memory as personal
 from .proactive_commands import normalize_action_id
 from .proactive_engine import ProactiveEngine
+from .async_downloads import AsyncDownloadManager
+from .rsi_engine import RsiEngine
+from .watch_presets import MAX_WATCH_TARGET_CHARS
 from .watch_radar import WatchRadarEngine
 from .web_access import WebAccess
 from .search_providers import load_commercial_search_config
@@ -419,6 +425,7 @@ class Application:
             self.state_dir / 'state.sqlite3', OWNER,
             expected_tenant_id=self.tenant_id,
             allow_tenant_bootstrap=bool(allow_tenant_bootstrap),
+            tenant_mode=self.tenant_mode,
         )
         managed_billing_cfg = None
         if self.tenant_mode and self.tenant_billing is not None and not allow_tenant_bootstrap:
@@ -555,6 +562,25 @@ class Application:
         self.proactive.watch = self.watch
         self.agent.proactive = self.proactive
         self.agent.watch = self.watch
+        self.rsi = (
+            None if self.tenant_mode else RsiEngine(
+                self.store, metrics=self.metrics, clock=self.agent.now,
+            )
+        )
+        self.proactive.rsi = self.rsi
+        self.agent.rsi = self.rsi
+        self.downloads = AsyncDownloadManager(
+            self.store,
+            self.inbox,
+            self.state_dir,
+            web_factory=lambda: WebAccess(
+                timeout=15, strict_tenant_egress=self.tenant_mode, search_config=None,
+            ),
+            summarizer=self.agent.summarize_downloaded_document,
+            tenant_mode=self.tenant_mode,
+            metrics=self.metrics,
+        )
+        self.agent.downloads = self.downloads
 
     def _load_metrics_token(self, explicit=None):
         if explicit is not None:
@@ -840,6 +866,8 @@ class Application:
             return {'ok': True, 'verified': False, 'stale': True, 'model': snapshot[1]}
 
     def close(self):
+        if getattr(self, 'downloads', None) is not None:
+            self.downloads.stop()
         if getattr(self, 'proactive', None) is not None:
             self.proactive.stop_scheduler()
         if getattr(self, 'watch', None) is not None:
@@ -1143,7 +1171,10 @@ class Application:
     def public_delivery(delivery):
         return {**{k: delivery[k] for k in ('id', 'item_id', 'scheduled_for', 'error')}, 'state': delivery['status']}
 
-    def receive(self, payload):
+    @staticmethod
+    def _validate_receive_payload(payload):
+        if not isinstance(payload, dict):
+            raise ValueError('消息请求必须为 JSON 对象')
         if payload.get('channel') != 'wechat':
             raise ValueError('桥接消息必须来自 wechat 通道')
         allowed = {'channel', 'sender_id', 'message_id', 'text', 'received_at',
@@ -1178,8 +1209,17 @@ class Application:
             raise ValueError('文字消息不能声明 standalone_voice=true')
         if standalone and case_quote_verified:
             raise ValueError('引用消息不能声明 standalone_text=true')
+        return sender, message_id, text, standalone, modality, standalone_voice, case_quote_verified, pending_file_import
+
+    def receive(self, payload, *, deadline=None, progress_cb=None):
+        sender, message_id, text, standalone, modality, standalone_voice, case_quote_verified, pending_file_import = (
+            self._validate_receive_payload(payload)
+        )
         mode_snapshot = self.agent.mode
         channel = 'wechat:' + digest(sender)
+        budget_s = self.agent._turn_budget_seconds()
+        now_m = time.monotonic()
+        turn_deadline = min(float(deadline), now_m + budget_s) if deadline is not None else (now_m + budget_s)
         if self.agent.managed_billing:
             if self.meta_get('wechat_sender') not in (None, '', sender):
                 raise PermissionError('该服务已绑定其他微信身份')
@@ -1190,6 +1230,11 @@ class Application:
                     raise
                 return _public_chat_result({'reply': str(exc), 'mode': mode_snapshot, 'items': [], 'replayed': False})
         spec = help_commands.parse_help_command(text)
+        if callable(progress_cb):
+            try:
+                progress_cb('dedup_wait')
+            except Exception:
+                pass
         with self.agent._message_guard((channel, message_id)):
             with self.store.transaction():
                 previous = self.meta_get('wechat_sender')
@@ -1245,6 +1290,8 @@ class Application:
                     case_quote_verified=case_quote_verified and bound,
                     pending_file_import=pending_file_import and bound,
                     allow_proactive_run=(standalone and modality == 'text' and bound and not pending_file_import),
+                    deadline=turn_deadline,
+                    progress_cb=progress_cb,
                 )
             except ModelError as exc:
                 if exc.kind == 'billing_exhausted' or exc.http_status == 402:
@@ -1727,6 +1774,9 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def raw_response(self, status, headers, data):
+        if getattr(self, '_response_started', False):
+            return
+        self._response_started = True
         self._last_status = status
         payload = data or b''
         self.send_response(status)
@@ -1754,6 +1804,9 @@ class Handler(BaseHTTPRequestHandler):
         return raw
 
     def json_response(self, status, value):
+        if getattr(self, '_response_started', False):
+            return
+        self._response_started = True
         self._last_status = status
         data = json.dumps(value, ensure_ascii=False).encode('utf-8')
         self.send_response(status)
@@ -1764,6 +1817,87 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != 'HEAD':
             self.wfile.write(data)
+
+    def _map_sse_error(self, exc):
+        if isinstance(exc, ForbiddenError):
+            return {'status': 403, 'error': {'code': 'forbidden', 'message': str(exc)}}
+        if isinstance(exc, PermissionError):
+            return {'status': 401, 'error': {'code': 'unauthorized', 'message': str(exc)}}
+        if isinstance(exc, KeyError):
+            return {'status': 404, 'error': {'code': 'not_found', 'message': str(exc).strip("'")}}
+        if isinstance(exc, OverflowError):
+            return {'status': 413, 'error': {'code': 'too_large', 'message': str(exc)}}
+        if isinstance(exc, ModelError):
+            self.server.app.metrics.inc('pa_model_errors_total', {
+                'stage': exc.stage, 'kind': exc.kind, 'status': exc.upstream_status,
+            })
+            err = {
+                'code': 'model_error', 'message': str(exc),
+                'stage': exc.stage, 'kind': exc.kind, 'upstream_status': exc.upstream_status,
+                'failover_state': exc.failover_state,
+            }
+            if exc.retry_after_seconds is not None:
+                err['retry_after_seconds'] = exc.retry_after_seconds
+            return {'status': 402 if exc.kind == 'billing_exhausted' else 502, 'error': err}
+        if isinstance(exc, HarnessError):
+            err = {
+                'code': 'harness_error', 'message': str(exc),
+                'stage': exc.stage, 'kind': exc.kind, 'upstream_status': exc.upstream_status,
+            }
+            if exc.retry_after_seconds is not None:
+                err['retry_after_seconds'] = exc.retry_after_seconds
+            return {'status': 400, 'error': err}
+        if isinstance(exc, (ValueError, TypeError)):
+            return {'status': 400, 'error': {'code': 'invalid_request', 'message': str(exc)}}
+        return {'status': 500, 'error': {'code': 'internal_error', 'message': '服务处理失败，请稍后重试'}}
+
+    def _run_foreground_turn(self, app, run_fn, *, thread_name='pa-chat-sse'):
+        """Enforce shared non-blocking long-turn admission and optional host-only SSE streaming."""
+        slots = getattr(self.server, 'long_turn_slots', None)
+        if slots is not None and not slots.acquire(blocking=False):
+            app.metrics.inc('pa_http_conn_rejected_total')
+            self.raw_response(
+                429,
+                {'Content-Type': 'application/json; charset=utf-8', 'Retry-After': '5'},
+                json.dumps({
+                    'error': {
+                        'code': 'server_busy',
+                        'message': '当前处理中的对话请求已达上限，请稍后重试',
+                        'stage': 'backend',
+                        'kind': 'server_busy',
+                        'retry_after_seconds': 5,
+                    }
+                }, ensure_ascii=False).encode('utf-8'),
+            )
+            return True, None
+        release_slot = (lambda: slots.release()) if slots is not None else None
+        wants_sse = (not app.tenant_mode) and accepts_sse(self.headers.get('Accept'))
+        if wants_sse:
+            def _worker(progress_cb):
+                res = run_fn(progress_cb)
+                return ('result', res)
+
+            self._response_started = True
+            self._last_status = 200
+            hb = getattr(self.server, 'sse_heartbeat_interval', DEFAULT_HEARTBEAT_SECONDS)
+            outcome = stream_sse_response(
+                self,
+                _worker,
+                heartbeat_interval=hb,
+                initial_stage='queued',
+                extra_headers={'X-Content-Type-Options': 'nosniff'},
+                error_mapper=self._map_sse_error,
+                on_complete=release_slot,
+                thread_name=thread_name,
+            )
+            if outcome.get('disconnected'):
+                self._last_status = 499
+            return True, None
+        try:
+            return False, run_fn(None)
+        finally:
+            if release_slot is not None:
+                release_slot()
 
     def body(self, limit=MAX_BODY):
         try:
@@ -1995,6 +2129,30 @@ class Handler(BaseHTTPRequestHandler):
             result = app.inbox.upload(self.body(MAX_UPLOAD_BODY), role=role, allow_bridge_context=allow_bridge_ctx)
         elif self.command == 'GET' and path == '/api/inbox':
             result = app.inbox.list()
+        elif self.command == 'GET' and path == '/api/downloads':
+            qs = parse_qs(urlparse(self.path).query)
+            raw_lim = (qs.get('limit') or ['20'])[0]
+            if not str(raw_lim).isdecimal():
+                raise ValueError('limit 必须为正整数')
+            active_only = ((qs.get('active') or ['0'])[0] in ('1', 'true', 'yes'))
+            ch_filter = (qs.get('channel') or [None])[0]
+            if role != 'admin':
+                if ch_filter is not None and ch_filter != 'debug':
+                    raise ForbiddenError('当前令牌仅允许查看调试会话的下载任务')
+                ch_filter = 'debug'
+            result = {
+                'enabled': app.downloads.enabled,
+                'items': app.downloads.public_list(
+                    channel=ch_filter, limit=int(raw_lim), active_only=active_only,
+                ),
+                'max_active': app.downloads.max_active,
+                'ddl_seconds': app.downloads.ddl_seconds,
+            }
+        elif self.command == 'GET' and len(parts) == 3 and parts[:2] == ['api', 'downloads']:
+            job_doc = dict(app.downloads.get(parts[2], channel=('debug' if role != 'admin' else None)))
+            job_doc.pop('part_relpath', None)
+            job_doc.pop('request_key', None)
+            result = {'job': job_doc}
         elif self.command == 'GET' and len(parts) == 3 and parts[:2] == ['api', 'inbox']:
             result = {'entry': app.inbox.get(parts[2])}
         elif self.command == 'POST' and len(parts) == 4 and parts[:2] == ['api', 'inbox'] and parts[3] == 'analyze':
@@ -2055,15 +2213,51 @@ class Handler(BaseHTTPRequestHandler):
             payload = self.body()
             if set(payload) - {'message_id', 'text', 'item_id'}:
                 raise ValueError('聊天请求字段不支持')
-            item_id = payload.get('item_id')
-            if item_id is not None:
-                item_id = string(item_id, 'item_id', 200)
-            result = app.agent.chat(
-                payload.get('text'), payload.get('message_id'), item_id=item_id,
-                allow_proactive_run=(role == 'admin'),
-            )
+            raw_text = payload.get('text')
+            if isinstance(raw_text, str) and personal.X_CREDENTIAL_PASTE.search(raw_text):
+                result = {
+                    'reply': '检测到消息包含疑似 X 登录凭据（auth_token / ct0），已在写入前拦截且未保存。请勿在聊天框粘贴 Cookie 或登录凭据，并建议尽快在 X 退出重登。',
+                    'mode': app.agent.mode, 'items': [], 'replayed': False, 'history_visible': False,
+                }
+            else:
+                checked_text = chat_text(raw_text)
+                checked_mid = string(payload.get('message_id'), 'message_id', 200)
+                item_id = payload.get('item_id')
+                if item_id is not None:
+                    item_id = string(item_id, 'item_id', 200)
+                turn_deadline = time.monotonic() + app.agent._turn_budget_seconds()
+                handled, result = self._run_foreground_turn(
+                    app,
+                    lambda progress_cb: app.agent.chat(
+                        checked_text, checked_mid, item_id=item_id,
+                        allow_proactive_run=(role == 'admin'),
+                        deadline=turn_deadline,
+                        progress_cb=progress_cb,
+                    ),
+                    thread_name='pa-chat-sse',
+                )
+                if handled:
+                    return
         elif self.command == 'POST' and path == '/api/messages':
-            result = app.receive(self.body())
+            payload = self.body()
+            raw_text = payload.get('text')
+            if isinstance(raw_text, str) and personal.X_CREDENTIAL_PASTE.search(raw_text):
+                result = {
+                    'reply': '检测到消息包含疑似 X 登录凭据（auth_token / ct0），已在写入前拦截且未保存。请勿在聊天框粘贴 Cookie 或登录凭据，并建议尽快在 X 退出重登。',
+                    'mode': app.agent.mode, 'items': [], 'replayed': False,
+                }
+            else:
+                app._validate_receive_payload(payload)
+                turn_deadline = time.monotonic() + app.agent._turn_budget_seconds()
+                handled, result = self._run_foreground_turn(
+                    app,
+                    lambda progress_cb: app.receive(
+                        payload, deadline=turn_deadline, progress_cb=progress_cb,
+                    ),
+                    thread_name='pa-messages-sse',
+                )
+                if handled:
+                    return
         elif self.command == 'POST' and path == '/api/wechat/media':
             result = app.wechat_media.analyze(self.body(MAX_MEDIA_BODY))
         elif self.command == 'POST' and path == '/api/wechat/image-turn':
@@ -2478,7 +2672,24 @@ class Handler(BaseHTTPRequestHandler):
         elif self.command == 'POST' and path == '/api/v1/im/routing':
             result = app.im_gateway.set_routing(self.body())
         elif self.command == 'POST' and path == '/api/v1/im/messages':
-            result = app.im_gateway.receive_message(self.body())
+            payload = self.body()
+            connector_id, *_ = app.im_gateway.validate_receive_message_payload(payload)
+            if personal.X_CREDENTIAL_PASTE.search(payload['text']):
+                result = {
+                    'reply': '检测到消息包含疑似 X 登录凭据（auth_token / ct0），已在写入前拦截且未保存。请勿在聊天框粘贴 Cookie 或登录凭据，并建议尽快在 X 退出重登。',
+                    'mode': app.agent.mode, 'items': [], 'replayed': False, 'connector_id': connector_id,
+                }
+            else:
+                turn_deadline = time.monotonic() + app.agent._turn_budget_seconds()
+                handled, result = self._run_foreground_turn(
+                    app,
+                    lambda progress_cb: app.im_gateway.receive_message(
+                        payload, deadline=turn_deadline, progress_cb=progress_cb,
+                    ),
+                    thread_name='pa-im-messages-sse',
+                )
+                if handled:
+                    return
         elif self.command == 'POST' and path == '/api/v1/im/media':
             result = app.im_gateway.analyze_media(self.body(MAX_MEDIA_BODY))
         elif self.command == 'POST' and path == '/api/v1/im/image-turn':
@@ -2493,6 +2704,77 @@ class Handler(BaseHTTPRequestHandler):
             result = app.im_gateway.outbox_item(parts[4], connector_id=cid_param)
         elif self.command == 'POST' and len(parts) == 6 and parts[:4] == ['api', 'v1', 'im', 'outbox'] and parts[5] == 'ack':
             result = app.im_gateway.ack_outbox(parts[4], self.body())
+        elif path == '/api/admin/rsi/status' and self.command == 'GET':
+            result = app.store.rsi_status()
+        elif path == '/api/admin/rsi/revisions' and self.command == 'GET':
+            qs = parse_qs(urlparse(self.path).query)
+            raw_lim = (qs.get('limit') or ['20'])[0]
+            if not str(raw_lim).isdecimal() or int(raw_lim) <= 0:
+                raise ValueError('limit 必须为正整数')
+            result = {'revisions': app.store.list_rsi_revisions(limit=int(raw_lim))}
+        elif path == '/api/admin/rsi/cases' and self.command == 'GET':
+            qs = parse_qs(urlparse(self.path).query)
+            raw_lim = (qs.get('limit') or ['20'])[0]
+            if not str(raw_lim).isdecimal() or int(raw_lim) <= 0:
+                raise ValueError('limit 必须为正整数')
+            fmt = (qs.get('format') or ['json'])[0].strip().lower()
+            if fmt not in ('json', 'jsonl'):
+                raise ValueError('format 仅支持 json 或 jsonl')
+            if fmt == 'jsonl':
+                body = app.store.export_rsi_synthetic_cases_jsonl(limit=int(raw_lim)).encode('utf-8')
+                self.raw_response(
+                    200,
+                    {'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store'},
+                    body,
+                )
+                return
+            result = {'cases': app.store.list_rsi_synthetic_cases(limit=int(raw_lim))}
+        elif path == '/api/admin/rsi/run' and self.command == 'POST':
+            payload = self.body()
+            if set(payload) - {'force'}:
+                raise ValueError('RSI 运行参数仅支持 force（布尔值）')
+            force_flag = payload.get('force', True)
+            if not isinstance(force_flag, bool):
+                raise ValueError('force 必须是布尔值')
+            if getattr(app, 'rsi', None) is None:
+                raise ForbiddenError('当前实例未启用宿主机 RSI 引擎')
+            result = app.rsi.run_cycle(trigger='admin_api', force=force_flag)
+        elif path == '/api/admin/rsi/apply' and self.command == 'POST':
+            payload = self.body()
+            if set(payload) - {'revision_id'}:
+                raise ValueError('RSI 应用参数仅支持 revision_id')
+            revision_id = payload.get('revision_id')
+            if revision_id is not None and not isinstance(revision_id, str):
+                raise ValueError('revision_id 必须是字符串或 null')
+            try:
+                rev = app.store.apply_rsi_revision(revision_id)
+            except PermissionError as exc:
+                raise ForbiddenError(str(exc)) from None
+            result = {'revision': rev}
+        elif path == '/api/admin/rsi/rollback' and self.command == 'POST':
+            payload = self.body()
+            if set(payload) - {'target'}:
+                raise ValueError('RSI 回滚参数仅支持 target')
+            target = payload.get('target')
+            if target is not None and not isinstance(target, str):
+                raise ValueError('target 必须是字符串或 null')
+            try:
+                rb = app.store.rollback_rsi_revision(target)
+            except PermissionError as exc:
+                raise ForbiddenError(str(exc)) from None
+            result = rb
+        elif path == '/api/admin/rsi/config' and self.command == 'POST':
+            payload = self.body()
+            if not payload or set(payload) - {'mode', 'auto_escalate_l3'}:
+                raise ValueError('RSI 配置仅支持 mode 与 auto_escalate_l3 字段')
+            try:
+                cfg = app.store.update_rsi_config(
+                    mode=payload.get('mode'),
+                    auto_escalate_l3=payload.get('auto_escalate_l3'),
+                )
+            except PermissionError as exc:
+                raise ForbiddenError(str(exc)) from None
+            result = {'config': cfg}
         elif path == OWNER_NOTIFICATION_PATH:
             if self.command != 'POST':
                 self.raw_response(405, {'Allow': 'POST', 'Content-Type': 'application/json; charset=utf-8'},
@@ -2562,9 +2844,15 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address, app, *, max_connections=24):
+    def __init__(self, address, app, *, max_connections=24, max_long_turns=None):
         self.app = app
         self.connections = threading.BoundedSemaphore(max_connections)
+        long_cap = (
+            max(1, int(max_long_turns))
+            if max_long_turns is not None
+            else min(MAX_LONG_TURN_CONCURRENCY, max(1, max_connections // 3))
+        )
+        self.long_turn_slots = threading.BoundedSemaphore(long_cap)
         super().__init__(address, Handler)
 
     def process_request(self, request, client_address):
@@ -2758,6 +3046,8 @@ def main(argv=None):
         print('私有观测端点：http://127.0.0.1:%s/metrics-ui' % effective_metrics_port, flush=True)
     server = Server((args.host, args.port), app)
     try:
+        if getattr(app, 'downloads', None) is not None and app.downloads.enabled:
+            app.downloads.start()
         server.serve_forever()
     except KeyboardInterrupt:
         pass

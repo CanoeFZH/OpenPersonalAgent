@@ -1,58 +1,73 @@
 # OpenPersonalAgent
 
-**An open-source, self-hosted, single-owner Personal Agent with a universal IM Gateway API (`/api/v1/im/*`), zero-dependency Python Connector SDK, and a full-featured WeChat production showcase.**
+**An open-source, self-hosted, single-owner Personal Agent with a universal IM Gateway API (`/api/v1/im/*`), restraint-first Proactive Assistant & Watch Radar, host-only User-Data Recursive Self-Improvement (RSI), end-to-end SSE long-turn streaming, and a full-featured WeChat production showcase.**
 
-Connect **WeChat**, **Telegram**, **Slack**, **Discord**, **Feishu/Lark**, **DingTalk**, **WhatsApp**, **CLI**, or any custom IM to **one shared personal brain** — unified bi-temporal memory, tasks, reminders, recurring routines, Material Inbox, multimodal vision & voice ASR, web research, multi-model harnesses, and asynchronous MOA (Mixture of Agents) delegation.
+Connect **WeChat**, **Telegram**, **Slack**, **Discord**, **Feishu/Lark**, **DingTalk**, **WhatsApp**, **CLI**, or any custom IM to **one shared personal brain** — unified bi-temporal memory, tasks, reminders, recurring routines, Material Inbox (16 MiB PDF page index), resumable async downloads, multimodal vision & voice ASR, web research, multi-model harnesses, MOA delegation, and bounded self-evolution.
 
 ---
 
 ## Architecture
 
-```
+```text
   WeChat (Showcase)     Telegram Bot      Slack / Discord / Feishu     Terminal CLI
   connectors.wechat   connectors.telegram    connectors.webhook       connectors.cli
          │                    │                       │                     │
          └────────────────────┴───────────┬───────────┴─────────────────────┘
                                           ▼
                    Universal IM Gateway API (/api/v1/im/*)
-              Register · Single-Owner Lock · Idempotent Messages
-              Media (ASR/Vision) · Files · Per-Connector Outbox
+            Register · Single-Owner Lock · Idempotent Messages + SSE
+            Media (ASR/Vision) · Files · Per-Connector Non-Starving Outbox
                                           │
                                           ▼
-                 ┌─────────────────────────────────────────────────┐
-                 │           OpenPersonalAgent Core                │
-                 │  • Bi-temporal Memory & Hybrid Retrieval        │
-                 │  • Tasks, Reminders & Recurring Routines        │
-                 │  • Material Inbox (PDF / DOCX / Text + Summary) │
-                 │  • Multimodal Voice (#!OPUS_RAW_V1 & SILK)      │
-                 │  • Multi-Model Harnesses & MOA Async Delegation │
-                 │  • Local-First SQLite + Web Management UI       │
-                 └─────────────────────────────────────────────────┘
+                 ┌──────────────────────────────────────────────────┐
+                 │           OpenPersonalAgent Core                 │
+                 │  • 7-Domain WAL SQLite Store + 11-State FSM      │
+                 │  • Bi-temporal Memory & Conflict Draft Guards    │
+                 │  • Restraint-First Proactive Engine & Watch      │
+                 │  • Host-Only User-Data RSI (L1 Policy / L2 Cases)│
+                 │  • 16 MiB PDF Page Index & 20m Async Downloads   │
+                 │  • 3600s Host Turn TTL + End-to-End SSE          │
+                 │  • Multi-Model Harnesses, MOA & GrokBot MCP      │
+                 │  • Physically Isolated Multi-Tenant & Billing    │
+                 └──────────────────────────────────────────────────┘
 ```
 
 ---
 
 ## Highlights
 
-- **Universal IM Gateway (`/api/v1/im/*`)**: Add any IM platform without touching backend internals. Full spec in [docs/IM_CONNECTOR_SPEC.md](docs/IM_CONNECTOR_SPEC.md).
-- **6-Domain WAL Store, Versioned Migrations & Delivery FSM (`server/store_*.py`)**: Decomposed into 6 domain repositories (`items`, `memory`, `proactive`, `watch`, `jobs`, `im`), backed by a bounded SQLite WAL read-only connection pool (zero foreground chat lock contention), atomic `PRAGMA user_version=4` migrations (39 tables), and a centralized 11-state delivery state machine.
-- **IM-Agnostic Proactive Assistant & Generalized Watch Radar (`/proactive` · `/watch`)**: Restraint-first L0/L1/L2 proactive engine and generalized topic/feed Watch Radar (9 curated presets, 22 official sources, model editorial gating, global `<= 2/day` cap, strict IM affinity, and persisted delivery attempt ACKs). Full guide in [docs/PROACTIVE_AND_WATCH.md](docs/PROACTIVE_AND_WATCH.md).
-- **4-Layer Multi-Engine MOA Architecture (`antigravity` · `codex` · `deepseekharness` · custom plugins)**: Trigger parallel multi-expert delegation (`/moa @codex`, `/moa @deepseek`, `/moa @agy`) from any IM with an immediate `<= 4s` fast reply, strict source-channel outbox routing, least-privilege standalone runner daemon (`python3 -m ops.moa_runner`), and Gemini/DeepSeek/Bedrock protocol proxy isolation. Full guide in [docs/MOA_ARCHITECTURE.md](docs/MOA_ARCHITECTURE.md).
-- **Hardened Least-Privilege Runner Boundary & Encrypted Off-Site Backup (`ops/cloud_backup.py`)**: 5-role RBAC (`anonymous`, `device`, `admin`, `runner`, `metrics`), Compose credential isolation (`runner.token` only), `X-Runner-Lease` fencing, crash-safe deploy coordinator protocol, and zero-downtime `PABAK01` AES-256-GCM encrypted backups with offline restore drills and SigV4 S3 sync. Full guide in [docs/OPERATIONS_AND_SECURITY.md](docs/OPERATIONS_AND_SECURITY.md).
-- **Zero-Dependency Python Connector SDK (`connectors/sdk/`)**: Built purely on Python's standard library (`OpenPersonalAgentClient`, `IMConnector`, typed dataclasses, HMAC-SHA256 webhook verification).
-- **WeChat Full Production Showcase (`connectors/wechat/`)**: Proves the universal API on one of the hardest real-world IM protocols — QR pairing, encrypted CDN downloads, `#!OPUS_RAW_V1` & `#!SILK_V3` DTX voice decoding, 2-stage image extraction, file quick summaries, and crash-safe outbox revalidation.
-- **Ready-to-Run Starters**:
-  - `connectors/cli` — 10-second interactive terminal chat + live proactive outbox notifications
-  - `connectors/telegram` — Stdlib-only Telegram Bot API long-polling connector (text, voice, photo, document, outbox)
-  - `connectors/webhook` — Universal HTTP webhook bridge (`POST /webhook` inbound + HMAC-signed `POST /outbox` proactive push)
-- **Strict Single-Owner Security**: Every connector locks to its owner on first direct text message; strangers are rejected (`401`). All connectors share one memory/task graph while proactive reminders automatically route back to the originating IM (or your configured primary IM).
-- **Zero-Key Offline Start**: Boots immediately in visibly labelled rules/demo mode; attach any OpenAI-compatible API or multi-model harness when ready.
+- **Universal IM Gateway (`/api/v1/im/*`) & Zero-Dependency Python SDK (`connectors/sdk/`)**: Connect any IM platform without touching backend internals. Supports single-owner binding, idempotent delivery, multimodal media/file upload, strict per-connector outbox affinity, and SSE streaming (`Accept: text/event-stream`). Full spec in [docs/IM_CONNECTOR_SPEC.md](docs/IM_CONNECTOR_SPEC.md).
+- **Restraint-First Proactive Assistant, Watch Radar & Offline Benchmark (`/proactive` · `/watch`)**:
+  - Three-tier restraint (`L0` silent prep / `L1` contextual nudge / `L2` active push capped at `<= 2/day` with quiet hours & implicit-ignore backoff), verified owner provenance at origin, causal open-loop cancellation & completion, ZoneInfo cross-timezone travel quiet hours, side-effect-free `local_advisory` cards (schedule overlap, passport validity, inbox prep), and grounded relocation/diet conflict drafts.
+  - Generalized Watch Radar with 9 curated presets (15 official sources and 7 news RSS feeds), silent baseline first, and model editorial gating.
+  - Built-in **Offline Proactive Benchmark Suite** (`tests/eval_proactive.py`): 44 synthetic Chinese golden cases (`PR-01..PR-44`, strict offline guard, asymmetric 5×5 cost matrix) + pinned adapters for 8 external benchmark datasets with per-dataset license terms. Guide in [docs/PROACTIVE_AND_WATCH.md](docs/PROACTIVE_AND_WATCH.md).
+- **Host-Only User-Data Recursive Self-Improvement (RSI, `/rsi`)**:
+  - **L1 (Bounded Policy & Playbook)**: Aggregates strictly privacy-filtered behavioral counts & Shanghai active-hour buckets (never raw chat text) to tune L2 thresholds, cooldown multipliers, active windows, kind tier caps, conservative memory capture, and fixed-catalog Playbook hints strictly inside immutable hard safety redlines. Supports `auto | confirm | shadow | off` modes, 6-hour auto-apply throttle, one-command `/rsi rollback [V-NNN|baseline]`, atomic same-second privacy-epoch revocation on forget/clear, and baseline fallback while memory is paused.
+  - **L2 (Zero-PII Synthetic Regression Cases)**: Synthesizes template-only, recursively zero-PII validated candidate cases (`RS-001..RS-9999`), exportable by a host administrator over loopback via `GET /api/admin/rsi/cases?format=jsonl`.
+  - **L3 (Offline Metric Gate)**: Compare aggregate scorecards on the same frozen corpus using `python3 -m tests.eval_proactive --strict-safety --no-write --compare-base base.json`. To include exported `RS-NNN` cases, pass the same `--extra-cases rs.jsonl` file to both runs.
+  - Permanently disabled in `tenant_mode=True` (zero RSI tables, markers, commands, routes, or prompt hints).
+- **Resilient Long-Turn Execution, End-to-End SSE & Resumable Async Downloads**:
+  - **End-to-End SSE & 3,600s Host Turn Budget**: Configurable host foreground text TTL (`110–3600s` via `OPA_HOST_TURN_BUDGET_SECONDS` / `PA_HOST_TURN_BUDGET_SECONDS`; host image turns use `300s`). Tenant foreground turns use a `110s` ceiling and return JSON. Host streams carry progress stages and keepalive heartbeats across `/api/chat`, `/api/messages`, `/api/v1/im/messages`, `OpenPersonalAgentClient`, `connectors/wechat`, Web UI, and Caddy (`flush_interval -1`).
+  - **20-Minute Resumable Async Downloads (`/downloads`)**: Automatic background queuing for slow/large PDFs & web docs with RFC 9110 HTTP Range (`206` / `If-Range`) resume, timeout origin attribution, strict originating-IM notification affinity (never falls back to primary on rebind), and same-channel archived URL cache.
+  - **16 MiB PDF Page Index & Local Fallback**: Isolated PDF worker (`server/pdf_worker.py`, up to 200 pages / 240k chars), 4 MiB UTF-8 adapter stdin, slimmed context with on-demand `get_item`, and read-only local excerpt fallback when upstream inference fails.
+- **7-Domain WAL Store, 11-State Delivery FSM & Global `/help`**:
+  - `Store` composes 7 domain repositories (`items`, `memory`, `proactive`, `watch`, `jobs`, `im`, `rsi`) backed by a bounded WAL read-only pool, atomic `PRAGMA user_version=4` migrations, host-only additive `rsi_schema_version='1'`, and a centralized 11-state delivery FSM (including `release` transitions so RSI active-hour deferrals immediately return daily quota slots).
+  - Global `/help` (`/帮助`) command with tenant-aware topic visibility and recovery lane routing.
+- **Multi-Engine MOA, GrokBot Bidirectional Integration, Multi-Tenant Billing & Encrypted Backups**:
+  - The stock `/moa` engines are `antigravity`, `codex`, and `deepseekharness`. The standalone runner supports custom implementations registered in its process. Guide in [docs/MOA_ARCHITECTURE.md](docs/MOA_ARCHITECTURE.md).
+  - Bidirectional GrokBot / Streamable HTTP MCP (`POST /api/v1/mcp`) + OpenAI-compatible endpoint + Standard Webhooks. Guide in [docs/GROKBOT_INTEGRATION.md](docs/GROKBOT_INTEGRATION.md).
+  - Physically isolated multi-tenant runtime, Caddy routing, self-service Alipay/manual-QR checkout and WeChat QR binding through `/pay`, role-based access control, and `PABAK01` AES-256-GCM encrypted backups with offline restore drills. Guides in [docs/MULTI_TENANT.md](docs/MULTI_TENANT.md) and [docs/OPERATIONS_AND_SECURITY.md](docs/OPERATIONS_AND_SECURITY.md).
+- **WeChat Production Showcase & Ready-to-Run Starters**:
+  - `connectors/wechat` — Full WeChat showcase on `/api/v1/im/*` (QR pairing, encrypted CDN downloads, `#!OPUS_RAW_V1` & `#!SILK_V3` voice, Stage-1/Stage-2 vision, SSE streaming, crash-safe outbox)
+  - `connectors/cli` — Interactive terminal chat + live outbox notifications
+  - `connectors/telegram` — Stdlib-only Telegram Bot API long-polling connector
+  - `connectors/webhook` — HTTP bridge for apps that translate platform events into the gateway webhook format
 
 ---
 
-## 60-Second Quick Start (Local + CLI Connector)
+## Local Quick Start with the CLI Connector
 
-Requirements: **Python 3.10+** (no external packages needed for core + SDK + CLI/Telegram/Webhook connectors).
+The local text demo and CLI use the Python 3.10+ standard library. Install `requirements.txt` for PDF extraction, WeChat media codecs, encryption, and the full test suite.
 
 ### 1. Start the Personal Agent Core
 
@@ -60,7 +75,7 @@ Requirements: **Python 3.10+** (no external packages needed for core + SDK + CLI
 git clone https://github.com/CanoeFZH/OpenPersonalAgent.git
 cd OpenPersonalAgent
 
-# Starts local server on http://127.0.0.1:8765 (demo/rules mode by default)
+# Starts local server on http://127.0.0.1:8765 (labelled rules/demo mode by default)
 python3 -m server.http_server --state-dir ./runtime --demo
 ```
 
@@ -78,15 +93,34 @@ Try chatting:
 ```text
 You> 记住我每周五下午三点要发项目周报
 You> 明天上午九点提醒我联系设计团队
+You> /help
+You> /rsi status
 ```
 
-Every memory and reminder created via CLI immediately appears in the Web Dashboard — and in any other IM connector you attach later.
+The CLI and dashboard share the owner’s saved items and settings. IM-originated private nudges and download notifications are scoped to the originating connector and bound sender.
 
 ---
 
-## Production Showcase: WeChat (`connectors/wechat`)
+## Connecting a Real LLM
 
-The WeChat showcase runs **100% on top of `/api/v1/im/*`** via `connectors.wechat.IMGatewayWechatBackend`, demonstrating multimodal text, voice (`#!OPUS_RAW_V1` / `#!SILK_V3` / AMR / PCM), images, video, document uploads, and crash-safe outbox delivery.
+On the host, save your OpenAI-compatible provider in the Web Dashboard’s model settings. To use environment configuration for the local server, stop the demo server, set these variables in its shell, and restart it:
+
+```bash
+export PA_MODEL_BASE_URL="<provider-base-url>"
+export PA_MODEL_NAME="<model-name>"
+export PA_MODEL_API_KEY="<your-api-key>"
+python3 -m server.http_server --state-dir ./runtime
+```
+
+Host foreground text turns default to **3,600 seconds**. Set `OPA_HOST_TURN_BUDGET_SECONDS` to override the default. When it is unset or blank, the host reads `PA_HOST_TURN_BUDGET_SECONDS`. Positive finite values are clamped to 110–3,600 seconds. Invalid or nonpositive values use the default.
+
+---
+
+## Connectors
+
+### WeChat Production Showcase (`connectors/wechat`)
+
+Runs **100% on top of `/api/v1/im/*`** via `connectors.wechat.IMGatewayWechatBackend` with SSE streaming and resumable media/file downloads:
 
 ```bash
 # Install optional multimodal & crypto dependencies (cryptography, pypdf, pysilk)
@@ -95,7 +129,7 @@ pip install -r requirements.txt
 # 1. Pair your own WeChat account via QR code
 python3 -m connectors.wechat --state-dir ./wechat-state login --wait
 
-# 2. Run the WeChat showcase connector against OpenPersonalAgent
+# 2. Run the WeChat showcase connector
 python3 -m connectors.wechat \
   --state-dir ./wechat-state \
   --api-url http://127.0.0.1:8765 \
@@ -103,24 +137,15 @@ python3 -m connectors.wechat \
   run
 ```
 
-Or with Docker Compose:
-
-```bash
-docker compose --profile wechat up -d --build
-```
-
----
-
-## Other Built-in Connectors
+For Compose, start the backend and pair WeChat in the state directory mounted by the `wechat` service before running `docker compose --profile wechat up -d --build`.
 
 ### Telegram Bot Connector (`connectors/telegram`)
 
-Supports private text chats, voice notes (ASR), photos (Stage-1/Stage-2 vision), documents (Material Inbox), and proactive reminders — zero third-party dependencies:
+Stdlib-only private chat, voice (ASR), photo (Stage-1/Stage-2 vision), document upload, and proactive reminders:
 
 ```bash
-export TELEGRAM_BOT_TOKEN="123456:your-bot-token"
-# Optional: restrict to your own numeric chat_id
-export TELEGRAM_ALLOWED_CHAT_ID="123456789"
+export TELEGRAM_BOT_TOKEN="<your-telegram-bot-token>"
+export TELEGRAM_ALLOWED_CHAT_ID="<your-private-chat-id>"  # optional owner lock
 
 python3 -m connectors.telegram \
   --backend http://127.0.0.1:8765 \
@@ -131,11 +156,11 @@ Or via Docker Compose: `docker compose --profile telegram up -d`.
 
 ### Universal Webhook Connector (`connectors/webhook`)
 
-Bridge **Slack**, **Discord**, **Feishu/Lark**, **DingTalk**, **WhatsApp**, or any custom app over HTTP:
+Translate your platform’s events into JSON with `sender_id`, `message_id`, and `text`, then POST them to `/webhook`. The response includes the agent’s reply.
 
 ```bash
-export WEBHOOK_INBOUND_SECRET="my-inbound-secret"
-export WEBHOOK_OUTBOX_SECRET="my-outbox-hmac-secret"
+export WEBHOOK_INBOUND_SECRET="<your-inbound-secret>"
+export WEBHOOK_OUTBOX_SECRET="<your-outbox-hmac-secret>"
 
 python3 -m connectors.webhook \
   --backend http://127.0.0.1:8765 \
@@ -145,20 +170,9 @@ python3 -m connectors.webhook \
   --port 8780
 ```
 
-Send an inbound message:
+### Build a New IM Connector in 30 Lines
 
-```bash
-curl -X POST http://127.0.0.1:8780/webhook \
-  -H "Content-Type: application/json" \
-  -H "X-Webhook-Secret: my-inbound-secret" \
-  -d '{"sender_id":"owner-1","message_id":"msg-1","text":"帮我记住下周一要交年度预算"}'
-```
-
----
-
-## Build a New IM Connector in 30 Lines
-
-Subclass `connectors.sdk.IMConnector` — registration, single-owner binding, idempotency, and proactive outbox delivery are handled automatically:
+Subclass `connectors.sdk.IMConnector` — registration, single-owner binding, idempotency, SSE streaming, and proactive outbox delivery are handled automatically:
 
 ```python
 from connectors.sdk import IMConnector, InboundMessage, OpenPersonalAgentClient
@@ -171,7 +185,6 @@ class MyIMConnector(IMConnector):
     capabilities = ("text", "push_outbox")
 
     def send_text(self, recipient_id: str, text: str, *, reply_to: str | None = None) -> None:
-        # Call your IM platform's send API here
         my_im_sdk.post_message(user=recipient_id, body=text, reply_to=reply_to)
 
     def poll_inbound(self, timeout: float = 15.0):
@@ -189,49 +202,40 @@ client = OpenPersonalAgentClient("http://127.0.0.1:8765", state_dir="./runtime")
 MyIMConnector(client).run_forever()
 ```
 
-Or call `/api/v1/im/*` directly from Go, TypeScript, Rust, or curl — see [docs/IM_CONNECTOR_SPEC.md](docs/IM_CONNECTOR_SPEC.md) for the complete HTTP contract.
+---
+
+## Multi-Engine MOA & GrokBot Integration
+
+- **Standalone MOA Runner (`ops/moa_runner.py`)**: Processes `/moa`, `/moa @codex`, `/moa @deepseek`, and `/moa @agy` jobs with strict source-channel delivery:
+  ```bash
+  python3 -m ops.moa_runner --backend http://127.0.0.1:8765 --state-dir ./runtime
+  ```
+  To use the scoped runner credential, provision `runner.token` in the backend runtime before starting the backend. Configure an engine before submitting a job. [MOA runner setup](docs/MOA_ARCHITECTURE.md)
+- **GrokBot / MCP (`connectors/grokbot`)**: Scoped `runtime/mcp.token` + capability policy (`runtime/mcp_policy.json`) powering Streamable HTTP MCP (`POST /api/v1/mcp`), OpenAI-compatible `POST /api/v1/grokbot/chat/completions`, and signed Standard Webhooks. Provision the MCP token and bridge signing credentials before starting the `grokbot` Compose profile. See [the GrokBot setup guide](docs/GROKBOT_INTEGRATION.md).
 
 ---
 
-## Connecting a Real LLM
+## Offline Proactive Benchmark & L3 Metric Gate
 
-Configure any OpenAI-compatible provider either through the Web Dashboard (`Settings -> Model`) or via `.env` (copied from `.env.example`):
-
-```bash
-cp .env.example .env
-# Fill PA_MODEL_BASE_URL, PA_MODEL_NAME, PA_MODEL_API_KEY
-```
-
----
-
-## Multi-Engine MOA Runner (`python3 -m ops.moa_runner`)
-
-Run the standalone, IM-agnostic MOA runner alongside any connector to process `/moa`, `/moa @codex`, `/moa @deepseek`, and `/moa @agy` jobs with strict source-channel delivery back to the originating IM:
+Run the deterministic, strictly offline Proactive benchmark (44 synthetic golden cases, zero network calls):
 
 ```bash
-python3 -m ops.moa_runner \
-  --backend http://127.0.0.1:8765 \
-  --state-dir ./runtime
+python3 -m tests.eval_proactive --strict-safety --no-write
 ```
 
-Or via Docker Compose:
+Run the first command on the baseline revision and the second on the candidate revision. To include exported L2 synthetic cases, append `--extra-cases rs.jsonl` to both commands using the same file. The gate compares the corpus hash, case IDs, safety checks, and aggregate metrics.
 
 ```bash
-docker compose --profile moa up -d --build
+# 1. Capture base scorecard
+python3 -m tests.eval_proactive --strict-safety --no-write --json-out /tmp/base_proactive.json
+
+# 2. Verify head against the exact same corpus (exits non-zero on regression, safety finding, or corruption)
+python3 -m tests.eval_proactive --strict-safety --no-write --compare-base /tmp/base_proactive.json
+
+# 3. Optional: explicitly download pinned external benchmark data into gitignored tests/proactive_eval/external/
+python3 -m tests.proactive_eval.fetch_external
+python3 -m tests.eval_proactive --strict-safety --include-external --no-write
 ```
-
-See [docs/MOA_ARCHITECTURE.md](docs/MOA_ARCHITECTURE.md) for the 4-layer architecture, Gemini/DeepSeek/Bedrock protocol translation, isolation invariants, and how to plug in custom engines via `register_moa_engine()`.
-
----
-
-## GrokBot & Custom Backend Integration
-
-OpenPersonalAgent supports GrokBot / Grok Build in **both directions** with zero extra pip dependencies:
-- **OPA → Custom Inference Backend (`grokbot-local` / `grokbot-cloud`)**: `ops/grokbot_adapter.py` supports `chat_completions`, `responses`, and `messages` wire formats plus optional Grok `config.toml` and multimodal image/transcript analysis.
-- **Hosted Grok Bot / Grok Build → OPA**: Scoped `runtime/mcp.token` + explicit capability grants (`runtime/mcp_policy.json`) powering Streamable HTTP MCP (`POST /api/v1/mcp`, protocol `2025-03-26`) and OpenAI-compatible `POST /api/v1/grokbot/chat/completions` (JSON & SSE).
-- **Signed Standard Webhooks & Grok Triggers (`connectors/grokbot`)**: Run `docker compose --profile grokbot up -d` using scoped `mcp.token` only, or invoke `GrokTriggerClient` (`grok_routine` / `grok_automation` profiles).
-
-See [docs/GROKBOT_INTEGRATION.md](docs/GROKBOT_INTEGRATION.md) for full configuration and security details.
 
 ---
 
@@ -241,6 +245,7 @@ See [docs/GROKBOT_INTEGRATION.md](docs/GROKBOT_INTEGRATION.md) for full configur
 python3 -m unittest discover -s tests -t . -p "test_*.py" -v
 python3 -m unittest discover -s server -t . -p "test_*.py"
 python3 -m unittest discover -s bridge/tests -t . -p "test_*.py"
+python3 -m tests.eval_proactive --strict-safety --no-write
 ```
 
 ---
@@ -249,24 +254,28 @@ python3 -m unittest discover -s bridge/tests -t . -p "test_*.py"
 
 ```text
 OpenPersonalAgent/
-├── server/                 # Core Personal Agent HTTP server, SQLite store, IM Gateway (/api/v1/im/*)
+├── server/                 # Core HTTP server, 7-domain WAL SQLite store, IM Gateway, Proactive/Watch, RSI, SSE, Async Downloads
 ├── connectors/
-│   ├── sdk/                # Zero-dependency Python Client + IMConnector ABC + HMAC helpers
+│   ├── sdk/                # Zero-dependency Python Client (JSON + SSE) + IMConnector ABC + HMAC helpers
 │   ├── wechat/             # Full production WeChat Showcase running on /api/v1/im/*
 │   ├── telegram/           # Stdlib-only Telegram Bot API connector
 │   ├── webhook/            # Universal HTTP Webhook connector (Slack/Discord/Feishu/DingTalk/custom)
 │   ├── grokbot/            # Signed Standard Webhooks ingress bridge & Grok Routine/Automation triggers
 │   └── cli/                # Interactive terminal IM connector
-├── bridge/                 # WeChat iLink transport & audio/file codecs (#!OPUS_RAW_V1, #!SILK_V3)
-├── web/                    # Local-first Web Management Dashboard (Tasks, Memory, Inbox, Settings)
-├── ops/                    # Container entrypoint, multi-model harnesses & standalone MOA runner daemon
+├── bridge/                 # WeChat iLink transport & audio/file codecs (#!OPUS_RAW_V1, #!SILK_V3, Range resume)
+├── web/                    # Local-first Web Management Dashboard (Tasks, Memory, Inbox, Settings, SSE chat)
+├── ops/                    # Container entrypoint, harnesses, MOA runner, multi-tenant Caddy/billing, AES-256-GCM backups
 ├── docs/
 │   ├── IM_CONNECTOR_SPEC.md
 │   ├── MOA_ARCHITECTURE.md
 │   ├── PROACTIVE_AND_WATCH.md
 │   ├── GROKBOT_INTEGRATION.md
+│   ├── MULTI_TENANT.md
 │   └── OPERATIONS_AND_SECURITY.md
-├── tests/                  # Store, Proactive/Watch, IM Gateway, MOA, GrokBot, Security & Backup tests
+├── tests/
+│   ├── eval_proactive.py   # Offline Proactive benchmark runner & Base-vs-Head L3 metric gate
+│   ├── proactive_eval/     # 44 golden cases, 8 external dataset adapters, SHA-256 pins & strict offline guard
+│   └── test_*.py           # Store, IM Gateway, Proactive/Watch, RSI, Downloads/SSE, MOA, GrokBot, Multi-Tenant & Backup tests
 ├── compose.yaml            # Docker Compose with --profile wechat|telegram|webhook|grokbot|moa
 └── Dockerfile
 ```

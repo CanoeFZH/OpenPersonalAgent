@@ -207,7 +207,7 @@ def format_config(cfg):
     )
 
 
-def format_status(state):
+def format_status(state, *, include_local_details=False):
     cfg = state.get('config') or {}
     quota = state.get('quota') or {}
     threads = state.get('threads') or []
@@ -225,7 +225,13 @@ def format_status(state):
         lines.append(f"· 自动静默退避中（因连续 2 次已送达推送满 48 小时无相关互动，暂停 L2 至 {quota['backoff_until'][:16]}）")
     last_run = state.get('last_run') or {}
     if last_run.get('completed_at'):
-        lines.append(f"· 最近一次后台复盘：{last_run['completed_at'][:19]}（结论：{last_run.get('reason') or 'ok'}）")
+        reason = 'error' if last_run.get('status') == 'error' else last_run.get('reason')
+        outcome = {
+            'ok_l0_local_advisory': '已整理本地提示',
+            'ok_l1_local_advisory': '已备好下次交谈时的提示',
+            'error': '本次复盘未完成',
+        }.get(reason, reason or '已完成')
+        lines.append(f"· 最近一次后台复盘：{last_run['completed_at'][:19]}（结论：{outcome}）")
     if threads:
         lines.append('')
         lines.append('近期关注线索：')
@@ -241,6 +247,11 @@ def format_status(state):
             if len(summary) > 48:
                 summary = summary[:48] + '…'
             lines.append(f"· {act['id']} [{act['tier']}·{st_lbl}] {summary}")
+            if (include_local_details and act.get('kind') == 'local_advisory'
+                    and act['tier'] == 'L0' and act['status'] == 'ready'):
+                detail = ' '.join((act.get('result_text') or '').split())
+                if detail:
+                    lines.append('  ' + (detail[:240] + '…' if len(detail) > 240 else detail))
     else:
         lines.append('')
         lines.append('最近暂无主动记录（后台会在有明确价值增量时静默筹备或轻提醒）。')

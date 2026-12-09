@@ -23,6 +23,7 @@ from .bedrock_protocol import (
     valid_region as valid_bedrock_region,
 )
 from .gemini_protocol import GeminiResponseError, from_gemini, sanitize_native_gemini, stream_events, to_gemini
+from .sse import DEFAULT_HEARTBEAT_SECONDS, accepts_sse, stream_sse_response
 from .moa_protocol import (
     ThoughtSignatureCache,
     from_bedrock_moa,
@@ -216,6 +217,9 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def send_body(self, status, content_type, body):
+        if getattr(self, '_response_started', False):
+            return
+        self._response_started = True
         self._last_status = status
         self.send_response(status)
         self.send_header('Content-Type', content_type)
@@ -227,7 +231,8 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, status, data):
         self.send_body(status, 'application/json', json.dumps(data, ensure_ascii=False).encode())
 
-    def fail(self, status, message, *, stage='proxy', kind='unknown', upstream_status='none', retry_after_seconds=None):
+    def _error_doc(self, status, message, *, stage='proxy', kind='unknown', upstream_status='none',
+                   retry_after_seconds=None, timeout_source=''):
         category = {400:'invalid_request_error', 401:'authentication_error', 429:'rate_limit_error'}.get(status,'api_error')
         err = {
             'type': category,
@@ -238,7 +243,16 @@ class Handler(BaseHTTPRequestHandler):
         }
         if retry_after_seconds is not None:
             err['retry_after_seconds'] = round(float(retry_after_seconds), 1)
-        self.send_json(status, {'type':'error','error': err})
+        if timeout_source in gemini_api_cli.TIMEOUT_SOURCES:
+            err['timeout_source'] = timeout_source
+        return {'type': 'error', 'error': err}
+
+    def fail(self, status, message, *, stage='proxy', kind='unknown', upstream_status='none',
+             retry_after_seconds=None, timeout_source=''):
+        self.send_json(status, self._error_doc(
+            status, message, stage=stage, kind=kind, upstream_status=upstream_status,
+            retry_after_seconds=retry_after_seconds, timeout_source=timeout_source,
+        ))
 
     def authorized(self):
         bearer = self.headers.get('Authorization', '')
@@ -430,10 +444,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
         except ValueError:
             return self.fail(400, '调用超时参数无效。', stage='proxy', kind='invalid_input')
-        max_cap = 30.0 if is_background else 180.0
+        max_cap = 30.0 if is_background else (180.0 if route_path == '/v1/gemini-api/media' else 3600.0)
         deadline = time.monotonic() + min(max_cap, seconds)
         if seconds <= 0:
-            return self.fail(504, 'Gemini API 请求时间已用尽。', stage='provider', kind='provider_timeout')
+            return self.fail(504, 'Gemini API 请求时间已用尽。', stage='provider', kind='provider_timeout',
+                             upstream_status='none', timeout_source='local_slice')
         try:
             gemini = self.server.gemini_configuration()
         except (ValueError, OSError):
@@ -449,8 +464,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(400, '请求 JSON 格式无效。', stage='proxy', kind='invalid_input')
         req_timeout = deadline - time.monotonic()
         if req_timeout <= 0:
-            return self.fail(504, 'Gemini API 请求时间已用尽。', stage='provider', kind='provider_timeout')
+            return self.fail(504, 'Gemini API 请求时间已用尽。', stage='provider', kind='provider_timeout',
+                             upstream_status='none', timeout_source='local_slice')
         no_fallback = (self.headers.get('X-Personal-Agent-No-Fallback') or '').strip() == '1'
+        wants_sse = (
+            (not is_background)
+            and route_path in ('/v1/gemini-api/chat', '/v1/gemini-api/tool')
+            and accepts_sse(self.headers.get('Accept'))
+        )
         try:
             if route_path == '/v1/gemini-api/chat':
                 try:
@@ -466,6 +487,36 @@ class Handler(BaseHTTPRequestHandler):
                     chat_kwargs['no_fallback'] = True
                 elif no_fallback:
                     chat_kwargs['no_fallback'] = True
+                if wants_sse:
+                    def _run_chat(_progress):
+                        try:
+                            cur_to = deadline - time.monotonic()
+                            if cur_to <= 0:
+                                doc = self._error_doc(
+                                    504, 'Gemini API 请求时间已用尽。', stage='provider',
+                                    kind='provider_timeout', upstream_status='none', timeout_source='local_slice',
+                                )
+                                return ('error', {'status': 504, **doc})
+                            call_kw = dict(chat_kwargs)
+                            call_kw['timeout'] = cur_to
+                            return ('result', {'result': gemini_api_cli.chat_plan(msgs, **call_kw)})
+                        except gemini_api_cli.GeminiCLIError as exc:
+                            doc = self._error_doc(
+                                exc.status, str(exc), stage=exc.stage, kind=exc.kind,
+                                upstream_status=exc.upstream_status, retry_after_seconds=exc.retry_after_seconds,
+                                timeout_source=getattr(exc, 'timeout_source', ''),
+                            )
+                            return ('error', {'status': exc.status, **doc})
+                    self._response_started = True
+                    self._last_status = 200
+                    self._slot_owned_by_sse = True
+                    hb = getattr(self.server, 'sse_heartbeat_interval', DEFAULT_HEARTBEAT_SECONDS)
+                    stream_sse_response(
+                        self, _run_chat, heartbeat_interval=hb, initial_stage='model',
+                        on_complete=lambda: self.server.release_call_slot(is_background=is_background),
+                        thread_name='pa-gemini-chat-sse',
+                    )
+                    return None
                 res = gemini_api_cli.chat_plan(msgs, **chat_kwargs)
                 return self.send_json(200, {'result': res})
             if route_path == '/v1/gemini-api/media':
@@ -477,6 +528,42 @@ class Handler(BaseHTTPRequestHandler):
             if route_path == '/v1/gemini-api/tool':
                 if not isinstance(payload, dict) or set(payload) != {'action', 'params'} or not isinstance(payload['action'], str):
                     return self.fail(400, 'Gemini API 工具请求格式无效。', stage='proxy', kind='invalid_input')
+                if wants_sse:
+                    action = payload['action']
+                    params = payload['params']
+
+                    def _run_tool(_progress):
+                        try:
+                            cur_to = deadline - time.monotonic()
+                            if cur_to <= 0:
+                                doc = self._error_doc(
+                                    504, 'Gemini API 请求时间已用尽。', stage='provider',
+                                    kind='provider_timeout', upstream_status='none', timeout_source='local_slice',
+                                )
+                                return ('error', {'status': 504, **doc})
+                            res_tool = gemini_api_cli.run_tool(
+                                action, params, api_key=key, model=model,
+                                fallback_model=fallback, timeout=cur_to, binary=self.server.gemini_api_bin,
+                            )
+                            return ('result', {'result': res_tool})
+                        except gemini_api_cli.GeminiCLIError as exc:
+                            doc = self._error_doc(
+                                exc.status, str(exc), stage=exc.stage, kind=exc.kind,
+                                upstream_status=exc.upstream_status, retry_after_seconds=exc.retry_after_seconds,
+                                timeout_source=getattr(exc, 'timeout_source', ''),
+                            )
+                            return ('error', {'status': exc.status, **doc})
+
+                    self._response_started = True
+                    self._last_status = 200
+                    self._slot_owned_by_sse = True
+                    hb = getattr(self.server, 'sse_heartbeat_interval', DEFAULT_HEARTBEAT_SECONDS)
+                    stream_sse_response(
+                        self, _run_tool, heartbeat_interval=hb, initial_stage='tool',
+                        on_complete=lambda: self.server.release_call_slot(is_background=is_background),
+                        thread_name='pa-gemini-tool-sse',
+                    )
+                    return None
                 res = gemini_api_cli.run_tool(
                     payload['action'], payload['params'], api_key=key, model=model,
                     fallback_model=fallback, timeout=req_timeout, binary=self.server.gemini_api_bin,
@@ -487,6 +574,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(
                 exc.status, str(exc), stage=exc.stage, kind=exc.kind,
                 upstream_status=exc.upstream_status, retry_after_seconds=exc.retry_after_seconds,
+                timeout_source=getattr(exc, 'timeout_source', ''),
             )
 
     def handle_moa_responses(self, length):
@@ -623,6 +711,7 @@ class Handler(BaseHTTPRequestHandler):
         if not acquired:
             self.server.metrics.inc('pa_proxy_busy_rejected_total')
             return self.fail(429, '模型代理繁忙，请稍后重试。', stage='proxy', kind='proxy_busy', upstream_status='none')
+        self._slot_owned_by_sse = False
         try:
             if is_moa_codex:
                 return self.handle_moa_responses(length)
@@ -709,10 +798,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_body(200, 'text/event-stream', events.encode())
             self.send_json(200, reply)
         finally:
-            if is_moa_codex:
-                self.server.moa_calls.release()
-            else:
-                self.server.release_call_slot(is_background=is_bg_chat)
+            if not getattr(self, '_slot_owned_by_sse', False):
+                if is_moa_codex:
+                    self.server.moa_calls.release()
+                else:
+                    self.server.release_call_slot(is_background=is_bg_chat)
 
 
 class GeminiServer(ThreadingHTTPServer):

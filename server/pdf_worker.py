@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import selectors
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -43,7 +44,16 @@ SPARSE_PAGE_THRESHOLD = 40
 _PDF_ADMISSION = threading.BoundedSemaphore(1)
 
 
-def _failure(status, message, *, total_pages=0):
+def _parse_cpu_limit(raw, *, default=15):
+    if raw is None:
+        return default
+    s = str(raw).strip()
+    if not s or not s.isdigit():
+        return default
+    return max(1, min(int(s), 300))
+
+
+def _failure(status, message, *, total_pages=0, error_code='', error_origin=''):
     return {
         'status': status,
         'text': '',
@@ -54,6 +64,8 @@ def _failure(status, message, *, total_pages=0):
         'nonempty_pages': 0,
         'sparse_pages': 0,
         'stop_reason': status,
+        'error_code': str(error_code or ''),
+        'error_origin': str(error_origin or ''),
     }
 
 
@@ -175,7 +187,7 @@ def _install_public_audit_hook(allowed_roots):
     sys.addaudithook(_hook)
 
 
-def _apply_worker_limits(mem_cap, *, isolated_public=False, allowed_pdf_path=''):
+def _apply_worker_limits(mem_cap, *, isolated_public=False, allowed_pdf_path='', cpu_limit=None):
     import resource
 
     try:
@@ -183,7 +195,14 @@ def _apply_worker_limits(mem_cap, *, isolated_public=False, allowed_pdf_path='')
     except (ValueError, OSError):
         if sys.platform != 'darwin':
             raise
-    resource.setrlimit(resource.RLIMIT_CPU, (15, 15))
+    raw_cpu = os.environ.get('PA_PDF_CPU_LIMIT', '') if cpu_limit is None else cpu_limit
+    cpu_cap = _parse_cpu_limit(raw_cpu, default=15)
+    cpu_hard = cpu_cap + 2
+    cur_soft, cur_hard = resource.getrlimit(resource.RLIMIT_CPU)
+    if cur_hard not in (-1, resource.RLIM_INFINITY):
+        cpu_hard = min(cpu_hard, cur_hard)
+        cpu_cap = min(cpu_cap, cpu_hard)
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu_cap, cpu_hard))
     resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))
     resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
     if isolated_public:
@@ -347,7 +366,8 @@ def run_pdf_worker(path, *, isolated_public=False, omit_preview=False):
                 'stop_reason': stop_reason,
             }
     except MemoryError:
-        return _failure('error', 'PDF 解析超过内存限制；原文件已保存。')
+        return _failure('error', 'PDF 解析超过内存限制；原文件已保存。',
+                        error_code='local_memory_limit', error_origin='local')
     except Exception:
         return _failure('error', '无法安全读取此 PDF，可能损坏、超过资源限制或不支持；原文件已保存。')
 
@@ -392,15 +412,18 @@ def _kill_and_reap(proc):
 
 
 def extract_pdf_structured(path, *, memory_limit=PDF_MEMORY, timeout=PDF_TIMEOUT,
+                           cpu_limit=None,
                            isolated_public=False, admission_wait=5.0, min_headroom_bytes=32 * 1024 * 1024):
     """Run hardened PDF worker with admission control, streaming bounded stdout, and RSS/deadline watchdogs."""
     src_path = Path(path).absolute()
     timeout_s = float(timeout)
     deadline = time.monotonic() + timeout_s
     if timeout_s <= 0:
-        return _failure('error', 'PDF 解析超过时间上限；原文件已保存，可换较小文件重试。')
+        return _failure('error', 'PDF 解析超过时间上限；原文件已保存，可换较小文件重试。',
+                        error_code='local_parse_timeout', error_origin='local')
     if not _PDF_ADMISSION.acquire(timeout=min(timeout_s, max(0, float(admission_wait)))):
-        return _failure('error', '当前已有 PDF 正在解析，请稍后重试；原文件已保存。')
+        return _failure('error', '当前已有 PDF 正在解析，请稍后重试；原文件已保存。',
+                        error_code='local_parse_timeout', error_origin='local')
 
     sandbox_dir = None
     proc = None
@@ -412,7 +435,8 @@ def extract_pdf_structured(path, *, memory_limit=PDF_MEMORY, timeout=PDF_TIMEOUT
             if avail is not None:
                 mem_cap = min(mem_cap, avail - min_headroom_bytes)
                 if mem_cap < min_memory:
-                    return _failure('error', '当前容器可用内存不足，暂跳过重型 PDF 解析以保护服务稳定；原文件已保存。')
+                    return _failure('error', '当前容器可用内存不足，暂跳过重型 PDF 解析以保护服务稳定；原文件已保存。',
+                                    error_code='local_memory_limit', error_origin='local')
 
         target_path = src_path
         work_cwd = src_path.parent
@@ -431,7 +455,8 @@ def extract_pdf_structured(path, *, memory_limit=PDF_MEMORY, timeout=PDF_TIMEOUT
             cmd.append('--isolated-public')
 
         if time.monotonic() >= deadline:
-            return _failure('error', 'PDF 解析超过时间上限；原文件已保存，可换较小文件重试。')
+            return _failure('error', 'PDF 解析超过时间上限；原文件已保存，可换较小文件重试。',
+                            error_code='local_parse_timeout', error_origin='local')
 
         env = {
             'PATH': os.defpath,
@@ -440,6 +465,14 @@ def extract_pdf_structured(path, *, memory_limit=PDF_MEMORY, timeout=PDF_TIMEOUT
             'HOME': str(work_cwd),
             'TMPDIR': str(work_cwd),
         }
+        eff_cpu = 15
+        if cpu_limit is not None:
+            try:
+                eff_cpu = max(1, min(int(cpu_limit), 300))
+            except (TypeError, ValueError):
+                eff_cpu = 15
+            env['PA_PDF_CPU_LIMIT'] = str(eff_cpu)
+        proc_started_at = time.monotonic()
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -459,10 +492,12 @@ def extract_pdf_structured(path, *, memory_limit=PDF_MEMORY, timeout=PDF_TIMEOUT
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     _kill_and_reap(proc)
-                    return _failure('error', 'PDF 解析超过时间上限；原文件已保存，可换较小文件重试。')
+                    return _failure('error', 'PDF 解析超过时间上限；原文件已保存，可换较小文件重试。',
+                                    error_code='local_parse_timeout', error_origin='local')
                 if sys.platform == 'darwin' and _process_rss(proc.pid) > mem_cap:
                     _kill_and_reap(proc)
-                    return _failure('error', 'PDF 解析超过内存限制；原文件已保存。')
+                    return _failure('error', 'PDF 解析超过内存限制；原文件已保存。',
+                                    error_code='local_memory_limit', error_origin='local')
                 events = sel.select(timeout=min(0.1, rem))
                 if not events:
                     if proc.poll() is not None:
@@ -488,7 +523,8 @@ def extract_pdf_structured(path, *, memory_limit=PDF_MEMORY, timeout=PDF_TIMEOUT
                 proc.wait(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 _kill_and_reap(proc)
-                return _failure('error', 'PDF 解析超时，已中止；原文件已保存。')
+                return _failure('error', 'PDF 解析超时，已中止；原文件已保存。',
+                                error_code='local_parse_timeout', error_origin='local')
         finally:
             sel.close()
             try:
@@ -497,6 +533,22 @@ def extract_pdf_structured(path, *, memory_limit=PDF_MEMORY, timeout=PDF_TIMEOUT
                 pass
 
         if proc.returncode != 0:
+            sigxcpu = getattr(signal, 'SIGXCPU', None)
+            sigkill = getattr(signal, 'SIGKILL', None)
+            if sigxcpu is not None and proc.returncode == -sigxcpu:
+                return _failure('error', '无法安全读取此 PDF，可能超过内存或解析限制；原文件已保存。',
+                                error_code='local_parse_timeout', error_origin='local')
+            if sigkill is not None and proc.returncode == -sigkill:
+                elapsed = time.monotonic() - proc_started_at
+                if elapsed >= eff_cpu * 0.85:
+                    return _failure('error', '无法安全读取此 PDF，可能超过内存或解析限制；原文件已保存。',
+                                    error_code='local_parse_timeout', error_origin='local')
+                avail_after = _available_mem_bytes() if min_headroom_bytes > 0 else None
+                if avail_after is not None and avail_after <= max(int(min_headroom_bytes), 16 * 1024 * 1024):
+                    return _failure('error', '无法安全读取此 PDF，可能超过内存或解析限制；原文件已保存。',
+                                    error_code='local_memory_limit', error_origin='local')
+                return _failure('error', '无法安全读取此 PDF，可能超过内存或解析限制；原文件已保存。',
+                                error_code='', error_origin='local')
             return _failure('error', '无法安全读取此 PDF，可能超过内存或解析限制；原文件已保存。')
         raw = b''.join(chunks)
         parsed = json.loads(raw.decode('utf-8'))

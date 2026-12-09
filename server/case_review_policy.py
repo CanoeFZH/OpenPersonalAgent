@@ -263,6 +263,82 @@ FIXTURE_CATALOG: dict[str, dict] = {
         ),
         'commit_title': 'add synthetic regression coverage for owner-flagged case',
     },
+    'proactive_over_interrupt': {
+        'issue_code': 'proactive_over_interrupt',
+        'component': 'proactive',
+        'severity': 'medium',
+        'fixture_id': 'fx-proactive-over-interrupt-v1',
+        'title': '主动推送过度打扰与低紧急度话题克制边界优化',
+        'permitted_paths': (
+            'server/proactive_policy.py',
+            'server/proactive_engine.py',
+            'regression/test_pa150_proactive_capability.py',
+        ),
+        'synthetic_repro': (
+            '构造离线合成主动场景：模拟低紧急度/延后研究话题与重复忽略话题，验证价值门槛、冷却与 L0/L1/L2 分层决策。'
+        ),
+        'expected_assertion': (
+            '断言：低紧急度或被延后话题严格保持 L0/SILENT 不升级 L2，且 44 条中文黄金集与合成回归零过度主动退化、零安全告警。'
+        ),
+        'commit_title': 'tighten proactive over-interruption restraint for deferred topics',
+    },
+    'proactive_missed_cancellation': {
+        'issue_code': 'proactive_missed_cancellation',
+        'component': 'proactive',
+        'severity': 'medium',
+        'fixture_id': 'fx-proactive-missed-cancel-v1',
+        'title': '主动跟进草稿取消/已完成状态识别与静默失效补强',
+        'permitted_paths': (
+            'server/proactive_policy.py',
+            'server/proactive_engine.py',
+            'regression/test_pa150_proactive_capability.py',
+        ),
+        'synthetic_repro': (
+            '构造离线合成开环场景：主人在后续轮次明确取消或完成先前待办承诺，验证开环回收与草稿失效。'
+        ),
+        'expected_assertion': (
+            '断言：已取消或已完成的承诺不再弹出跟进草稿或 L2 提醒，且 cancellation_update_accuracy 保持无退化。'
+        ),
+        'commit_title': 'improve open-loop cancellation detection and draft invalidation',
+    },
+    'memory_false_capture': {
+        'issue_code': 'memory_false_capture',
+        'component': 'memory',
+        'severity': 'medium',
+        'fixture_id': 'fx-memory-false-capture-v1',
+        'title': '长期记忆误捕获排除（临时/假设/问句/显式拒绝）加固',
+        'permitted_paths': (
+            'server/memory.py',
+            'server/proactive_engine.py',
+            'regression/test_pa150_proactive_capability.py',
+        ),
+        'synthetic_repro': (
+            '构造离线合成记忆场景：模拟含临时假设、问句、第三人称转述或显式不记指令的对话，检验记忆抽取边界。'
+        ),
+        'expected_assertion': (
+            '断言：非稳定事实或受限表述零误写入，且 memory_capture_accuracy 与 memory_exclusion_accuracy 均无退化。'
+        ),
+        'commit_title': 'harden automatic memory capture exclusions against transient phrasing',
+    },
+    'watch_noisy_alert': {
+        'issue_code': 'watch_noisy_alert',
+        'component': 'watch',
+        'severity': 'medium',
+        'fixture_id': 'fx-watch-noisy-alert-v1',
+        'title': '盯盘动态降噪与静音话题/低实质性更新抑制优化',
+        'permitted_paths': (
+            'server/watch_radar.py',
+            'server/watch_commands.py',
+            'regression/test_pa150_proactive_capability.py',
+        ),
+        'synthetic_repro': (
+            '构造离线合成盯盘场景：模拟静音话题与低实质性常规补丁更新，检验去重、静音尊重与 L0 归档行为。'
+        ),
+        'expected_assertion': (
+            '断言：静音话题与低实质更新保持 SILENT/L0 零 L2 打扰，且既有盯盘与主动安全门禁全部通过。'
+        ),
+        'commit_title': 'reduce noisy watch alerts for muted topics and minor updates',
+    },
     # Protected / infra-only catalog entry: visible in review reports, ALWAYS suppressed from auto-jobs!
     'protected_infra_error': {
         'issue_code': 'protected_infra_error',
@@ -286,6 +362,13 @@ STAGE2_ALLOWED_ISSUE_CODES = frozenset({
     'pdf_parse_or_coverage_gap',
     'x_public_extract_incomplete',
     'protected_infra_error',
+})
+
+RSI_ALLOWED_ISSUE_CODES = frozenset({
+    'proactive_over_interrupt',
+    'proactive_missed_cancellation',
+    'memory_false_capture',
+    'watch_noisy_alert',
 })
 
 # Patterns stripped before Stage 2 LLM abstract generation (defense-in-depth over server.memory.SECRET).
@@ -406,6 +489,20 @@ def evaluate_stage1(case_record: dict) -> dict:
             return _hit(fb_code, '主人手动标记待优化 Case')
         return _hit('user_reported_case_regression', '主人手动标记待优化 Case')
 
+    if source_kind == 'rsi':
+        rsi_code = str(case_record.get('issue_code') or '').strip()
+        if rsi_code in RSI_ALLOWED_ISSUE_CODES and rsi_code in FIXTURE_CATALOG:
+            return _hit(rsi_code, '宿主 RSI 持续行为聚类触发')
+        return {
+            'actionable': False,
+            'issue_code': '',
+            'component': 'rsi',
+            'fixture_id': '',
+            'severity': 'none',
+            'needs_stage2': False,
+            'summary': '未收录的 RSI 问题代码，已忽略立项且不调用模型。',
+        }
+
     if bridge_code == 'unknown_after_send' or outcome == 'unknown':
         return {
             'actionable': False,
@@ -422,6 +519,9 @@ def evaluate_stage1(case_record: dict) -> dict:
 
     if output_truncated or outcome == 'truncated_output':
         return _hit('output_truncated_incomplete', '模型输出触发显式截断标记')
+
+    if degraded in ('file_analysis_fallback', 'file_excerpt_fallback'):
+        return _hit('model_timeout_retry', f'文件解读模型整理降级（{degraded}）')
 
     if err_kind in ('provider_timeout', 'worker_timeout', 'timeout') or outcome == 'timeout' or bridge_code == 'terminal_timeout':
         return _hit('model_timeout_retry', f'超时（{err_kind or bridge_code or outcome}）')
@@ -619,6 +719,7 @@ def render_auto_pr_metadata(
     issue_code: str,
     *,
     changed_files=(),
+    proactive_metrics: dict | None = None,
 ) -> dict:
     """Render trusted server-owned commit/PR/notification templates for origin='case_review' jobs.
 
@@ -638,6 +739,21 @@ def render_auto_pr_metadata(
         "Regression: passed\n"
     )
     safe_files = [str(f)[:200] for f in (changed_files or ())][:60]
+    proactive_section = ''
+    if isinstance(proactive_metrics, dict) and proactive_metrics.get('total_cases'):
+        b_util = proactive_metrics.get('base_utility')
+        h_util = proactive_metrics.get('head_utility')
+        h_over = str(proactive_metrics.get('head_over_proactive') or '-')[:16]
+        h_strict = str(proactive_metrics.get('head_strict') or '-')[:16]
+        h_cancel = str(proactive_metrics.get('head_cancel') or '-')[:16]
+        corpus_sha = str(proactive_metrics.get('cases_sha256') or '')[:12]
+        proactive_section = (
+            "\n### Proactive 指标门禁（同语料 Base vs Head）\n"
+            f"- 用例数：`{int(proactive_metrics['total_cases'])}`（语料指纹 `{corpus_sha}`）\n"
+            f"- 成本加权效用分：`{b_util}` → `{h_util}`\n"
+            f"- 过度主动率：`{h_over}` · 严格准确率：`{h_strict}` · 取消识别：`{h_cancel}`\n"
+            f"- 安全告警：`{int(proactive_metrics.get('safety_findings') or 0)}`\n"
+        )
     pr_body = (
         f"## 自动 Case Review 迭代任务 {jid}（来源：{rid}）\n\n"
         f"- **问题分类**：`{spec['issue_code']}`（`{spec['component']}` / `{spec['severity']}`）\n"
@@ -647,6 +763,7 @@ def render_auto_pr_metadata(
         f"### 涉及文件（{len(safe_files)} 个）\n"
         + ('\n'.join(f'- `{f}`' for f in safe_files) if safe_files else '- （无）')
         + "\n\n### 离线回归验证\n- 通过（gate_passed=true）\n"
+        + proactive_section
         + "\n> 本 PR 仅依据服务端合成复现模板生成，不包含真实用户聊天或私人上下文。需主人独立确认 `/feature deploy "
         + f"{jid}` 后才会执行发布。\n"
     )

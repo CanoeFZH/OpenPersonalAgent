@@ -406,13 +406,13 @@ def extract_forgotten_terms(text, topic='other'):
 
 
 _POLARITY_LEAD_RE = re.compile(
-    r'^(?:以后|平时|一般|基本|通常|一向|总是|现在|目前|我(?:们)?|回答(?:我)?|回复(?:我)?|跟我说话|输出(?:结果)?|请|尽量|都|也|还是|其实|比较|挺|很|非常|最|更|特别|有点)+'
+    r'^(?:以后|平时|一般|基本|通常|一向|总是|现在|目前|完全|根本|绝对|已经|我(?:们)?|回答(?:我)?|回复(?:我)?|跟我说话|输出(?:结果)?|请|尽量|都|也|还是|其实|比较|挺|很|非常|最|更|特别|有点)+'
 )
 _POLARITY_NEG_RE = re.compile(
     r'(?:不喜欢|不爱吃|不爱喝|不爱|不能吃|不能喝|不能|不吃|不喝|不要|别用|不用|别|勿|讨厌|反感|拒绝|忌口|过敏|不耐受|少用|少写|不看|不去|不玩|不|没|无)'
 )
 _POLARITY_POS_RE = re.compile(
-    r'(?:喜欢吃|喜欢喝|喜欢|爱吃|爱喝|偏爱吃|偏爱喝|偏爱|偏好|只喝|只吃|常喝|常吃|习惯喝|习惯吃|习惯|热爱|爱|想喝|想吃|想要|需要|多用|多讲|偏向|倾向|关注|感兴趣|喝|吃)'
+    r'(?:喜欢吃|喜欢喝|喜欢|爱吃|爱喝|偏爱吃|偏爱喝|偏爱|偏好|只喝|只吃|常喝|常吃|习惯喝|习惯吃|习惯|热爱|爱|想喝|想吃|想要|需要|多用|多讲|偏向|倾向|关注|感兴趣|都可以吃|都能吃|可以吃|开始吃|能吃|都能喝|可以喝|能喝|喝|吃)'
 )
 
 
@@ -456,6 +456,8 @@ def extract_polarity_stem(text, topic='other'):
     # Remove leading/trailing leftover single-char verbs/particles if stem is longer
     stem = re.sub(r'^(?:对|于|的|了|着|过|吃|喝)+', '', stem)
     stem = re.sub(r'(?:了|吧|呀|啊|呢|的|口味|口|风格)+$', '', stem)
+    if topic == 'diet' and re.fullmatch(r'(?:微辣|中辣|重辣|特辣|麻辣|香辣|清辣|一点辣|点辣)+', stem):
+        stem = '辣'
     return polarity, stem
 
 
@@ -718,9 +720,10 @@ _URL_STRIP_RE = re.compile(r'https?://[^\s，。；！？]+', re.I)
 _EXTERNAL_SPAN = '\ufffc'
 
 _OWNER_DIET_RE = re.compile(
-    r'我(?:其实|实际|平时|一般|基本|通常|一向|比较|很|挺|最|也|现在|每天(?:早上|上午|下午)?)?'
+    r'我(?:其实|实际|平时|一般|基本|通常|一向|比较|很|挺|最|也|现在|目前|最近|已经|每天(?:早上|上午|下午)?)?'
     r'(?:对[^\s，,。！？!?；;]{1,12}(?:严重|轻度)?(?:过敏|不耐受)|'
-    r'(?:不喝|不吃|忌口|不能吃|不能喝|只喝|只吃|喜欢喝|偏爱喝|偏好喝|爱喝|常喝|习惯喝|喝|'
+    r'(?:微辣|中辣|重辣|特辣|辣|海鲜|香菜|牛奶|咖啡){1,3}(?:都)?(?:能吃|可以吃|能喝|可以喝)|'
+    r'(?:可以吃|能吃|都能吃|开始吃|可以喝|能喝|都能喝|开始喝|不喝|不吃|忌口|不能吃|不能喝|只喝|只吃|喜欢喝|偏爱喝|偏好喝|爱喝|常喝|习惯喝|喝|'
     r'喜欢吃|爱吃|偏爱吃|偏好吃|不爱吃|不爱喝|不喜欢吃|不喜欢喝|吃素|口味偏|'
     r'(?:偏爱|偏好|喜欢)(?:清淡|微辣|重辣|少糖|无糖|不加糖|少冰|去冰|冰美式|热美式|美式|拿铁|燕麦|手冲|咖啡|奶茶|绿茶|乌龙|粤菜|川菜|湘菜|日料|火锅|西餐))'
     r'[^\n。！？!?；;]{0,28})'
@@ -749,7 +752,18 @@ _OWNER_INTEREST_RE = re.compile(
     r'我(?:平时|一般|周末|业余|长期|一直|挺|很|非常|比较)?(?:喜欢|热爱|关注|偏好|偏爱|习惯|经常)'
     r'[^\n。！？!?；;]{2,24})'
 )
-_OWNER_LOCATION_RE = re.compile(r'我(?:目前|现在|长期|平时)?(?:常住在?|住在|定居在?|搬到|搬去)[\u3400-\u9fffA-Za-z]{2,16}')
+_OWNER_LOCATION_RE = re.compile(
+    r'我(?:目前|现在|长期|平时|已经|刚(?:刚)?|最近|上个?月|今年|去年)?'
+    r'(?:常住在?|住在|定居在?|搬到|搬去)[\u3400-\u9fffA-Za-z]{2,16}'
+)
+_COMPLETED_RELOCATION_RE = re.compile(
+    r'^我(?:已经|刚(?:刚)?|最近|上个?月|今年|去年|目前|现在)?'
+    r'(?:搬到|搬去|定居在?)([\u3400-\u9fff]{2,8})(?:定居|工作|生活|发展|上班|常住)?了?$'
+)
+_LOCATION_UNSAFE_RE = re.compile(
+    r'酒店|宾馆|民宿|旅馆|出差|旅游|旅行|玩|暂住|借住|打算|计划|准备|想搬|要搬|可能搬|如果|'
+    r'\d+|[路街巷弄号栋单元室楼村镇]|小区|公寓|大厦|广场|园区|新家|公司|办公室|那边|这边|家里'
+)
 _OWNER_OCCUPATION_RE = re.compile(
     r'我(?:目前|现在)?(?:主要)?(?:做|从事|担任|是)[^\n。！？!?；;，,]{2,26}(?:工程师|架构师|产品经理|设计师|开发|程序员|研究员|教授|负责人|Infra|平台)'
 )
@@ -956,7 +970,13 @@ def extract_owner_memory_candidates(
             _emit(m_proj.group(0), 'project', (c_start + m_proj.start(), c_start + m_proj.end()), confidence=0.88)
             continue
 
-        # 6) Long-term hobbies, interests & general preferences (registered `preference` topic)
+        # 6) Completed city-level relocation (narrowly grounded; rejects hotels, short trips, future moves, street addresses)
+        m_reloc = _COMPLETED_RELOCATION_RE.match(clause)
+        if m_reloc and not _LOCATION_UNSAFE_RE.search(clause):
+            _emit(m_reloc.group(0), 'location', (c_start + m_reloc.start(), c_start + m_reloc.end()), confidence=0.88)
+            continue
+
+        # 7) Long-term hobbies, interests & general preferences (registered `preference` topic)
         m_int = _OWNER_INTEREST_RE.match(clause)
         if m_int:
             # Guard against transient food/drink or generic chatter slipping in
@@ -966,6 +986,17 @@ def extract_owner_memory_candidates(
             continue
 
     return candidates
+
+
+def memory_exclusion_slots(text):
+    """Yield slots a historical turn could disclose, including singleton facts without a save command."""
+    yield make_fact(text).slot
+    for slot, pattern in (('location', _OWNER_LOCATION_RE), ('name', _OWNER_NAME_RE),
+                          ('occupation', _OWNER_OCCUPATION_RE)):
+        if pattern.search(text):
+            yield slot
+    for candidate in extract_owner_memory_candidates(text):
+        yield make_fact(candidate['text'], candidate['topic']).slot
 
 
 _SLOT_NAMES = {

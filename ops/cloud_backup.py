@@ -1351,6 +1351,8 @@ def _compute_inbox_fingerprint(source, title, filename, content_type, data_sha25
 
 
 _TENANT_OPTIONAL_TABLES = frozenset({'wechat_media_objects', 'wechat_media_receipts'})
+RSI_HOST_TABLES = frozenset({'rsi_revisions', 'rsi_synthetic_cases'})
+RSI_SCHEMA_VERSION = '1'
 
 
 def _verify_schema(db, table_counts, *, tenant_mode=False):
@@ -1385,6 +1387,19 @@ def _verify_schema(db, table_counts, *, tenant_mode=False):
     definition = queue_index[0] if queue_index and queue_index[0] else ''
     if not re.search(r"(?i:\bwhere\s+\(*\s*status)\s*=\s*'queued'\s*\)*\s*$", definition):
         raise BackupError('SQLite 缺少系统通知索引 system_notifications_queue')
+    rsi_present = RSI_HOST_TABLES.intersection(table_counts.keys())
+    rsi_marker_row = db.execute("SELECT value FROM meta WHERE key='rsi_schema_version'").fetchone()
+    if tenant_mode:
+        if rsi_marker_row is not None or rsi_present:
+            raise BackupError('隔离租户备份禁止包含宿主机 RSI 表或架构标记')
+    elif rsi_marker_row is not None or rsi_present:
+        if rsi_marker_row is None:
+            raise BackupError(f'SQLite 缺少 rsi_schema_version 标记但存在残余 RSI 表：{sorted(rsi_present)}')
+        if str(rsi_marker_row[0] or '') != RSI_SCHEMA_VERSION:
+            raise BackupError('SQLite 包含不支持的 RSI 架构版本')
+        missing_rsi = RSI_HOST_TABLES - table_counts.keys()
+        if missing_rsi:
+            raise BackupError(f'SQLite 缺少宿主机 RSI 表：{sorted(missing_rsi)}')
 
 
 def _extract_wechat_file_receipts(wechat_state):

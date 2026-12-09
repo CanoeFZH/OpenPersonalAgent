@@ -31,18 +31,40 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 if __package__:
-    from .wechat_files import FileCache, FileDownloader, FileError, MAX_FILE_BYTES, MAX_VIDEO_BYTES, filename
+    from .wechat_files import (
+        ASYNC_RESUME_CODES, FileCache, FileDownloader, FileError, MAX_FILE_BYTES,
+        MAX_PDF_BYTES, MAX_VIDEO_BYTES, describe_file_error_origin, filename,
+        max_bytes_for_file,
+    )
 else:
-    from wechat_files import FileCache, FileDownloader, FileError, MAX_FILE_BYTES, MAX_VIDEO_BYTES, filename
+    from wechat_files import (
+        ASYNC_RESUME_CODES, FileCache, FileDownloader, FileError, MAX_FILE_BYTES,
+        MAX_PDF_BYTES, MAX_VIDEO_BYTES, describe_file_error_origin, filename,
+        max_bytes_for_file,
+    )
 
 try:
     from server.help_commands import is_recovery_help_command, normalize_chat_text
-    from server.memory import SECRET as MEMORY_SECRET
+    from server.memory import SECRET as MEMORY_SECRET, X_CREDENTIAL_PASTE
+    from server.sse import (
+        DEFAULT_IDLE_TIMEOUT_SECONDS as SSE_IDLE_TIMEOUT_SECONDS,
+        SSEError,
+        SSEStreamError,
+        is_sse_content_type,
+        read_sse_stream,
+    )
     from server.telemetry import MetricsRegistry, parse_retry_after, sanitize_label
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from server.help_commands import is_recovery_help_command, normalize_chat_text
-    from server.memory import SECRET as MEMORY_SECRET
+    from server.memory import SECRET as MEMORY_SECRET, X_CREDENTIAL_PASTE
+    from server.sse import (
+        DEFAULT_IDLE_TIMEOUT_SECONDS as SSE_IDLE_TIMEOUT_SECONDS,
+        SSEError,
+        SSEStreamError,
+        is_sse_content_type,
+        read_sse_stream,
+    )
     from server.telemetry import MetricsRegistry, parse_retry_after, sanitize_label
 
 API_ORIGIN = "https://ilinkai.weixin.qq.com"
@@ -58,6 +80,92 @@ MAX_CHAT_TEXT_CHARS = 12000
 MAX_MEDIA_ATTEMPTS = 3
 MAX_FILE_ATTEMPTS = 5
 MAX_BACKEND_ATTEMPTS = 3
+FILE_DOWNLOAD_DDL_SECONDS = 1200
+
+
+def _resolve_file_download_ddl(value=None):
+    if value is None:
+        raw = os.environ.get("PA_FILE_DOWNLOAD_DDL_SECONDS")
+        if raw is None or not str(raw).strip():
+            return FILE_DOWNLOAD_DDL_SECONDS
+        try:
+            parsed = float(str(raw).strip())
+        except ValueError:
+            return FILE_DOWNLOAD_DDL_SECONDS
+    else:
+        parsed = float(value)
+    clamped = max(0.0, min(3600.0, parsed))
+    return int(clamped) if clamped == int(clamped) else clamped
+
+
+def _call_downloader(fn, item, *, part_path=None, meta_path=None, slice_timeout=None):
+    """Call a downloader method while staying compatible with 1-arg test doubles and Mocks."""
+    kwargs = {}
+    if part_path is not None or meta_path is not None or slice_timeout is not None:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if part_path is not None and "part_path" in params:
+            kwargs["part_path"] = part_path
+        if meta_path is not None and "meta_path" in params:
+            kwargs["meta_path"] = meta_path
+        if slice_timeout is not None and "slice_timeout" in params:
+            kwargs["slice_timeout"] = slice_timeout
+    if kwargs:
+        return fn(item, **kwargs)
+    return fn(item)
+
+
+def _is_async_media_resume(item):
+    """True once a media/ASR item has entered background CDN resume retries."""
+    return (
+        isinstance(item, dict)
+        and int(item.get("attempts", 0)) >= 1
+        and item.get("last_error_code") in ASYNC_RESUME_CODES
+    )
+
+
+def _format_byte_amount(byte_count):
+    val = max(0, int(byte_count or 0))
+    if val >= 1024 * 1024:
+        return f"{val / (1024.0 * 1024.0):.2f} MiB"
+    if val >= 1024:
+        return f"{val / 1024.0:.1f} KiB"
+    return f"{val} B"
+
+
+def _format_progress_bytes(downloaded_bytes, total_bytes=None):
+    dl = max(0, int(downloaded_bytes or 0))
+    if dl <= 0:
+        return ""
+    if isinstance(total_bytes, int) and total_bytes > 0:
+        if total_bytes >= 1024 * 1024 or dl >= 1024 * 1024:
+            return f"已接收 {dl / (1024.0 * 1024.0):.2f} / {total_bytes / (1024.0 * 1024.0):.2f} MiB"
+        return f"已接收 {_format_byte_amount(dl)} / {_format_byte_amount(total_bytes)}"
+    return f"已接收 {_format_byte_amount(dl)}"
+
+
+def _record_file_error_meta(item, exc):
+    code = getattr(exc, "code", "")
+    if not code:
+        return
+    item["last_error_code"] = code
+    item["last_error_origin"] = getattr(exc, "origin", "")
+    item["last_error_stage"] = getattr(exc, "stage", "")
+    if getattr(exc, "http_status", None) is not None:
+        item["http_status"] = exc.http_status
+
+
+def _is_backend_timeout_error(exc):
+    if not isinstance(exc, RequestError):
+        return False
+    if exc.code in (408, 504):
+        return True
+    if exc.error_kind and "timeout" in exc.error_kind.lower():
+        return True
+    msg = str(exc).lower()
+    return exc.code is None and exc.uncertain and ("超时" in msg or "timeout" in msg or "timed out" in msg)
 UNTRUSTED_ENVELOPE_RE = re.compile(r"ref_msg|refer|quot|forward|revoke|source_msg", re.I)
 NON_REF_UNTRUSTED_RE = re.compile(r"forward|revoke|source_msg", re.I)
 RECOVERY_COMMAND_RE = re.compile(
@@ -164,14 +272,61 @@ class JsonHTTP:
         else:
             self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
+    @staticmethod
+    def _raise_error_doc(code, err_doc, *, retry_after=None):
+        error_code, stage, kind, up_status, failover_state = None, None, None, None, None
+        if isinstance(err_doc, dict):
+            meta = err_doc.get("error") if isinstance(err_doc.get("error"), dict) else err_doc
+            if isinstance(meta.get("code"), str):
+                error_code = meta["code"]
+            if isinstance(meta.get("stage"), str):
+                stage = meta["stage"]
+            if isinstance(meta.get("kind"), str):
+                kind = meta["kind"]
+            if meta.get("upstream_status") is not None:
+                up_status = str(meta["upstream_status"])
+            if isinstance(meta.get("failover_state"), str) and meta["failover_state"] in FAILOVER_STATES:
+                failover_state = meta["failover_state"]
+            if meta.get("retry_after_seconds") is not None:
+                parsed = parse_retry_after(meta["retry_after_seconds"])
+                if parsed is not None:
+                    retry_after = parsed
+        raise RequestError(
+            "HTTP 请求失败，状态码 %d" % code,
+            uncertain=(code >= 500 and code != 501),
+            code=code,
+            error_code=error_code,
+            error_stage=stage,
+            error_kind=kind,
+            upstream_status=up_status,
+            retry_after_seconds=retry_after,
+            failover_state=failover_state,
+        ) from None
+
     def request(self, method, url, headers, data=None, timeout=15):
         body = None if data is None else json.dumps(data, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(url, data=body, headers=headers, method=method)
+        deadline = time.monotonic() + float(timeout)
         try:
             with self.opener.open(request, timeout=timeout) as response:
+                resp_hdrs = getattr(response, "headers", None)
+                ctype = resp_hdrs.get("Content-Type") if resp_hdrs is not None else None
+                if is_sse_content_type(ctype):
+                    idle_to = getattr(self, "sse_idle_timeout", SSE_IDLE_TIMEOUT_SECONDS)
+                    return read_sse_stream(
+                        response, idle_timeout=idle_to, deadline=deadline, max_payload_bytes=MAX_RESPONSE,
+                    )
                 raw = response.read(MAX_RESPONSE + 1)
                 if len(raw) > MAX_RESPONSE:
                     raise RequestError("响应超过限制，结果未知")
+        except SSEStreamError as exc:
+            self._raise_error_doc(exc.status or 502, exc.payload or {})
+        except SSEError as exc:
+            if exc.kind == "too_large":
+                raise RequestError("响应超过限制，结果未知") from None
+            if exc.kind == "protocol":
+                raise RequestError("服务器未返回有效 JSON，结果未知") from None
+            raise RequestError("网络请求失败或超时，结果未知") from None
         except urllib.error.HTTPError as exc:
             # A server/gateway error can occur after a send was accepted.
             code = exc.code
@@ -182,38 +337,12 @@ class JsonHTTP:
                 pass
             retry_after = parse_retry_after(exc.headers.get("Retry-After") if exc.headers else None)
             exc.close()
-            error_code, stage, kind, up_status, failover_state = None, None, None, None, None
+            err_doc = {}
             try:
                 err_doc = json.loads(raw_err) if raw_err else {}
-                if isinstance(err_doc, dict):
-                    meta = err_doc.get("error") if isinstance(err_doc.get("error"), dict) else err_doc
-                    if isinstance(meta.get("code"), str):
-                        error_code = meta["code"]
-                    if isinstance(meta.get("stage"), str):
-                        stage = meta["stage"]
-                    if isinstance(meta.get("kind"), str):
-                        kind = meta["kind"]
-                    if meta.get("upstream_status") is not None:
-                        up_status = str(meta["upstream_status"])
-                    if isinstance(meta.get("failover_state"), str) and meta["failover_state"] in FAILOVER_STATES:
-                        failover_state = meta["failover_state"]
-                    if meta.get("retry_after_seconds") is not None:
-                        parsed = parse_retry_after(meta["retry_after_seconds"])
-                        if parsed is not None:
-                            retry_after = parsed
             except (ValueError, TypeError):
                 pass
-            raise RequestError(
-                "HTTP 请求失败，状态码 %d" % code,
-                uncertain=(code >= 500 and code != 501),
-                code=code,
-                error_code=error_code,
-                error_stage=stage,
-                error_kind=kind,
-                upstream_status=up_status,
-                retry_after_seconds=retry_after,
-                failover_state=failover_state,
-            ) from None
+            self._raise_error_doc(code, err_doc, retry_after=retry_after)
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
             raise RequestError("网络请求失败或超时，结果未知") from None
         try:
@@ -435,15 +564,19 @@ class BackendAPI:
 
     def call(self, method, path, payload=None):
         upper_method = str(method or "").upper()
+        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.token}
         if path == "/api/wechat/media":
             timeout = 240
-        elif upper_method == "POST" and path in ("/api/messages", "/api/wechat/image-turn"):
+        elif path == "/api/inbox":
+            timeout = 180
+        elif upper_method == "POST" and path == "/api/messages":
+            timeout = 3660
+            headers["Accept"] = "text/event-stream"
+        elif upper_method == "POST" and path == "/api/wechat/image-turn":
             timeout = 360
         else:
             timeout = 120
-        return self.http.request(method, self.baseurl + path,
-                                 {"Content-Type": "application/json", "Authorization": "Bearer " + self.token},
-                                 payload, timeout=timeout)
+        return self.http.request(method, self.baseurl + path, headers, payload, timeout=timeout)
 
     def push_metrics(self, snapshot):
         if not self.metrics_url:
@@ -587,7 +720,7 @@ TENANT_MEDIA_NOTICE = "当前隔离租户暂未开放图片、视频或无转写
 class Bridge:
     def __init__(self, store, api=None, backend=None, clock=time.time, context_max_age=0,
                  file_downloader=None, metrics=None, *, disable_media_analysis=False,
-                 max_history_records=0):
+                 max_history_records=0, file_download_ddl=None):
         self.store = store
         self.state = store.load()
         self.api = api or WeixinAPI()
@@ -599,6 +732,7 @@ class Bridge:
         self.metrics = metrics or MetricsRegistry("bridge")
         self.disable_media_analysis = bool(disable_media_analysis)
         self.max_history_records = max(0, int(max_history_records or 0))
+        self.file_download_ddl = _resolve_file_download_ddl(file_download_ddl)
         self._last_poll_ok = 0.0
         self._last_progress = 0.0
         self._last_metrics_push = 0.0
@@ -614,6 +748,19 @@ class Bridge:
                 elif queue == "outbox" and record.get("status") == "ready" and record.get("attempt_id"):
                     record.update(status="blocked", acked=False, reason="进程在派发授权后、实际发送前退出")
                     dirty = True
+                if queue == "inbox":
+                    for entry in list(record.get("files") or ()) + list(record.get("media") or ()):
+                        if isinstance(entry, dict):
+                            pn = entry.get("progress_notice")
+                            if isinstance(pn, dict) and pn.get("status") == "sending":
+                                pn.update(status="uncertain", reason="进程在发送进度提示中断开，不会自动重发")
+                                dirty = True
+                    asr_rec = record.get("voice_asr")
+                    if isinstance(asr_rec, dict):
+                        pn = asr_rec.get("progress_notice")
+                        if isinstance(pn, dict) and pn.get("status") == "sending":
+                            pn.update(status="uncertain", reason="进程在发送进度提示中断开，不会自动重发")
+                            dirty = True
         if self.disable_media_analysis:
             for record in self.state["inbox"].values():
                 if record.get("status") != "pending":
@@ -1086,15 +1233,232 @@ class Bridge:
             return fn(request_id, name, data, bridge_context=bridge_context)
         return fn(request_id, name, data)
 
-    def _prepare_file_attachment_io(self, record_snapshot, att_snapshot, idx):
+    def _part_size(self, request_id):
+        try:
+            directory = self.file_cache.directory
+            if directory.is_symlink() or not directory.exists():
+                return 0
+            path = directory / (hashlib.sha256(request_id.encode()).hexdigest() + ".part")
+            if path.is_symlink() or not path.is_file():
+                return 0
+            return int(path.stat().st_size)
+        except OSError:
+            return 0
+
+    def _has_complete_cache(self, request_id):
+        try:
+            directory = self.file_cache.directory
+            if directory.is_symlink() or not directory.exists():
+                return False
+            path = directory / (hashlib.sha256(request_id.encode()).hexdigest() + ".bin")
+            return (not path.is_symlink()) and path.is_file()
+        except OSError:
+            return False
+
+    def _safe_cache_remove(self, request_id):
+        try:
+            self.file_cache.remove(request_id)
+        except (FileError, OSError):
+            pass
+
+    def _download_deadline_state(self, item, now):
+        """Return (expired: bool, slice_timeout: float | None) for a pending download item."""
+        ddl = self.file_download_ddl
+        if ddl <= 0:
+            return False, None
+        first_at = item.get("first_attempt_at")
+        if not isinstance(first_at, (int, float)) or first_at <= 0:
+            return False, min(90.0, max(1.0, float(ddl)))
+        remaining = (first_at + ddl) - now
+        if (item.get("last_error_code") in ASYNC_RESUME_CODES
+                and remaining <= 0
+                and not self._has_complete_cache(item["request_id"])):
+            return True, 0.0
+        if remaining <= 0:
+            return False, 0.05
+        return False, min(90.0, max(0.05, float(remaining)))
+
+    def _format_async_download_timeout_reason(self, item, *, code="", origin="", http_status=None,
+                                              downloaded_bytes=None, total_bytes=None, now=None):
+        now = self.clock() if now is None else now
+        first_at = item.get("first_attempt_at")
+        if not isinstance(first_at, (int, float)) or first_at <= 0:
+            first_at = now
+        use_code = code or item.get("last_error_code", "")
+        use_origin = origin or item.get("last_error_origin", "")
+        use_status = http_status if http_status is not None else item.get("http_status")
+        part_size = self._part_size(item["request_id"])
+        base_dl = item.get("downloaded_bytes") if downloaded_bytes is None else downloaded_bytes
+        curr_bytes = max(int(base_dl or 0), part_size)
+        use_total = total_bytes if (isinstance(total_bytes, int) and total_bytes > 0) else item.get("total_bytes")
+        attempts = int(item.get("attempts", 0))
+        origin_text = describe_file_error_origin(use_code, origin=use_origin, http_status=use_status)
+        elapsed_s = max(0.0, now - first_at)
+        if elapsed_s >= 30:
+            elapsed_str = f"已等待约 {max(1, int(round(elapsed_s / 60.0)))} 分钟"
+        else:
+            elapsed_str = f"已等待 {int(round(elapsed_s))} 秒"
+        prog = _format_progress_bytes(curr_bytes, use_total)
+        prog_part = f"，{prog}" if prog else "，已接收 0 B"
+        return f"超时未完成，受阻于{origin_text}（{elapsed_str}，尝试 {attempts} 次{prog_part}）"
+
+    def _expire_async_download_item(self, item, *, record=None, is_voice_asr=False,
+                                    pop_source=False, now=None):
+        """Expire a pending async download past its DDL without issuing any network call."""
+        now = self.clock() if now is None else now
+        request_id = item["request_id"]
+        curr_bytes = max(int(item.get("downloaded_bytes") or 0), self._part_size(request_id))
+        reason = self._format_async_download_timeout_reason(item, downloaded_bytes=curr_bytes, now=now)
+        item["downloaded_bytes"] = curr_bytes
+        self._safe_cache_remove(request_id)
+        item.update(status="failed", error=reason, retry_at=0)
+        if pop_source:
+            item.pop("source", None)
+        if is_voice_asr and isinstance(record, dict):
+            record.update(
+                input_status="failed_backend",
+                input_error=reason,
+                text_reply="",
+                next_retry_at=0,
+            )
+        self._last_progress = now
+        self.save()
+        self._refresh_metrics_gauges()
+        return reason
+
+    def _maybe_send_download_progress_notice(self, record, attachment, label, exc, *, action_text="导入"):
+        """Send at most one crash-safe, non-finalizing progress notice using its own client_id."""
+        if not isinstance(record, dict) or not isinstance(attachment, dict):
+            return False
+        if attachment.get("progress_notice"):
+            return False
+        try:
+            account = self.account()
+        except BridgeError:
+            return False
+        recipient = record.get("sender_id")
+        if recipient != account["owner_id"]:
+            return False
+        context = self.context(recipient)
+        if not context:
+            return False
+        origin_text = describe_file_error_origin(
+            getattr(exc, "code", ""),
+            origin=getattr(exc, "origin", ""),
+            http_status=getattr(exc, "http_status", None),
+        )
+        progress_str = _format_progress_bytes(
+            attachment.get("downloaded_bytes", 0),
+            attachment.get("total_bytes"),
+        )
+        detail = f"（{progress_str}）" if progress_str else ""
+        if self.file_download_ddl > 0:
+            ddl_minutes = max(1, int(round(self.file_download_ddl / 60.0)))
+            wait_clause = f"已转入后台断点续传，最长等待 {ddl_minutes} 分钟，完成后自动{action_text}并通知你；期间可继续正常聊天。"
+        else:
+            wait_clause = f"已转入后台断点续传，完成后自动{action_text}并通知你；期间可继续正常聊天。"
+        text = f"{label}拉取较慢，当前受阻于{origin_text}{detail}。{wait_clause}"
+        client_id = "pa-prog-" + uuid.uuid4().hex
+        notice = {
+            "client_id": client_id,
+            "status": "sending",
+            "attempted_at": self.clock(),
+            "code": getattr(exc, "code", ""),
+            "origin": getattr(exc, "origin", ""),
+        }
+        attachment["progress_notice"] = notice
+        self.save()  # Durable before dispatch; parent record["status"] stays "pending".
+        try:
+            resp = self.api.send(account, recipient, text, context, client_id)
+        except RequestError as send_exc:
+            notice.update(
+                status="uncertain" if send_exc.uncertain else "failed",
+                reason=str(send_exc),
+            )
+            if not send_exc.uncertain and send_exc.code not in (408, 429) and recipient in self.state["contexts"]:
+                self.state["contexts"][recipient]["invalid"] = True
+            self.save()
+            return False
+        except BridgeError as send_exc:
+            notice.update(status="failed", reason=str(send_exc))
+            self.save()
+            return False
+        notice.update(status="sent", sent_at=self.clock(), reason="")
+        if isinstance(resp, dict) and "message_id" in resp:
+            mid = str(resp["message_id"]).strip()
+            if mid:
+                notice["sent_message_id"] = mid
+        self.save()
+        return True
+
+    def _handle_async_download_failure(self, record, item, exc, *, label, action_text,
+                                       max_legacy_attempts, prev_part_bytes=0):
+        now = self.clock()
+        first_at = item.get("first_attempt_at")
+        if not isinstance(first_at, (int, float)) or first_at <= 0:
+            first_at = now
+            item["first_attempt_at"] = first_at
+        request_id = item["request_id"]
+        part_size = self._part_size(request_id)
+        curr_bytes = max(int(getattr(exc, "downloaded_bytes", 0) or 0), part_size)
+        prev_bytes = max(int(prev_part_bytes or 0), int(item.get("downloaded_bytes") or 0))
+        grew = curr_bytes > prev_bytes
+        if prev_bytes > 0 and grew:
+            item["resumed_count"] = int(item.get("resumed_count", 0)) + 1
+        else:
+            item.setdefault("resumed_count", 0)
+        exc_total = getattr(exc, "total_bytes", None)
+        total_bytes = exc_total if isinstance(exc_total, int) and exc_total > 0 else item.get("total_bytes")
+        item["last_error_code"] = exc.code
+        item["last_error_origin"] = exc.origin
+        item["last_error_stage"] = exc.stage
+        item["http_status"] = exc.http_status
+        item["downloaded_bytes"] = curr_bytes
+        if total_bytes is not None:
+            item["total_bytes"] = total_bytes
+        attempts = int(item.get("attempts", 1))
+        ddl = self.file_download_ddl
+        if ddl > 0:
+            deadline = first_at + ddl
+            can_retry = now < deadline
+        else:
+            deadline = None
+            can_retry = attempts < max_legacy_attempts
+        if can_retry:
+            base_delay = 10 if grew else 30
+            delay = min(base_delay, max(0.0, deadline - now)) if deadline is not None else base_delay
+            item.update(status="pending", error=str(exc), retry_at=now + delay)
+            self.save()
+            self._maybe_send_download_progress_notice(record, item, label, exc, action_text=action_text)
+            return "retry", str(exc)
+        reason = self._format_async_download_timeout_reason(
+            item,
+            code=exc.code,
+            origin=exc.origin,
+            http_status=exc.http_status,
+            downloaded_bytes=curr_bytes,
+            total_bytes=total_bytes,
+            now=now,
+        )
+        self._safe_cache_remove(request_id)
+        return "terminal", reason
+
+    def _prepare_file_attachment_io(self, record_snapshot, att_snapshot, idx, *, slice_timeout=None):
         """Pure I/O helper safe for worker threads: download/cache file and upload to /api/inbox."""
         request_id = att_snapshot["request_id"]
         digest = att_snapshot.get("sha256")
         try:
-            data = self.file_cache.read(request_id)
+            cache_limit = max_bytes_for_file(att_snapshot.get("filename"))
+            data = self.file_cache.read(request_id, max_bytes=cache_limit)
             if data is None:
-                data = self.file_downloader.download(att_snapshot["file_item"])
-                self.file_cache.write(request_id, data)
+                data = _call_downloader(
+                    self.file_downloader.download,
+                    att_snapshot["file_item"],
+                    part_path=self.file_cache.part_path(request_id),
+                    meta_path=self.file_cache.meta_path(request_id),
+                    slice_timeout=slice_timeout,
+                )
+                self.file_cache.write(request_id, data, max_bytes=cache_limit)
             actual_digest = hashlib.sha256(data).hexdigest()
             if digest and digest != actual_digest:
                 raise FileError("文件缓存校验失败，未导入", retryable=False)
@@ -1130,18 +1494,21 @@ class Bridge:
             self.state["backend_auth_until"] = 0
         self._last_progress = now
 
-    def _apply_file_attachment_outcome(self, attachment, ok, value, digest=None, elapsed_s=0.0):
+    def _apply_file_attachment_outcome(self, attachment, ok, value, digest=None, elapsed_s=0.0,
+                                       *, record=None, prev_part_bytes=0):
+        attachment.setdefault("first_attempt_at", self.clock())
         if digest:
             attachment["sha256"] = digest
         self.metrics.observe("pa_bridge_op_duration_seconds", elapsed_s, {"stage": "file_import"})
         if ok:
+            if prev_part_bytes > 0:
+                attachment["resumed_count"] = int(attachment.get("resumed_count", 0)) + 1
             attachment.update(status="imported", entry=value, error="")
+            if "retry_at" in attachment:
+                attachment["retry_at"] = 0
             self.save()  # A replay after this point must not import again.
             self.metrics.inc("pa_bridge_ops_total", {"stage": "file_import", "result": "ok"})
-            try:
-                self.file_cache.remove(attachment["request_id"])
-            except (FileError, OSError):
-                pass  # A leftover private cache is harmless; do not undo the receipt.
+            self._safe_cache_remove(attachment["request_id"])
             return True
         exc = value
         attempts = int(attachment.get("attempts", 1))
@@ -1149,19 +1516,45 @@ class Bridge:
         if self._defer_attachment_for_backend_auth(attachment, exc):
             return False
         if isinstance(exc, FileError):
+            if exc.retryable and exc.code in ASYNC_RESUME_CODES:
+                label = "文件「%s」" % (attachment.get("filename") or "微信附件")
+                outcome, reason = self._handle_async_download_failure(
+                    record, attachment, exc,
+                    label=label, action_text="导入",
+                    max_legacy_attempts=MAX_FILE_ATTEMPTS,
+                    prev_part_bytes=prev_part_bytes,
+                )
+                if outcome == "retry":
+                    return False
+                attachment.update(status="failed", error=reason, retry_at=0)
+                self.save()
+                return False
+            _record_file_error_meta(attachment, exc)
             can_retry = exc.retryable and attempts < MAX_FILE_ATTEMPTS
             reason = str(exc) if (can_retry or not exc.retryable) else "多次接收未得到结果，请稍后重新发送"
             attachment.update(status="pending" if can_retry else "failed", error=reason)
             if can_retry:
                 attachment["retry_at"] = self.clock() + 30
+            else:
+                self._safe_cache_remove(attachment["request_id"])
             self.save()
             return False
         if isinstance(exc, RequestError):
             retry = (exc.uncertain or exc.code in (408, 429)) and attempts < MAX_FILE_ATTEMPTS
-            reason = str(exc) if retry or not (exc.uncertain or exc.code in (408, 429)) else "多次接收未得到结果，请稍后重新发送"
+            if _is_backend_timeout_error(exc):
+                attachment["last_error_origin"] = "local"
+                attachment["last_error_code"] = "local_backend_timeout"
+                attachment["last_error_stage"] = "backend_inbox"
+                if exc.code is not None:
+                    attachment["http_status"] = exc.code
+                reason = str(exc) if retry else "本地后端接收/解析超时（下载服务侧）"
+            else:
+                reason = str(exc) if retry or not (exc.uncertain or exc.code in (408, 429)) else "多次接收未得到结果，请稍后重新发送"
             attachment.update(status="pending" if retry else "failed", error=reason)
             if retry:
                 attachment["retry_at"] = self.clock() + 30
+            else:
+                self._safe_cache_remove(attachment["request_id"])
             self.save()
             return False
         if attempts < MAX_FILE_ATTEMPTS:
@@ -1169,22 +1562,38 @@ class Bridge:
                               retry_at=self.clock() + 30)
         else:
             attachment.update(status="failed", error="多次接收未得到结果，请稍后重新发送")
+            self._safe_cache_remove(attachment["request_id"])
         self.save()
         return False
 
     def receive_files(self, record):
         """Persist each receipt before replying; a failed attachment cannot block other inputs."""
         for idx, attachment in enumerate(record["files"]):
-            if self.clock() < self.state.get("backend_auth_until", 0):
+            if attachment["status"] != "pending":
+                continue
+            now = self.clock()
+            expired, slice_to = self._download_deadline_state(attachment, now)
+            if expired:
+                self._expire_async_download_item(attachment, record=record, now=now)
+                continue
+            if now < self.state.get("backend_auth_until", 0):
                 break
-            if attachment["status"] != "pending" or attachment.get("retry_at", 0) > self.clock():
+            if attachment.get("retry_at", 0) > now:
                 continue
             t0 = time.monotonic()
+            attachment.setdefault("first_attempt_at", now)
+            _, slice_to = self._download_deadline_state(attachment, now)
             attempts = int(attachment.get("attempts", 0)) + 1
             attachment["attempts"] = attempts
+            prev_part = self._part_size(attachment["request_id"])
             self.save()
-            ok, val, digest = self._prepare_file_attachment_io(dict(record), copy.deepcopy(attachment), idx)
-            self._apply_file_attachment_outcome(attachment, ok, val, digest=digest, elapsed_s=time.monotonic() - t0)
+            ok, val, digest = self._prepare_file_attachment_io(
+                dict(record), copy.deepcopy(attachment), idx, slice_timeout=slice_to
+            )
+            self._apply_file_attachment_outcome(
+                attachment, ok, val, digest=digest, elapsed_s=time.monotonic() - t0,
+                record=record, prev_part_bytes=prev_part,
+            )
         return all(attachment["status"] != "pending" for attachment in record["files"])
 
     def _uses_two_stage_image(self, record):
@@ -1196,14 +1605,20 @@ class Bridge:
         images = [item for item in media if item.get("kind") == "image"]
         return bool(images) and all(isinstance(item.get("seq"), int) for item in images)
 
-    def _prepare_image_s1_io(self, item_snapshot):
+    def _prepare_image_s1_io(self, item_snapshot, *, slice_timeout=None):
         """Pure I/O helper safe for worker threads: download/cache image and run Stage 1 extract."""
         request_id = item_snapshot["request_id"]
         digest = item_snapshot.get("sha256")
         try:
             data = self.file_cache.read(request_id)
             if data is None:
-                data = self.file_downloader.download_image(item_snapshot["source"])
+                data = _call_downloader(
+                    self.file_downloader.download_image,
+                    item_snapshot["source"],
+                    part_path=self.file_cache.part_path(request_id),
+                    meta_path=self.file_cache.meta_path(request_id),
+                    slice_timeout=slice_timeout,
+                )
                 self.file_cache.write(request_id, data)
             actual_digest = hashlib.sha256(data).hexdigest()
             if digest and digest != actual_digest:
@@ -1214,26 +1629,42 @@ class Bridge:
         except (FileError, BridgeError, OSError) as exc:
             return False, exc, digest
 
-    def _apply_image_s1_outcome(self, item, ok, value, digest=None, elapsed_s=0.0):
+    def _apply_image_s1_outcome(self, item, ok, value, digest=None, elapsed_s=0.0,
+                                *, record=None, prev_part_bytes=0):
+        item.setdefault("first_attempt_at", self.clock())
         if digest:
             item["sha256"] = digest
         self.metrics.observe("pa_bridge_op_duration_seconds", elapsed_s, {"stage": "media"})
         if ok:
+            if prev_part_bytes > 0:
+                item["resumed_count"] = int(item.get("resumed_count", 0)) + 1
             item.update(status="extracted", analysis=value, error="", retry_at=0)
             item.pop("source", None)
             self.save()
             self.metrics.inc("pa_bridge_ops_total", {"stage": "media", "result": "ok"})
-            try:
-                self.file_cache.remove(item["request_id"])
-            except (FileError, OSError):
-                pass
+            self._safe_cache_remove(item["request_id"])
             return True
         exc = value
         self.metrics.inc("pa_bridge_ops_total", {"stage": "media", "result": "error"})
         if self._defer_attachment_for_backend_auth(item, exc):
             return False
+        if isinstance(exc, FileError) and exc.retryable and exc.code in ASYNC_RESUME_CODES:
+            outcome, reason = self._handle_async_download_failure(
+                record, item, exc,
+                label="图片", action_text="解析",
+                max_legacy_attempts=MAX_MEDIA_ATTEMPTS,
+                prev_part_bytes=prev_part_bytes,
+            )
+            if outcome == "retry":
+                return False
+            item.update(status="failed", error=reason, retry_at=0)
+            item.pop("source", None)
+            self.save()
+            self._safe_cache_remove(item["request_id"])
+            return True
         retry = True
         if isinstance(exc, FileError):
+            _record_file_error_meta(item, exc)
             retry = exc.retryable
         elif isinstance(exc, RequestError):
             retry = exc.uncertain or exc.code in (408, 429)
@@ -1245,10 +1676,7 @@ class Bridge:
         item.update(status="failed", error=reason)
         item.pop("source", None)
         self.save()
-        try:
-            self.file_cache.remove(item["request_id"])
-        except (FileError, OSError):
-            pass
+        self._safe_cache_remove(item["request_id"])
         return True
 
     def _apply_image_s2_outcome(self, record, ok, value, elapsed_s=0.0):
@@ -1306,59 +1734,133 @@ class Bridge:
                 return True
         return False
 
-    def receive_media(self, record):
-        for item in record["media"]:
-            if item["status"] != "pending" or item.get("retry_at", 0) > self.clock():
-                continue
-            request_id = item["request_id"]
-            t0 = time.monotonic()
-            try:
-                if item.get("attempts", 0) >= MAX_MEDIA_ATTEMPTS:
-                    raise FileError("多次处理未得到结果，请稍后重新发送")
-                item["attempts"] = item.get("attempts", 0) + 1
-                self.save()
-                cache_limit = MAX_VIDEO_BYTES if item["kind"] == "video" else MAX_FILE_BYTES
-                data = self.file_cache.read(request_id, max_bytes=cache_limit)
-                if data is None:
-                    if item["kind"] == "image":
-                        data = self.file_downloader.download_image(item["source"])
-                    elif item["kind"] == "voice_audio":
-                        data = self.file_downloader.download_audio(item["source"])
-                    elif item["kind"] == "video":
-                        data = self.file_downloader.download_video(item["source"])
-                    else:
-                        data = item["source"].encode("utf-8")
-                    self.file_cache.write(request_id, data, max_bytes=cache_limit)
-                digest = hashlib.sha256(data).hexdigest()
-                if item.get("sha256") and item["sha256"] != digest:
-                    raise FileError("媒体缓存校验失败，请重新发送")
-                item["sha256"] = digest
-                self.save()
-                analysis = self.backend.analyze_media(request_id, item["kind"], data)
-                item.update(status="analyzed", analysis=analysis)
-                self.metrics.inc("pa_bridge_ops_total", {"stage": "media", "result": "ok"})
-                self.metrics.observe("pa_bridge_op_duration_seconds", time.monotonic() - t0, {"stage": "media"})
-            except (FileError, BridgeError, OSError) as exc:
-                self.metrics.inc("pa_bridge_ops_total", {"stage": "media", "result": "error"})
-                self.metrics.observe("pa_bridge_op_duration_seconds", time.monotonic() - t0, {"stage": "media"})
-                retry = True
-                if isinstance(exc, FileError):
-                    retry = exc.retryable
-                elif isinstance(exc, RequestError):
-                    retry = exc.uncertain or exc.code in (408, 429)
-                if retry and item["attempts"] < MAX_MEDIA_ATTEMPTS:
-                    item.update(retry_at=self.clock() + 30)
-                    self.save()
-                    continue
-                # Only FileError messages are bounded local diagnostics. Never echo other error bodies.
-                reason = str(exc) if isinstance(exc, FileError) and not exc.retryable else "分析服务未返回可用结果，请稍后重发"
-                item.update(status="failed", error=reason)
+    def _prepare_media_item_io(self, item_snapshot, *, slice_timeout=None):
+        """Pure I/O helper safe for worker threads: download/cache media item and run analyze_media."""
+        request_id = item_snapshot["request_id"]
+        digest = item_snapshot.get("sha256")
+        kind = item_snapshot["kind"]
+        try:
+            cache_limit = MAX_VIDEO_BYTES if kind == "video" else MAX_FILE_BYTES
+            data = self.file_cache.read(request_id, max_bytes=cache_limit)
+            if data is None:
+                part_p = self.file_cache.part_path(request_id)
+                meta_p = self.file_cache.meta_path(request_id)
+                if kind == "image":
+                    data = _call_downloader(
+                        self.file_downloader.download_image, item_snapshot["source"],
+                        part_path=part_p, meta_path=meta_p, slice_timeout=slice_timeout,
+                    )
+                elif kind == "voice_audio":
+                    data = _call_downloader(
+                        self.file_downloader.download_audio, item_snapshot["source"],
+                        part_path=part_p, meta_path=meta_p, slice_timeout=slice_timeout,
+                    )
+                elif kind == "video":
+                    data = _call_downloader(
+                        self.file_downloader.download_video, item_snapshot["source"],
+                        part_path=part_p, meta_path=meta_p, slice_timeout=slice_timeout,
+                    )
+                else:
+                    data = item_snapshot["source"].encode("utf-8")
+                self.file_cache.write(request_id, data, max_bytes=cache_limit)
+            actual_digest = hashlib.sha256(data).hexdigest()
+            if digest and digest != actual_digest:
+                raise FileError("媒体缓存校验失败，请重新发送", retryable=False)
+            digest = actual_digest
+            analysis = self.backend.analyze_media(request_id, kind, data)
+            return True, analysis, digest
+        except (FileError, BridgeError, OSError) as exc:
+            return False, exc, digest
+
+    def _apply_media_item_outcome(self, record, item, ok, value, digest=None, elapsed_s=0.0,
+                                  *, prev_part_bytes=0):
+        """Commit non-two-stage media analysis outcome on the single writer thread."""
+        kind_labels = {
+            "image": ("图片", "解析"),
+            "video": ("视频", "解析"),
+            "voice_audio": ("语音", "识别"),
+        }
+        request_id = item["request_id"]
+        item.setdefault("first_attempt_at", self.clock())
+        if digest:
+            item["sha256"] = digest
+        self.metrics.observe("pa_bridge_op_duration_seconds", elapsed_s, {"stage": "media"})
+        if ok:
+            if prev_part_bytes > 0:
+                item["resumed_count"] = int(item.get("resumed_count", 0)) + 1
+            item.update(status="analyzed", analysis=value)
+            if "retry_at" in item:
+                item["retry_at"] = 0
             item.pop("source", None)
             self.save()
-            try:
-                self.file_cache.remove(request_id)
-            except (FileError, OSError):
-                pass
+            self.metrics.inc("pa_bridge_ops_total", {"stage": "media", "result": "ok"})
+            self._safe_cache_remove(request_id)
+            return True
+        exc = value
+        self.metrics.inc("pa_bridge_ops_total", {"stage": "media", "result": "error"})
+        if isinstance(exc, FileError) and exc.retryable and exc.code in ASYNC_RESUME_CODES:
+            label, action_text = kind_labels.get(item.get("kind"), ("媒体", "解析"))
+            outcome, reason = self._handle_async_download_failure(
+                record, item, exc,
+                label=label, action_text=action_text,
+                max_legacy_attempts=MAX_MEDIA_ATTEMPTS,
+                prev_part_bytes=prev_part_bytes,
+            )
+            if outcome == "retry":
+                return False
+            item.update(status="failed", error=reason, retry_at=0)
+        else:
+            retry = True
+            if isinstance(exc, FileError):
+                _record_file_error_meta(item, exc)
+                retry = exc.retryable
+            elif isinstance(exc, RequestError):
+                retry = exc.uncertain or exc.code in (408, 429)
+            if retry and int(item.get("attempts", 0)) < MAX_MEDIA_ATTEMPTS:
+                item.update(retry_at=self.clock() + 30)
+                self.save()
+                return False
+            # Only FileError messages are bounded local diagnostics. Never echo other error bodies.
+            reason = str(exc) if isinstance(exc, FileError) and not exc.retryable else "分析服务未返回可用结果，请稍后重发"
+            item.update(status="failed", error=reason)
+        item.pop("source", None)
+        self.save()
+        self._safe_cache_remove(request_id)
+        return True
+
+    def receive_media(self, record):
+        for item in record["media"]:
+            if item["status"] != "pending":
+                continue
+            now = self.clock()
+            expired, slice_to = self._download_deadline_state(item, now)
+            if expired:
+                self._expire_async_download_item(item, record=record, pop_source=True, now=now)
+                continue
+            if item.get("retry_at", 0) > now:
+                continue
+            request_id = item["request_id"]
+            in_async_resume = (
+                item.get("last_error_code") in ASYNC_RESUME_CODES
+                and self.file_download_ddl > 0
+            )
+            if not in_async_resume and int(item.get("attempts", 0)) >= MAX_MEDIA_ATTEMPTS:
+                item.update(status="failed", error="多次处理未得到结果，请稍后重新发送")
+                item.pop("source", None)
+                self.save()
+                self._safe_cache_remove(request_id)
+                continue
+            t0 = time.monotonic()
+            item.setdefault("first_attempt_at", now)
+            _, slice_to = self._download_deadline_state(item, now)
+            item["attempts"] = int(item.get("attempts", 0)) + 1
+            prev_part = self._part_size(request_id)
+            self.save()
+            ok, val, digest = self._prepare_media_item_io(copy.deepcopy(item), slice_timeout=slice_to)
+            self._apply_media_item_outcome(
+                record, item, ok, val, digest=digest, elapsed_s=time.monotonic() - t0,
+                prev_part_bytes=prev_part,
+            )
         return all(item["status"] != "pending" for item in record["media"])
 
     @staticmethod
@@ -1523,14 +2025,20 @@ class Bridge:
         self._refresh_metrics_gauges()
         return False, exc
 
-    def _prepare_voice_asr_io(self, asr_snapshot):
+    def _prepare_voice_asr_io(self, asr_snapshot, *, slice_timeout=None):
         """Pure I/O helper safe to run on a worker thread: download/cache audio and transcribe."""
         request_id = asr_snapshot["request_id"]
         digest = asr_snapshot.get("sha256")
         try:
             data = self.file_cache.read(request_id)
             if data is None:
-                data = self.file_downloader.download_audio(asr_snapshot["source"])
+                data = _call_downloader(
+                    self.file_downloader.download_audio,
+                    asr_snapshot["source"],
+                    part_path=self.file_cache.part_path(request_id),
+                    meta_path=self.file_cache.meta_path(request_id),
+                    slice_timeout=slice_timeout,
+                )
                 self.file_cache.write(request_id, data)
             actual_digest = hashlib.sha256(data).hexdigest()
             if digest and digest != actual_digest:
@@ -1541,24 +2049,24 @@ class Bridge:
         except (FileError, BridgeError, OSError) as exc:
             return False, exc, digest
 
-    def _apply_voice_asr_outcome(self, record, ok, value, digest=None, elapsed_s=0.0):
+    def _apply_voice_asr_outcome(self, record, ok, value, digest=None, elapsed_s=0.0, *, prev_part_bytes=0):
         """Commit Phase-1 standalone voice ASR state on the single writer thread."""
         asr = record["voice_asr"]
+        asr.setdefault("first_attempt_at", self.clock())
         if digest:
             asr["sha256"] = digest
         self.metrics.observe("pa_bridge_op_duration_seconds", elapsed_s, {"stage": "media"})
         if ok:
             self.metrics.inc("pa_bridge_ops_total", {"stage": "media", "result": "ok"})
+            if prev_part_bytes > 0:
+                asr["resumed_count"] = int(asr.get("resumed_count", 0)) + 1
             asr.update(status="transcribed", error="", retry_at=0)
             asr.pop("source", None)
             record["text"] = value
             record["voice_echo"] = True
             self._mark_backend_success()
             self.save()
-            try:
-                self.file_cache.remove(asr["request_id"])
-            except (FileError, OSError):
-                pass
+            self._safe_cache_remove(asr["request_id"])
             self._refresh_metrics_gauges()
             return True, None
         exc = value
@@ -1570,9 +2078,33 @@ class Bridge:
             self.save()
             self._refresh_metrics_gauges()
             return False, exc
+        if isinstance(exc, FileError) and exc.retryable and exc.code in ASYNC_RESUME_CODES:
+            outcome, reason = self._handle_async_download_failure(
+                record, asr, exc,
+                label="语音", action_text="识别",
+                max_legacy_attempts=MAX_MEDIA_ATTEMPTS,
+                prev_part_bytes=prev_part_bytes,
+            )
+            if outcome == "retry":
+                record["reason"] = reason
+                self.save()
+                self._refresh_metrics_gauges()
+                return False, exc
+            asr.update(status="failed", error=reason, retry_at=0)
+            asr.pop("source", None)
+            record.update(
+                input_status="failed_backend",
+                input_error=reason, text_reply="", next_retry_at=0,
+            )
+            self._last_progress = self.clock()
+            self.save()
+            self._safe_cache_remove(asr["request_id"])
+            self._refresh_metrics_gauges()
+            return True, None
         invalid_transcript = isinstance(exc, RequestError) and exc.error_kind in ("bad_json", "provider_bad_response")
         retry = False
         if isinstance(exc, FileError):
+            _record_file_error_meta(asr, exc)
             retry = exc.retryable
         elif isinstance(exc, RequestError) and not invalid_transcript:
             retry = exc.uncertain or exc.code in (408, 429, 500, 502, 503, 504)
@@ -1602,7 +2134,7 @@ class Bridge:
             reason = "语音听写暂时失败，请稍后重发语音或改发文字"
         asr.update(status="failed", error=reason, retry_at=0)
         asr.pop("source", None)
-        invalid_input = isinstance(exc, FileError) or (
+        invalid_input = (isinstance(exc, FileError) and not exc.retryable) or (
             isinstance(exc, RequestError) and not exc.uncertain
             and exc.code in (400, 413, 422) and exc.error_code == "invalid_request"
         )
@@ -1612,10 +2144,7 @@ class Bridge:
         )
         self._last_progress = self.clock()
         self.save()
-        try:
-            self.file_cache.remove(asr["request_id"])
-        except (FileError, OSError):
-            pass
+        self._safe_cache_remove(asr["request_id"])
         self._refresh_metrics_gauges()
         return True, None
 
@@ -1634,9 +2163,9 @@ class Bridge:
                 imgs_ready = all(m["status"] != "pending" for m in imgs)
                 if imgs_ready and any(m["status"] == "extracted" for m in imgs) and "image_turn_reply" not in record:
                     imgs_ready = False
-                media_ready = imgs_ready and (not non_imgs or self.receive_media(record))
+                media_ready = imgs_ready and all(m["status"] != "pending" for m in non_imgs)
             else:
-                media_ready = not record.get("media") or self.receive_media(record)
+                media_ready = not record.get("media") or all(m["status"] != "pending" for m in record["media"])
         else:
             files_ready = not record.get("files") or self.receive_files(record)
             if two_stage_img:
@@ -1689,28 +2218,46 @@ class Bridge:
                     raise BridgeError("未配置后端，消息仍保留在待处理队列")
                 asr = record.get("voice_asr")
                 if isinstance(asr, dict) and asr.get("status") == "pending":
-                    if auth_blocked:
-                        errors.append(BridgeError("后端访问令牌冷却中，等待重试"))
-                        continue
-                    if respect_backoff and asr.get("retry_at", 0) > now:
-                        continue
-                    asr["attempts"] = int(asr.get("attempts", 0)) + 1
-                    self.save()
-                    t0 = time.monotonic()
-                    ok_io, val_io, digest_io = self._prepare_voice_asr_io(copy.deepcopy(asr))
-                    ok, err = self._apply_voice_asr_outcome(
-                        record, ok_io, val_io, digest=digest_io, elapsed_s=time.monotonic() - t0
-                    )
-                    if not ok:
-                        errors.append(err)
-                        if isinstance(err, RequestError) and not err.uncertain and err.code in (401, 403):
-                            auth_blocked = True
-                        continue
+                    expired, slice_to = self._download_deadline_state(asr, now)
+                    if expired:
+                        self._expire_async_download_item(
+                            asr, record=record, is_voice_asr=True, pop_source=True, now=now
+                        )
+                    else:
+                        if auth_blocked:
+                            errors.append(BridgeError("后端访问令牌冷却中，等待重试"))
+                            continue
+                        if respect_backoff and asr.get("retry_at", 0) > now:
+                            continue
+                        asr.setdefault("first_attempt_at", now)
+                        _, slice_to = self._download_deadline_state(asr, now)
+                        asr["attempts"] = int(asr.get("attempts", 0)) + 1
+                        prev_part = self._part_size(asr["request_id"])
+                        self.save()
+                        t0 = time.monotonic()
+                        ok_io, val_io, digest_io = self._prepare_voice_asr_io(
+                            copy.deepcopy(asr), slice_timeout=slice_to
+                        )
+                        ok, err = self._apply_voice_asr_outcome(
+                            record, ok_io, val_io, digest=digest_io,
+                            elapsed_s=time.monotonic() - t0, prev_part_bytes=prev_part,
+                        )
+                        if not ok:
+                            if isinstance(err, FileError) and err.retryable and err.code in ASYNC_RESUME_CODES:
+                                continue
+                            errors.append(err)
+                            if isinstance(err, RequestError) and not err.uncertain and err.code in (401, 403):
+                                auth_blocked = True
+                            continue
                 if self._uses_two_stage_image(record):
                     # Stage 1: isolated visual extraction for each pending image item.
                     all_imgs_done = True
                     for item in record["media"]:
                         if item.get("kind") != "image" or item["status"] != "pending":
+                            continue
+                        expired, slice_to = self._download_deadline_state(item, now)
+                        if expired:
+                            self._expire_async_download_item(item, record=record, pop_source=True, now=now)
                             continue
                         if auth_blocked:
                             errors.append(BridgeError("后端访问令牌冷却中，等待重试"))
@@ -1719,11 +2266,19 @@ class Bridge:
                         if respect_backoff and item.get("retry_at", 0) > now:
                             all_imgs_done = False
                             continue
+                        item.setdefault("first_attempt_at", now)
+                        _, slice_to = self._download_deadline_state(item, now)
                         item["attempts"] = int(item.get("attempts", 0)) + 1
+                        prev_part = self._part_size(item["request_id"])
                         self.save()
                         t0 = time.monotonic()
-                        ok_io, val_io, dig_io = self._prepare_image_s1_io(copy.deepcopy(item))
-                        settled = self._apply_image_s1_outcome(item, ok_io, val_io, digest=dig_io, elapsed_s=time.monotonic() - t0)
+                        ok_io, val_io, dig_io = self._prepare_image_s1_io(
+                            copy.deepcopy(item), slice_timeout=slice_to
+                        )
+                        settled = self._apply_image_s1_outcome(
+                            item, ok_io, val_io, digest=dig_io,
+                            elapsed_s=time.monotonic() - t0, record=record, prev_part_bytes=prev_part,
+                        )
                         if not settled:
                             all_imgs_done = False
                             if isinstance(val_io, RequestError) and not val_io.uncertain and val_io.code in (401, 403):
@@ -1921,9 +2476,11 @@ class BridgeScheduler:
         self._normal_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pa-br-chat")
         self._recovery_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pa-br-recovery")
         self._file_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pa-br-file")
+        self._media_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pa-br-media")
         self._poll_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pa-br-poll")
         self._inflight_inbox = {}  # key -> (lane, future, t0)
-        self._inflight_phases = {}  # key -> "asr" | "chat" | ("file", idx) | ("image_s1", idx) | "image_s2"
+        self._inflight_phases = {}  # key -> "asr" | "chat" | ("file", idx) | ("media", idx) | ("image_s1", idx) | "image_s2"
+        self._inflight_part_bytes = {}  # key -> int (.part size prior to dispatch)
         self._inflight_poll = None  # (future, t0) | None
 
     @property
@@ -1958,6 +2515,7 @@ class BridgeScheduler:
         for key in done_keys:
             _, fut, t0 = self._inflight_inbox.pop(key)
             phase = self._inflight_phases.pop(key)
+            prev_part = self._inflight_part_bytes.pop(key, 0)
             record = self.bridge.state["inbox"].get(key)
             if record is None or record.get("status") != "pending":
                 continue
@@ -1968,10 +2526,12 @@ class BridgeScheduler:
                 except Exception:
                     ok_io, val_io, digest_io = False, BridgeError("语音听写调用异常"), None
                 ok, err = self.bridge._apply_voice_asr_outcome(
-                    record, ok_io, val_io, digest=digest_io, elapsed_s=elapsed
+                    record, ok_io, val_io, digest=digest_io, elapsed_s=elapsed,
+                    prev_part_bytes=prev_part,
                 )
                 if not ok:
-                    errors.append(str(err))
+                    if not (isinstance(err, FileError) and err.retryable and err.code in ASYNC_RESUME_CODES):
+                        errors.append(str(err))
                     skip_dispatch.add(key)
                     continue
                 if record.get("voice_asr", {}).get("status") == "transcribed":
@@ -1991,9 +2551,33 @@ class BridgeScheduler:
                 files = record.get("files") or []
                 if 0 <= file_idx < len(files):
                     ok_att = self.bridge._apply_file_attachment_outcome(
-                        files[file_idx], ok_io, val_io, digest=digest_io, elapsed_s=elapsed
+                        files[file_idx], ok_io, val_io, digest=digest_io, elapsed_s=elapsed,
+                        record=record, prev_part_bytes=prev_part,
                     )
                     if not ok_att:
+                        skip_dispatch.add(key)
+                        if (files[file_idx].get("status") == "failed"
+                                and self.bridge._finalize_inbox_record(record, defer_io=True)
+                                and record["status"] == "ready"):
+                            self._send_inbox_record(record, errors)
+                        continue
+                if self.bridge._finalize_inbox_record(record, defer_io=True) and record["status"] == "ready":
+                    skip_dispatch.add(key)
+                    self._send_inbox_record(record, errors)
+                continue
+            if isinstance(phase, tuple) and phase[0] == "media":
+                media_idx = phase[1]
+                try:
+                    ok_io, val_io, digest_io = fut.result()
+                except Exception:
+                    ok_io, val_io, digest_io = False, BridgeError("媒体处理调用异常"), None
+                media_list = record.get("media") or []
+                if 0 <= media_idx < len(media_list):
+                    settled = self.bridge._apply_media_item_outcome(
+                        record, media_list[media_idx], ok_io, val_io,
+                        digest=digest_io, elapsed_s=elapsed, prev_part_bytes=prev_part,
+                    )
+                    if not settled:
                         skip_dispatch.add(key)
                         continue
                 if self.bridge._finalize_inbox_record(record, defer_io=True) and record["status"] == "ready":
@@ -2009,7 +2593,8 @@ class BridgeScheduler:
                 media_list = record.get("media") or []
                 if 0 <= media_idx < len(media_list):
                     settled = self.bridge._apply_image_s1_outcome(
-                        media_list[media_idx], ok_io, val_io, digest=digest_io, elapsed_s=elapsed
+                        media_list[media_idx], ok_io, val_io, digest=digest_io, elapsed_s=elapsed,
+                        record=record, prev_part_bytes=prev_part,
                     )
                     if not settled:
                         skip_dispatch.add(key)
@@ -2094,6 +2679,50 @@ class BridgeScheduler:
             self.bridge.metrics.observe("pa_bridge_op_duration_seconds", elapsed, {"stage": "poll"})
             errors.append(str(exc))
 
+    def _dispatch_pending_media(self, key, record, now, auth_blocked, *, skip_images=False):
+        """Offload pending non-two-stage media items onto _media_pool (never on main scheduler thread)."""
+        media_list = record.get("media") or []
+        if not media_list:
+            return False
+        pending_idx = None
+        for idx, item in enumerate(media_list):
+            if item.get("status") != "pending":
+                continue
+            if skip_images and item.get("kind") == "image":
+                continue
+            expired, _ = self.bridge._download_deadline_state(item, now)
+            if expired:
+                self.bridge._expire_async_download_item(item, record=record, pop_source=True, now=now)
+                continue
+            in_async_resume = (
+                item.get("last_error_code") in ASYNC_RESUME_CODES
+                and self.bridge.file_download_ddl > 0
+            )
+            if not in_async_resume and int(item.get("attempts", 0)) >= MAX_MEDIA_ATTEMPTS:
+                item.update(status="failed", error="多次处理未得到结果，请稍后重新发送")
+                item.pop("source", None)
+                self.bridge.save()
+                self.bridge._safe_cache_remove(item["request_id"])
+                continue
+            if pending_idx is None and (not self.respect_backoff or item.get("retry_at", 0) <= now):
+                pending_idx = idx
+        if pending_idx is None:
+            return False
+        if auth_blocked or self._lane_busy("media"):
+            return True
+        item = media_list[pending_idx]
+        item.setdefault("first_attempt_at", now)
+        _, slice_to = self.bridge._download_deadline_state(item, now)
+        item["attempts"] = int(item.get("attempts", 0)) + 1
+        self._inflight_part_bytes[key] = self.bridge._part_size(item["request_id"])
+        self.bridge.save()
+        fut = self._media_pool.submit(
+            self.bridge._prepare_media_item_io, copy.deepcopy(item), slice_timeout=slice_to
+        )
+        self._inflight_inbox[key] = ("media", fut, time.monotonic())
+        self._inflight_phases[key] = ("media", pending_idx)
+        return True
+
     def _dispatch_inbox(self, errors, skip_dispatch):
         self.bridge.account()
         now = self.bridge.clock()
@@ -2110,35 +2739,61 @@ class BridgeScheduler:
                     continue
                 asr = record.get("voice_asr")
                 if isinstance(asr, dict) and asr.get("status") == "pending":
-                    if auth_blocked:
+                    expired, _ = self.bridge._download_deadline_state(asr, now)
+                    if expired:
+                        self.bridge._expire_async_download_item(
+                            asr, record=record, is_voice_asr=True, pop_source=True, now=now
+                        )
+                    else:
+                        if auth_blocked:
+                            continue
+                        if self.respect_backoff and asr.get("retry_at", 0) > now:
+                            continue
+                        lane = "media" if _is_async_media_resume(asr) else "normal"
+                        if self._lane_busy(lane):
+                            continue
+                        pool = self._media_pool if lane == "media" else self._normal_pool
+                        asr.setdefault("first_attempt_at", now)
+                        _, slice_to = self.bridge._download_deadline_state(asr, now)
+                        asr["attempts"] = int(asr.get("attempts", 0)) + 1
+                        self._inflight_part_bytes[key] = self.bridge._part_size(asr["request_id"])
+                        self.bridge.save()
+                        asr_snapshot = copy.deepcopy(asr)
+                        fut = pool.submit(
+                            self.bridge._prepare_voice_asr_io, asr_snapshot, slice_timeout=slice_to
+                        )
+                        self._inflight_inbox[key] = (lane, fut, time.monotonic())
+                        self._inflight_phases[key] = "asr"
                         continue
-                    if self.respect_backoff and asr.get("retry_at", 0) > now:
-                        continue
-                    if self._lane_busy("normal"):
-                        continue
-                    asr["attempts"] = int(asr.get("attempts", 0)) + 1
-                    self.bridge.save()
-                    asr_snapshot = copy.deepcopy(asr)
-                    fut = self._normal_pool.submit(self.bridge._prepare_voice_asr_io, asr_snapshot)
-                    self._inflight_inbox[key] = ("normal", fut, time.monotonic())
-                    self._inflight_phases[key] = "asr"
-                    continue
-                if self.bridge._uses_two_stage_image(record):
+                two_stage_img = self.bridge._uses_two_stage_image(record)
+                if two_stage_img:
                     pending_img_idx = None
                     for idx, item in enumerate(record["media"]):
-                        if item.get("kind") == "image" and item["status"] == "pending":
+                        if item.get("kind") != "image" or item["status"] != "pending":
+                            continue
+                        expired, _ = self.bridge._download_deadline_state(item, now)
+                        if expired:
+                            self.bridge._expire_async_download_item(item, record=record, pop_source=True, now=now)
+                            continue
+                        if pending_img_idx is None:
                             pending_img_idx = idx
-                            break
                     if pending_img_idx is not None:
                         item = record["media"][pending_img_idx]
                         if auth_blocked or (self.respect_backoff and item.get("retry_at", 0) > now):
                             continue
-                        if self._lane_busy("normal"):
+                        lane = "media" if _is_async_media_resume(item) else "normal"
+                        if self._lane_busy(lane):
                             continue
+                        pool = self._media_pool if lane == "media" else self._normal_pool
+                        item.setdefault("first_attempt_at", now)
+                        _, slice_to = self.bridge._download_deadline_state(item, now)
                         item["attempts"] = int(item.get("attempts", 0)) + 1
+                        self._inflight_part_bytes[key] = self.bridge._part_size(item["request_id"])
                         self.bridge.save()
-                        fut = self._normal_pool.submit(self.bridge._prepare_image_s1_io, copy.deepcopy(item))
-                        self._inflight_inbox[key] = ("normal", fut, time.monotonic())
+                        fut = pool.submit(
+                            self.bridge._prepare_image_s1_io, copy.deepcopy(item), slice_timeout=slice_to
+                        )
+                        self._inflight_inbox[key] = (lane, fut, time.monotonic())
                         self._inflight_phases[key] = ("image_s1", pending_img_idx)
                         continue
                     has_extracted = any(m.get("kind") == "image" and m["status"] == "extracted" for m in record["media"])
@@ -2153,6 +2808,8 @@ class BridgeScheduler:
                         self._inflight_phases[key] = "image_s2"
                         continue
                     if has_extracted:
+                        if self._dispatch_pending_media(key, record, now, auth_blocked, skip_images=True):
+                            continue
                         if not self.bridge._finalize_inbox_record(record, defer_io=True):
                             continue
                         if record["status"] == "ready" and self._send_inbox_record(record, errors):
@@ -2181,21 +2838,33 @@ class BridgeScheduler:
                 if record.get("files"):
                     pending_file_idx = None
                     for idx, att in enumerate(record["files"]):
-                        if att["status"] == "pending" and (not self.respect_backoff or att.get("retry_at", 0) <= now):
+                        if att["status"] != "pending":
+                            continue
+                        expired, _ = self.bridge._download_deadline_state(att, now)
+                        if expired:
+                            self.bridge._expire_async_download_item(att, record=record, now=now)
+                            continue
+                        if pending_file_idx is None and (not self.respect_backoff or att.get("retry_at", 0) <= now):
                             pending_file_idx = idx
-                            break
                     if pending_file_idx is not None:
                         if auth_blocked or self._lane_busy("file"):
                             continue
                         att = record["files"][pending_file_idx]
+                        att.setdefault("first_attempt_at", now)
+                        _, slice_to = self.bridge._download_deadline_state(att, now)
                         att["attempts"] = int(att.get("attempts", 0)) + 1
+                        self._inflight_part_bytes[key] = self.bridge._part_size(att["request_id"])
                         self.bridge.save()
                         fut = self._file_pool.submit(
                             self.bridge._prepare_file_attachment_io,
                             dict(record), copy.deepcopy(att), pending_file_idx,
+                            slice_timeout=slice_to,
                         )
                         self._inflight_inbox[key] = ("file", fut, time.monotonic())
                         self._inflight_phases[key] = ("file", pending_file_idx)
+                        continue
+                if record.get("media"):
+                    if self._dispatch_pending_media(key, record, now, auth_blocked, skip_images=two_stage_img):
                         continue
                 if not self.bridge._finalize_inbox_record(record, defer_io=True):
                     continue
@@ -2240,7 +2909,7 @@ class BridgeScheduler:
         return errors
 
     def close(self):
-        for pool in (self._normal_pool, self._recovery_pool, self._file_pool, self._poll_pool):
+        for pool in (self._normal_pool, self._recovery_pool, self._file_pool, self._media_pool, self._poll_pool):
             pool.shutdown(wait=False, cancel_futures=True)
 
 
@@ -2252,6 +2921,8 @@ def main(argv=None):
     parser.add_argument("--api-token-file", help="后端运行目录中的 admin.token，仅本地读取，不打印")
     parser.add_argument("--context-max-age-seconds", type=int, default=0,
                         help="可选本地上下文使用时限；0表示不自设截止，由微信平台判断token有效性")
+    parser.add_argument("--file-download-ddl-seconds", type=int, default=None,
+                        help="大文件与媒体后台断点续传最长等待秒数（默认 1200，范围 0-3600）")
     parser.add_argument("--no-env-proxy", action="store_true", help="显式禁用环境 HTTP(S)_PROXY 代理")
     parser.add_argument("--disable-media-analysis", action="store_true", help="关闭图片/视频/原声媒体分析（文字、微信原生转写和普通文档仍可用）")
     parser.add_argument("--tenant-mode", action="store_true", help="隔离租户边车模式（禁环境代理、关媒体分析、限制历史条数）")
@@ -2302,6 +2973,7 @@ def main(argv=None):
                 store, api=wx_api, backend=backend, context_max_age=args.context_max_age_seconds,
                 file_downloader=downloader, disable_media_analysis=disable_media,
                 max_history_records=max_history,
+                file_download_ddl=args.file_download_ddl_seconds,
             )
             if args.command == "login":
                 qr_url = bridge.start_login()

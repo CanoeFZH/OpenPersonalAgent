@@ -6,14 +6,23 @@ import json
 import os
 from pathlib import Path
 import stat
+import time
 from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
 
 from .types import AgentReply, ConnectorInfo, InboundMessage, OutboxMessage
+from server.sse import (
+    DEFAULT_IDLE_TIMEOUT_SECONDS as SSE_IDLE_TIMEOUT_SECONDS,
+    SSEError,
+    SSEStreamError,
+    is_sse_content_type,
+    read_sse_stream,
+)
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+DEFAULT_MESSAGE_SSE_TIMEOUT = 3660.0
 
 
 class IMGatewayError(Exception):
@@ -112,11 +121,12 @@ class OpenPersonalAgentClient:
         token: str | None = None,
         token_file: str | Path | None = None,
         state_dir: str | Path | None = None,
-        timeout: float = 120.0,
+        timeout: float | None = None,
     ):
         self.base_url = validate_backend_url(backend_url)
         self.token = resolve_admin_token(token=token, token_file=token_file, state_dir=state_dir)
-        self.default_timeout = float(timeout)
+        self._explicit_timeout = timeout is not None
+        self.default_timeout = float(120.0 if timeout is None else timeout)
         self._opener = urllib.request.build_opener(_NoRedirect())
 
     def request(
@@ -127,22 +137,61 @@ class OpenPersonalAgentClient:
         *,
         timeout: float | None = None,
         auth: bool = True,
+        accept: str | None = None,
+        sse_idle_timeout: float | None = None,
+        on_event=None,
     ) -> dict[str, Any]:
         url = self.base_url + path
         headers = {
             'Content-Type': 'application/json; charset=utf-8',
             'User-Agent': 'OpenPersonalAgent-SDK/1.0',
         }
+        if accept:
+            headers['Accept'] = accept
         if auth:
             headers['Authorization'] = 'Bearer ' + self.token
         body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        eff_timeout = float(self.default_timeout if timeout is None else timeout)
+        deadline = time.monotonic() + eff_timeout
         req = urllib.request.Request(url, data=body, headers=headers, method=method.upper())
         try:
-            with self._opener.open(req, timeout=timeout or self.default_timeout) as resp:
+            with self._opener.open(req, timeout=eff_timeout) as resp:
+                ctype = resp.headers.get('Content-Type') if getattr(resp, 'headers', None) is not None else ''
+                if accept and is_sse_content_type(ctype):
+                    idle = float(
+                        SSE_IDLE_TIMEOUT_SECONDS if sse_idle_timeout is None else sse_idle_timeout
+                    )
+                    idle = min(idle, max(1.0, eff_timeout))
+                    return read_sse_stream(
+                        resp,
+                        idle_timeout=idle,
+                        deadline=deadline,
+                        max_payload_bytes=MAX_RESPONSE_BYTES,
+                        on_progress=on_event,
+                    )
                 raw = resp.read(MAX_RESPONSE_BYTES + 1)
                 if len(raw) > MAX_RESPONSE_BYTES:
                     raise IMGatewayError('Backend response exceeded size limit', uncertain=True, code='too_large')
                 return json.loads(raw.decode('utf-8')) if raw else {}
+        except SSEStreamError as exc:
+            st = int(getattr(exc, 'status', 0) or 502)
+            payload_doc = exc.payload if isinstance(exc.payload, dict) else {}
+            meta = payload_doc.get('error') if isinstance(payload_doc.get('error'), dict) else payload_doc
+            err_code = str(meta.get('code') or 'stream_error') if isinstance(meta, dict) else 'stream_error'
+            err_msg = str(meta.get('message') or str(exc) or f'HTTP {st}') if isinstance(meta, dict) else str(exc)
+            raise IMGatewayError(
+                err_msg,
+                status=st,
+                code=err_code,
+                uncertain=(st >= 500),
+                details=meta if isinstance(meta, dict) else {},
+            ) from None
+        except SSEError as exc:
+            raise IMGatewayError(
+                f'SSE stream error calling {path}: {exc}',
+                uncertain=True,
+                code='sse_error',
+            ) from None
         except urllib.error.HTTPError as exc:
             raw_err = b''
             try:
@@ -226,8 +275,30 @@ class OpenPersonalAgentClient:
     def set_primary_connector(self, connector_id: str | None) -> dict[str, Any]:
         return self.request('POST', '/api/v1/im/routing', {'primary_connector': connector_id or ''}, timeout=15.0)
 
-    def send_message(self, msg: InboundMessage) -> AgentReply:
-        res = self.request('POST', '/api/v1/im/messages', msg.to_payload(), timeout=self.default_timeout)
+    def send_message(
+        self,
+        msg: InboundMessage,
+        *,
+        timeout: float | None = None,
+        stream: bool = True,
+        sse_idle_timeout: float | None = None,
+        on_event=None,
+    ) -> AgentReply:
+        if timeout is not None:
+            eff_timeout = float(timeout)
+        elif stream and not self._explicit_timeout:
+            eff_timeout = DEFAULT_MESSAGE_SSE_TIMEOUT
+        else:
+            eff_timeout = self.default_timeout
+        res = self.request(
+            'POST',
+            '/api/v1/im/messages',
+            msg.to_payload(),
+            timeout=eff_timeout,
+            accept=('text/event-stream, application/json' if stream else None),
+            sse_idle_timeout=sse_idle_timeout,
+            on_event=on_event,
+        )
         return AgentReply.from_dict(res, default_connector=msg.connector_id)
 
     def analyze_media(

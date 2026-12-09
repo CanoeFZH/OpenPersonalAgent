@@ -1,7 +1,9 @@
-"""Unified Store architecture tests: 6-domain facade, WAL pool, v0->v4 migrations, zero-DML reads, and delivery FSM."""
+"""Store facade, host and tenant schemas, WAL pool, migrations, zero-DML reads, and delivery FSM."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime
 import hashlib
+from itertools import product
 import json
 from pathlib import Path
 import sqlite3
@@ -16,6 +18,7 @@ from server.http_server import Application
 from server.store import Store
 from server.store_base import StoreBase
 from server.store_im import ImConnectorsRepository
+from server.store_rsi import RsiRepository
 from server.store_items import ItemsRepository
 from server.store_jobs import JobsRepository
 from server.store_memory import MemoryRepository
@@ -25,7 +28,7 @@ from server.store_watch import WatchRepository
 SHANGHAI = ZoneInfo('Asia/Shanghai')
 OWNER = 'single-local-owner'
 
-EXPECTED_39_TABLES = {
+EXPECTED_TENANT_APP_TABLES = {
     'channel_objects', 'delivery_events', 'devices', 'diag_requests', 'events',
     'feature_jobs', 'feedback', 'feedback_snapshots', 'im_connectors',
     'inbox_bridge_links', 'inbox_conversions', 'inbox_entries',
@@ -36,8 +39,10 @@ EXPECTED_39_TABLES = {
     'proactive_actions', 'proactive_deliveries', 'proactive_memory_effects',
     'proactive_runs', 'proactive_threads', 'routine_deliveries', 'routines',
     'system_notifications', 'watch_events', 'watch_source_items',
-    'watch_sources', 'watch_topics', 'wechat_media_objects',
-    'wechat_media_receipts',
+    'watch_sources', 'watch_topics', 'download_jobs',
+}
+EXPECTED_HOST_APP_TABLES = EXPECTED_TENANT_APP_TABLES | {
+    'wechat_media_objects', 'wechat_media_receipts', 'rsi_revisions', 'rsi_synthetic_cases',
 }
 
 
@@ -173,11 +178,12 @@ def _create_v0_opa_fixture(db_path: Path, *, explicit_moa_auto_route=None):
 
 
 class TestStoreArchitecture(unittest.TestCase):
-    def test_six_domain_facade_and_fresh_39_table_schema(self):
-        self.assertTrue(issubclass(Store, (
+    def test_seven_domain_facade_and_fresh_host_schema(self):
+        for repository in (
             ItemsRepository, MemoryRepository, ProactiveRepository,
-            WatchRepository, JobsRepository, ImConnectorsRepository, StoreBase,
-        )))
+            WatchRepository, JobsRepository, ImConnectorsRepository, RsiRepository, StoreBase,
+        ):
+            self.assertTrue(issubclass(Store, repository), repository.__name__)
         with tempfile.TemporaryDirectory() as tmp:
             app = Application(tmp, demo=True)
             try:
@@ -193,7 +199,7 @@ class TestStoreArchitecture(unittest.TestCase):
                     ).fetchone()
                     pd_cols = {r['name'] for r in conn.execute('PRAGMA table_info(proactive_deliveries)').fetchall()}
                 self.assertEqual(uv, 4)
-                self.assertEqual(tables, EXPECTED_39_TABLES)
+                self.assertEqual(tables, EXPECTED_HOST_APP_TABLES)
                 self.assertIsNotNone(idx_row)
                 self.assertIn("WHERE status='queued'", idx_row[0])
                 self.assertTrue({'dispatch_connector_id', 'dispatch_recipient_id', 'dispatch_attempt_id'}.issubset(pd_cols))
@@ -201,6 +207,46 @@ class TestStoreArchitecture(unittest.TestCase):
                 self.assertFalse(app.store.moa_auto_route())
             finally:
                 app.close()
+
+    def test_isolated_tenant_application_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = Path(tmp) / 'mcp_policy.json'
+            policy.write_text(json.dumps({
+                'grants': ['chat'], 'allowed_origins': [], 'allow_admin_access': False,
+                'external_model_target': 'default', 'max_concurrency': 1,
+            }), encoding='utf-8')
+            policy.chmod(0o600)
+            with closing(Application(tmp, demo=True, tenant_mode=True, tenant_id='schema-test',
+                                     allow_tenant_bootstrap=True)) as app, app.store.read_connection() as conn:
+                tables = {row[0] for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'"
+                )}
+                self.assertEqual(tables, EXPECTED_TENANT_APP_TABLES)
+                self.assertEqual(conn.execute("SELECT key FROM meta WHERE key GLOB 'rsi_*'").fetchall(), [])
+
+    def test_delivery_transition_matrix(self):
+        terminal = {'sent', 'failed', 'blocked', 'uncertain'}
+        states = terminal | {'cancelled'}
+        edges = {op: set() for op in ('reserve', 'release', 'authorize', 'cancel', 'settle')}
+        for prefix in ('', 'watch_'):
+            pending, reserved, dispatched = (prefix + s for s in ('pending', 'reserved', 'dispatched'))
+            states.update((pending, reserved, dispatched))
+            edges['reserve'].update(((pending, reserved), (reserved, reserved)))
+            edges['release'].add((reserved, pending))
+            edges['authorize'].update(((pending, dispatched), (reserved, dispatched)))
+            edges['cancel'].update(((pending, 'cancelled'), (reserved, 'cancelled')))
+        edges['settle'] = set(product(states - terminal, terminal)) | {(s, s) for s in terminal}
+        self.assertEqual(delivery_fsm.DELIVERY_STATES, states)
+        self.assertEqual(set(delivery_fsm.ALLOWED_TRANSITIONS_BY_OP), set(edges))
+        edges[None] = set.union(*edges.values())
+        for operation, allowed in edges.items():
+            for source, target in product(sorted(states), repeat=2):
+                with self.subTest(operation=operation, source=source, target=target):
+                    if (source, target) in allowed:
+                        delivery_fsm.validate_delivery_transition(source, target, operation=operation)
+                    else:
+                        with self.assertRaises(delivery_fsm.InvalidDeliveryTransitionError):
+                            delivery_fsm.validate_delivery_transition(source, target, operation=operation)
 
     def test_v0_opa_migration_preserves_all_data_and_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -215,7 +261,7 @@ class TestStoreArchitecture(unittest.TestCase):
                             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'"
                         ).fetchall()
                     }
-                    self.assertEqual(tables, EXPECTED_39_TABLES)
+                    self.assertEqual(tables, EXPECTED_HOST_APP_TABLES)
                     # Preserved devices, inbox, media, items, memories, jobs, notifications
                     self.assertEqual(conn.execute('SELECT COUNT(*) FROM devices').fetchone()[0], 1)
                     self.assertEqual(conn.execute('SELECT COUNT(*) FROM inbox_entries').fetchone()[0], 1)

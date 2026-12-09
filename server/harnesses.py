@@ -10,7 +10,10 @@ from urllib.parse import urlsplit
 import urllib.error
 import urllib.request
 from .service_tokens import read_service_token
+from .sse import DEFAULT_IDLE_TIMEOUT_SECONDS, SSEError, SSEStreamError, is_sse_content_type, read_sse_stream
 from .telemetry import parse_retry_after, sanitize_label
+
+MAX_FOREGROUND_TIMEOUT = 3600
 
 KINDS = {
     'codex': 'Codex',
@@ -196,7 +199,7 @@ class Harnesses:
         }.get(code, 'unknown')
         kind, up_status, retry_after, provider = default_kind, 'none', retry_hdr, None
         try:
-            err_doc = json.loads(raw_err) if raw_err else {}
+            err_doc = raw_err if isinstance(raw_err, dict) else json.loads(raw_err or b'{}')
             if isinstance(err_doc, dict):
                 meta = err_doc.get('error') if isinstance(err_doc.get('error'), dict) else err_doc
                 if isinstance(meta.get('stage'), str):
@@ -211,7 +214,7 @@ class Harnesses:
                         retry_after = parsed_ra
                 if meta.get('provider') == 'agy-oauth':
                     provider = 'agy-oauth'
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             pass
         if code in (401, 403):
             raise HarnessError('Harness 身份验证失败，请核对专用令牌。', stage='worker', kind='backend_auth',
@@ -280,9 +283,10 @@ class Harnesses:
         return value
 
     def _request_direct_resilient(self, origin, route, body, headers, timeout):
-        """Send `/v1/media` directly (compatible with baseline 665cffe workers lacking 100-continue)
-        while still reading any pre-body HTTP error (e.g. 503 proxy_config on hot-swapped OAuth)
-        if sending a 1 MiB–8 MiB image hits `BrokenPipeError`/`ConnectionResetError`."""
+        """Send `/v1/media` or `/v1/run` directly (compatible with baseline 665cffe workers lacking 100-continue)
+        while supporting opt-in SSE keepalive streaming and still reading any pre-body HTTP error
+        if sending a large payload hits `BrokenPipeError`/`ConnectionResetError`."""
+        deadline = time.monotonic() + float(timeout)
         url = urlsplit(origin)
         conn_cls = http.client.HTTPSConnection if url.scheme == 'https' else http.client.HTTPConnection
         port = url.port or (443 if url.scheme == 'https' else 80)
@@ -319,10 +323,34 @@ class Harnesses:
                 if send_err is not None:
                     raise send_err
                 raise
+            sse_value = None
             try:
-                status, hdrs, raw = resp.status, resp.headers, resp.read(262145)
+                status, hdrs = resp.status, resp.headers
+                ctype = hdrs.get('Content-Type') if hdrs is not None else None
+                if status == 200 and is_sse_content_type(ctype):
+                    idle_to = getattr(self, 'sse_idle_timeout', DEFAULT_IDLE_TIMEOUT_SECONDS)
+                    sse_value = read_sse_stream(
+                        resp, conn.sock, idle_timeout=idle_to, deadline=deadline, max_payload_bytes=262144,
+                    )
+                    raw = b''
+                else:
+                    raw = resp.read(262145)
             finally:
                 resp.close()
+        except SSEStreamError as exc:
+            self._raise_http_error(exc.status, exc.payload, None, body_sent=body_sent)
+        except SSEError as exc:
+            if exc.kind in ('idle_timeout', 'deadline'):
+                raise HarnessError('无法连接 Harness 或响应格式无效，请检查该服务。',
+                                   stage='worker', kind='worker_timeout', upstream_status='none',
+                                   body_sent=body_sent) from None
+            if exc.kind in ('protocol', 'too_large'):
+                raise HarnessError('无法连接 Harness 或响应格式无效，请检查该服务。',
+                                   stage='worker', kind='bad_json', upstream_status='none',
+                                   body_sent=body_sent) from None
+            raise HarnessError('无法连接 Harness 或响应格式无效，请检查该服务。',
+                               stage='worker', kind='network', upstream_status='none',
+                               body_sent=body_sent) from None
         except TimeoutError:
             raise HarnessError('无法连接 Harness 或响应格式无效，请检查该服务。',
                                stage='worker', kind='worker_timeout', upstream_status='none',
@@ -334,6 +362,8 @@ class Harnesses:
                                upstream_status='none', body_sent=body_sent) from None
         finally:
             conn.close()
+        if sse_value is not None:
+            return sse_value
         if status != 200:
             self._raise_http_error(status, raw[:4096], hdrs, body_sent=body_sent)
         if len(raw) > 262144:
@@ -360,7 +390,7 @@ class Harnesses:
                 elif is_background:
                     cap = 60
                 else:
-                    cap = 180
+                    cap = MAX_FOREGROUND_TIMEOUT
                 if timeout >= 15.0:
                     inner_budget = int(timeout - 1.5)
                 else:
@@ -378,6 +408,10 @@ class Harnesses:
             effective_timeout = 190
         else:
             effective_timeout = 110
+        if body is not None and route == '/v1/run' and not is_background:
+            if not any(k.lower() == 'accept' for k in headers):
+                headers['Accept'] = 'text/event-stream'
+        deadline = time.monotonic() + float(effective_timeout)
         try:
             is_antigravity = TARGETS.get(target, (None,))[0] == 'antigravity'
             media_kind = headers.get('X-Personal-Agent-Media-Kind')
@@ -393,10 +427,16 @@ class Harnesses:
                 return self._request_direct_resilient(origin, route, body, headers, effective_timeout)
             request = urllib.request.Request(origin + route, data=body, headers=headers)
             with self.client.open(request, timeout=effective_timeout) as response:
+                resp_hdrs = getattr(response, 'headers', None)
                 if route == '/health':
-                    resp_hdrs = getattr(response, 'headers', None)
                     self._expect_continue_support[origin] = bool(
                         resp_hdrs and str(resp_hdrs.get('X-Personal-Agent-Expect-Continue') or '').strip() == '1'
+                    )
+                ctype = resp_hdrs.get('Content-Type') if resp_hdrs is not None else None
+                if is_sse_content_type(ctype):
+                    idle_to = getattr(self, 'sse_idle_timeout', DEFAULT_IDLE_TIMEOUT_SECONDS)
+                    return read_sse_stream(
+                        response, idle_timeout=idle_to, deadline=deadline, max_payload_bytes=262144,
                     )
                 raw = response.read(262145)
             if len(raw) > 262144:
@@ -405,6 +445,17 @@ class Harnesses:
             if not isinstance(value, dict):
                 raise ValueError
             return value
+        except SSEStreamError as exc:
+            self._raise_http_error(exc.status, exc.payload, None)
+        except SSEError as exc:
+            if exc.kind in ('idle_timeout', 'deadline'):
+                raise HarnessError('无法连接 Harness 或响应格式无效，请检查该服务。',
+                                   stage='worker', kind='worker_timeout', upstream_status='none') from None
+            if exc.kind in ('protocol', 'too_large'):
+                raise HarnessError('无法连接 Harness 或响应格式无效，请检查该服务。',
+                                   stage='worker', kind='bad_json', upstream_status='none') from None
+            raise HarnessError('无法连接 Harness 或响应格式无效，请检查该服务。',
+                               stage='worker', kind='network', upstream_status='none') from None
         except HarnessError:
             raise
         except urllib.error.HTTPError as exc:

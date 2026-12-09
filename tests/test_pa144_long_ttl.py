@@ -54,7 +54,7 @@ class TestPA144LongTTLPortable(unittest.TestCase):
         bapi.call('POST', '/api/wechat/media', {})
         bapi.call('GET', '/api/outbox')
         self.assertEqual(seen, [
-            ('POST', '/api/messages', 360),
+            ('POST', '/api/messages', 3660),
             ('POST', '/api/wechat/image-turn', 360),
             ('POST', '/api/wechat/media', 240),
             ('GET', '/api/outbox', 120),
@@ -74,7 +74,7 @@ class TestPA144LongTTLPortable(unittest.TestCase):
             client.request('codex-cloud', '/v1/media', {'kind': 'image'}, timeout=35.0)
         self.assertEqual(sent, [
             ('/v1/run', 190, None),
-            ('/v1/run', 210.0, '180'),
+            ('/v1/run', 210.0, '208'),
             ('/v1/run', 110, None),
             ('/v1/media', 35.0, '33'),
         ])
@@ -106,7 +106,7 @@ class TestPA144LongTTLPortable(unittest.TestCase):
                 gc._request('POST', '/v1/gemini-api/chat', {'messages': []}, timeout=200.0)
                 gc._request('POST', '/v1/gemini-api/chat', {'messages': []}, timeout=60.0,
                             extra_headers={'X-Personal-Agent-Priority': 'background'})
-            self.assertEqual(g_seen, ['180.0', '30.0'])
+            self.assertEqual(g_seen, ['198.5', '30.0'])
 
             st = Store(Path(td) / 'tenant.sqlite3')
             self.addCleanup(st.close)

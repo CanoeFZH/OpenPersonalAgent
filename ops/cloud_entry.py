@@ -138,6 +138,8 @@ def main(argv=None):
                 init_delay = float(_env_with_fallback('OPA_PROACTIVE_INITIAL_DELAY', 'PA_PROACTIVE_INITIAL_DELAY', '60'))
                 tick_s = float(_env_with_fallback('OPA_PROACTIVE_TICK_SECONDS', 'PA_PROACTIVE_TICK_SECONDS', '900'))
                 app.proactive.start_scheduler(initial_delay_seconds=init_delay, tick_seconds=tick_s)
+            if getattr(app, 'downloads', None) is not None and app.downloads.enabled:
+                app.downloads.start()
             print('个人助手后端已启动。', flush=True)
             server.serve_forever()
     except KeyboardInterrupt:
