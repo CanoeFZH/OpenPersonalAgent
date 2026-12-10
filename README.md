@@ -1,8 +1,208 @@
 # OpenPersonalAgent
 
-**An open-source, self-hosted, single-owner Personal Agent with a universal IM Gateway API (`/api/v1/im/*`), restraint-first Proactive Assistant & Watch Radar, host-only User-Data Recursive Self-Improvement (RSI), end-to-end SSE long-turn streaming, and a full-featured WeChat production showcase.**
+**An open-source, self-hosted, single-owner Personal Agent with a universal IM Gateway API (`/api/v1/im/*`), a full WeChat production showcase, restraint-first Proactive Assistant & Watch Radar, host-only User-Data Recursive Self-Improvement (RSI), and end-to-end SSE long-turn streaming.**
 
-Connect **WeChat**, **Telegram**, **Slack**, **Discord**, **Feishu/Lark**, **DingTalk**, **WhatsApp**, **CLI**, or any custom IM to **one shared personal brain** — unified bi-temporal memory, tasks, reminders, recurring routines, Material Inbox (16 MiB PDF page index), resumable async downloads, multimodal vision & voice ASR, web research, multi-model harnesses, MOA delegation, and bounded self-evolution.
+Connect **WeChat**, **Telegram**, **Slack**, **Discord**, **Feishu/Lark**, **DingTalk**, **WhatsApp**, **CLI**, or any custom IM to **one shared personal brain** — unified bi-temporal memory, tasks, reminders, recurring routines, Material Inbox (16 MiB PDF page index), 20-minute resumable async downloads, multimodal vision & voice ASR, web research, multi-model harnesses, MOA delegation, and bounded self-evolution.
+
+> **Cost.** Self-hosting requires no payment or subscription to OpenPersonalAgent. The local rules demo runs without a model account. If you connect a provider, its billing terms apply.
+
+---
+
+## Use with WeChat (Step-by-Step)
+
+The WeChat connector pairs with your account through Weixin iLink and downloads attachments from the Weixin CDN. It uses the backend’s `/api/v1/im/*` routes for chat, files, media analysis, and outbox delivery.
+
+### 1. Check WeChat Eligibility Before Setup
+
+Based on the project’s current compatibility guidance (the Python connector itself cannot inspect your phone’s client build):
+
+- **Mainland-China Weixin account (`8.0.70+`, some Android `8.0.68+`)**: Open **Me → Settings → Plugins** (`我 → 设置 → 插件`) and look for **WeChat ClawBot** (`微信ClawBot`). Access is rolled out by Weixin in batches; on some mainland accounts, scanning the pairing QR still opens confirmation even when the menu entry is not yet shown. Overseas-number WeChat accounts are currently described as unsupported.
+- **Single active ClawBot per account**: Scanning a new ClawBot instance can displace an existing ClawBot connection on the same account.
+- **Private chat with one owner.** Pairing locks the connector state directory to the scanning account’s `owner_id` and `bot_id`. The bridge drops group messages and messages from other accounts. Once the IM Gateway binds a sender to the connector, it also rejects inbound chat from a different sender.
+
+Both setup options use the repository root as the working directory. If you need a fresh checkout, clone the repository first.
+
+```bash
+git clone https://github.com/CanoeFZH/OpenPersonalAgent.git
+cd OpenPersonalAgent
+```
+
+### 2. Option A — Native Local Setup (Python 3.10+)
+
+> **Important**: The WeChat connector refuses any `--state-dir` located inside the repository checkout. Always place `WECHAT_STATE` outside the git tree (for example, `$HOME/.local/state/open-personal-agent/wechat`).
+
+**Terminal 1 — Install dependencies and start the core server**
+
+```bash
+# Python dependencies for encrypted attachments, PDF indexing, and SILK voice decoding
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install -r requirements.txt
+
+# A fresh runtime starts at http://127.0.0.1:8765 in demo mode and prints a 10-minute browser pairing code.
+# A reused runtime loads its saved model settings.
+python3 -m server.http_server --state-dir ./runtime --demo
+```
+
+**Terminal 2 — Pair your phone and run the WeChat connector**
+
+```bash
+. .venv/bin/activate
+WECHAT_STATE="$HOME/.local/state/open-personal-agent/wechat"
+
+# 1. Open the printed pairing URL in Weixin on your phone and confirm
+python3 -m connectors.wechat --state-dir "$WECHAT_STATE" login --wait
+
+# 2. Verify saved pairing ("bound": true)
+python3 -m connectors.wechat --state-dir "$WECHAT_STATE" status
+
+# 3. Start the live connector loop using the backend’s private token file
+python3 -m connectors.wechat \
+  --state-dir "$WECHAT_STATE" \
+  --api-url http://127.0.0.1:8765 \
+  --api-token-file ./runtime/admin.token \
+  run
+```
+
+- If your phone displays a numeric verification PIN (`need_verifycode`), enter it at the hidden terminal prompt.
+- Run `login --wait` again if Weixin reports expiry or the connector reaches its 480-second wait limit.
+
+### 3. Option B — Docker Compose Setup
+
+Compose bind-mounts the host’s `runtime/` and `wechat/` directories under `OPA_DATA_DIR` (default `./runtime-data`) at `/data/runtime` and `/data/wechat`. Both processes set their directory to mode `0700`, so the container user must own it. On a fresh Linux host using standard Docker, the command below prepares both directories with the defaults. If you set `OPA_DATA_DIR`, `OPA_UID`, or `OPA_GID`, substitute those values.
+
+```bash
+sudo install -d -m 0700 -o 10001 -g 10001 ./runtime-data/runtime ./runtime-data/wechat
+```
+
+The regular backend requires an existing `state.sqlite3` and `admin.token`. The one-off `pair` command below creates both on a fresh runtime. Once the backend is healthy, the WeChat service can mount that token read-only and share the backend’s network.
+
+```bash
+# 1. Build the local image
+docker compose build backend
+
+# 2. One-off initialization of a fresh runtime (skip if reusing an already initialized runtime)
+docker compose run --rm --no-deps backend \
+  python -m server.http_server pair --state-dir /data/runtime
+
+# 3. Start the backend and wait until healthy
+docker compose up -d --wait backend
+
+# 4. Open the printed pairing URL on your phone. Pairing is saved in /data/wechat.
+docker compose --profile wechat run --rm --no-deps wechat \
+  python -m connectors.wechat --state-dir /data/wechat login --wait
+
+# 5. Start the continuous WeChat showcase service
+docker compose --profile wechat up -d wechat
+```
+
+- To generate a fresh 10-minute **Web Dashboard** pairing code, run this command against the running backend.
+
+  ```bash
+  docker compose exec backend python -m ops.cloud_entry pair
+  ```
+- Docker Compose enables the periodic Proactive scheduler by default (`OPA_PROACTIVE_SCHEDULER=1`); the native `python3 -m server.http_server` quick start does not launch that background scheduler automatically.
+
+### 4. Verify End-to-End on Your Phone (First Chat)
+
+Leave `run` (or Compose `wechat`) running, then open the **微信ClawBot** 1-on-1 private chat on your phone:
+
+1. **Send `你好` first** as a new standalone text message and wait for a reply. This binds your sender identity at the gateway and lets the connector save Weixin’s reply context. In rules/demo mode the reply carries a visible demo label.
+2. **Send `/帮助`** (or `/help`) in a second standalone message to see the available topics. A first-message `/help` returns a binding hint.
+3. **Verify a real demo action**: send `记一下：准备周报`, then open the Web Dashboard at `http://127.0.0.1:8765` (using the terminal’s one-time browser code) and confirm the new task appears under **正在跟进**.
+
+### 5. Connect a Real LLM
+
+The rules demo can record a task with `记一下：准备周报`. Connect a model to set reminders and recurring briefings in natural language, summarize links, or extract preferences during a chat. For either setup, save and test your provider in the Web Dashboard under **连接模型**. On a native installation with no saved model settings, you can also stop the demo server and restart it with environment variables.
+
+```bash
+export PA_MODEL_BASE_URL="<provider-base-url>"
+export PA_MODEL_NAME="<model-name>"
+export PA_MODEL_API_KEY="<your-api-key>"
+python3 -m server.http_server --state-dir ./runtime
+```
+
+Host foreground text turns default to **3,600 seconds**. Override with `OPA_HOST_TURN_BUDGET_SECONDS` (or `PA_HOST_TURN_BUDGET_SECONDS` when unset/blank); positive finite values clamp to `110–3600` seconds, while host image turns use `300` seconds.
+
+### 6. WeChat CLI Reference & Troubleshooting
+
+- **Global flags** go before the subcommand. Supply `--state-dir` on every call. The API URL defaults to `OPA_BACKEND_URL` or `http://127.0.0.1:8765` and can be set with `--api-url`. Keep the default `--connector-id wechat` for WeChat file imports. Set `--metrics-url` for optional telemetry. The default `--context-max-age-seconds 0` disables the local age cutoff for reply context.
+- **Subcommands** include `login [--wait]`, `poll --login [--pin]` (check login once), `poll` (save one inbound batch), `drain` (process saved messages and the outbox), `tick` (poll and drain once), `run` (continuous loop), and `status` (pairing state and counts). Supply `--api-token-file` for `drain`, `tick`, and `run`. These commands can send real WeChat replies.
+- **Common troubleshooting**:
+  - *State dir rejected*: Move `--state-dir` outside the repository checkout.
+  - *State lock busy*: All subcommands acquire the same exclusive lock — stop the running `run` process or `docker compose stop wechat` before running `status` or re-running `login --wait`.
+  - *Token error.* Check `./runtime/admin.token` for native setup or `${OPA_DATA_DIR:-./runtime-data}/runtime/admin.token` on the Compose host. Compose mounts it at `/run/open-personal-agent/admin.token` in the WeChat container. The connector needs a readable, regular, non-symlink file. On POSIX it rejects group or other permission bits. The backend creates the file with mode `0600`.
+  - *QR expired / account ineligible*: Re-run `login --wait` on expiry; if Weixin reports the account is not yet supported, check mainland Weixin `8.0.70+` eligibility or use the Web Dashboard / CLI / Telegram connector in the meantime.
+  - *Outbound reminder blocked or uncertain*: Your inbound messages refresh WeChat’s reply context. If a proactive push is marked `blocked` for missing/stale context, send a fresh private message in **微信ClawBot** and inspect the reminder before rescheduling; `uncertain` deliveries are never auto-resent to prevent duplicates.
+
+---
+
+## Daily Usage Guide (WeChat & Any Connected IM)
+
+Once a model is connected, you can use natural language for most daily interactions. For the slash commands below, send each command as a new text message in the already-bound private IM chat. A voice note, forward, quoted reply, or attachment caption does not qualify.
+
+### Everyday Prompts & Slash Commands
+
+| What you want to do | Example message | Behavior & rules |
+| --- | --- | --- |
+| **Tasks & timed reminders** | `明天上午十点提醒我开会`<br>`记一下：准备周报`<br>`买菜搞定了` | Saves tasks and Beijing-time reminders. For replies such as `推迟 1 小时` or `完成了`, the model can refer to the latest reminder sent in the past 30 minutes for a still-open or waiting item, across channels. Name the item if several reminders arrived. |
+| **Daily briefings & routines** | `每天早上八点给我待办简报` | A connected model interprets the schedule. The backend generates the briefing from your saved tasks when it comes due. |
+| **Long-term memory** | `记住我以后回复尽量精简`<br>`查看我的记忆`<br>`忘掉关于某某的记忆` | Auto-captures durable preferences (undo with `/proactive undo`), supports `暂停记忆` / `恢复记忆` / `清空记忆`, and blocks stale-history revival. |
+| **Web research & links** | `帮我总结这个链接 https://www.iana.org/help/example-domains` | Summarizes public pages. Eligible downloads can continue in the background after a retryable fetch failure or when a PDF exceeds the foreground size limit. The default job window is 20 minutes. |
+| **Watch topics** | `帮我盯着点 DeepSeek 最新动态`<br>`/watch add openai/codex`<br>`/watch bootstrap`<br>`/watch digest DeepSeek`<br>`/watch run` | `bootstrap` records a silent baseline. `digest` reads stored results without using model quota. Adding, removing, muting, or unmuting topics and triggering `bootstrap` or `run` require the bound owner or an administrator. |
+| **Proactive restraint** | `/proactive`<br>`/proactive config level quiet`<br>`/proactive config max_l2 2`<br>`/proactive undo` | Controls `off` / `quiet` / `balanced` levels, `<= 2/day` L2 cap, quiet hours, confirm/dismiss drafts, and undo of recent automatic memory writes. |
+| **Async download jobs** | `/downloads` (or `/下载`)<br>`/downloads status D-001`<br>`/downloads cancel D-001`<br>`/downloads retry D-001`<br>`/downloads help` | Manage jobs in their originating channel. Ask about a URL in ordinary chat to start a fetch. The command list is under `/downloads help`. Neither `/help downloads` nor `/downloads <URL>` is supported. |
+| **Host-only self-improvement (RSI)** | `/rsi status`<br>`/rsi report`<br>`/rsi mode confirm`<br>`/rsi rollback baseline` | Host-only and strictly requires an already-bound owner sending **standalone text** through a host IM connector (Web Dashboard chat, tenants, voice, forwards, and quoted replies do not qualify). |
+| **Help discovery** | `/help` · `/帮助`<br>`/help daily` · `/help memory` | Works after owner binding; automatically hides host-only topics (`moa`, `feature`, `rsi`, `harness`, `feedback`) in tenant mode. |
+
+### WeChat Media, Files & Attachment Limits
+
+The WeChat connector processes **up to 8 attachments per message** and sends text replies. A model saved under **连接模型** handles text chat. For the connector to interpret raw images or audio, configure a harness that supports that media type or the native Gemini API route.
+
+| Send in WeChat | Limit & what happens |
+| --- | --- |
+| **Documents & PDFs** | Ordinary files up to **8 MiB**. A `.pdf` can reach **16 MiB** if its contents start with `%PDF-`. The Material Inbox keeps the original and returns an extraction receipt. It reads UTF-8 TXT, Markdown, CSV, JSON, DOCX, and text PDFs. PDF indexing stops at **200 pages** or **240,000 extracted characters**, whichever comes first. Image-only scans need external OCR for searchable text. |
+| **Photos & screenshots** | Original JPEG, PNG, GIF, or WebP up to **8 MiB**. After binding, send the image and your question in one message (e.g. `这张图里的截止日期是哪天？`). Send document attachments separately. In Stage 1 the vision route extracts what is visible. In Stage 2 the chat model uses that extract to answer. Only your trusted caption can authorize changes to tasks or memory. |
+| **Voice messages** | After binding, send a voice note on its own. The connector uses WeChat’s transcript when present. Otherwise it decodes the audio and requests transcription. The audio limit is **8 MiB**, with a **1 MiB** input limit for the raw SILK (`#!SILK_V3`) and framed Opus (`#!OPUS_RAW_V1`) decoders. A standalone transcript must fit both **12,000 characters** and **32 KiB of UTF-8**. If recognition fails, use WeChat’s convert-to-text action or send a shorter clip. |
+| **Video** | MP4, MOV, WebM, AVI, or FLV up to **14 MiB**. Direct video analysis uses the native Gemini API route. The `ffmpeg` fallback samples up to the first **180 seconds** for keyframe analysis through a vision route or audio transcription through Gemini. Compose includes `ffmpeg`. Install it separately on a native host to use that fallback or the additional audio conversions. |
+
+For a file sent by the bound owner, a configured model can automatically receive the filename, title, and up to 12,000 characters of extracted text to generate a quick summary for the receipt. Task creation is a separate action.
+
+### Companion Web Dashboard
+
+Open `http://127.0.0.1:8765` in your browser and enter the backend’s **one-time browser pairing code** (valid 10 minutes, max 5 attempts; distinct from your phone’s optional WeChat PIN and `runtime/admin.token`). Regenerate natively with `python3 -m server.http_server pair --state-dir ./runtime`.
+
+Two practical loops connecting WeChat and the Web Dashboard:
+
+1. **Chat → Task management**: Send `记一下：准备周报` in WeChat → open **正在跟进** in the dashboard to review, edit, or mark it done.
+2. **WeChat PDF → Material Inbox.** Send a text PDF in WeChat, then open **资料收件箱** to inspect the extracted text, request further analysis, or convert the file into a task.
+
+Use **记住的背景** to inspect or clean up long-term memory, and **连接模型** to save and test your own OpenAI-compatible provider.
+
+---
+
+## Quick Start with the Terminal CLI Connector (No WeChat Needed)
+
+To try the core locally with only the Python 3.10+ standard library (zero pip installs required for the text demo):
+
+```bash
+# Terminal 1: start demo server on http://127.0.0.1:8765
+python3 -m server.http_server --state-dir ./runtime --demo
+
+# Terminal 2: start interactive CLI connector
+python3 -m connectors.cli --backend http://127.0.0.1:8765 --state-dir ./runtime
+```
+
+Try these demo-compatible commands first:
+
+```text
+You> 你好
+You> /帮助
+You> 记一下：准备周报
+You> /rsi status
+```
+
+Then open `http://127.0.0.1:8765` to see the created task under **正在跟进**, or connect a real LLM above to try natural-language reminders (`明天上午十点提醒我开会`) and daily briefings (`每天早上八点给我待办简报`).
 
 ---
 
@@ -28,7 +228,7 @@ Connect **WeChat**, **Telegram**, **Slack**, **Discord**, **Feishu/Lark**, **Din
                  │  • 16 MiB PDF Page Index & 20m Async Downloads   │
                  │  • 3600s Host Turn TTL + End-to-End SSE          │
                  │  • Multi-Model Harnesses, MOA & GrokBot MCP      │
-                 │  • Physically Isolated Multi-Tenant & Billing    │
+                 │  • Physically Isolated Multi-Tenant Infra (Opt.) │
                  └──────────────────────────────────────────────────┘
 ```
 
@@ -47,97 +247,19 @@ Connect **WeChat**, **Telegram**, **Slack**, **Discord**, **Feishu/Lark**, **Din
   - **L3 (Offline Metric Gate)**: Compare aggregate scorecards on the same frozen corpus using `python3 -m tests.eval_proactive --strict-safety --no-write --compare-base base.json`. To include exported `RS-NNN` cases, pass the same `--extra-cases rs.jsonl` file to both runs.
   - Permanently disabled in `tenant_mode=True` (zero RSI tables, markers, commands, routes, or prompt hints).
 - **Resilient Long-Turn Execution, End-to-End SSE & Resumable Async Downloads**:
-  - **End-to-End SSE & 3,600s Host Turn Budget**: Configurable host foreground text TTL (`110–3600s` via `OPA_HOST_TURN_BUDGET_SECONDS` / `PA_HOST_TURN_BUDGET_SECONDS`; host image turns use `300s`). Tenant foreground turns use a `110s` ceiling and return JSON. Host streams carry progress stages and keepalive heartbeats across `/api/chat`, `/api/messages`, `/api/v1/im/messages`, `OpenPersonalAgentClient`, `connectors/wechat`, Web UI, and Caddy (`flush_interval -1`).
+  - **End-to-End SSE & 3,600s Host Turn Budget**: Host foreground text turns stream progress stages and keepalive heartbeats across `/api/chat`, `/api/messages`, `/api/v1/im/messages`, `OpenPersonalAgentClient`, `connectors/wechat`, Web UI, and Caddy (`flush_interval -1`). Tenant foreground turns use a `110s` ceiling and return JSON.
   - **20-Minute Resumable Async Downloads (`/downloads`)**: Automatic background queuing for slow/large PDFs & web docs with RFC 9110 HTTP Range (`206` / `If-Range`) resume, timeout origin attribution, strict originating-IM notification affinity (never falls back to primary on rebind), and same-channel archived URL cache.
   - **16 MiB PDF Page Index & Local Fallback**: Isolated PDF worker (`server/pdf_worker.py`, up to 200 pages / 240k chars), 4 MiB UTF-8 adapter stdin, slimmed context with on-demand `get_item`, and read-only local excerpt fallback when upstream inference fails.
 - **7-Domain WAL Store, 11-State Delivery FSM & Global `/help`**:
   - `Store` composes 7 domain repositories (`items`, `memory`, `proactive`, `watch`, `jobs`, `im`, `rsi`) backed by a bounded WAL read-only pool, atomic `PRAGMA user_version=4` migrations, host-only additive `rsi_schema_version='1'`, and a centralized 11-state delivery FSM (including `release` transitions so RSI active-hour deferrals immediately return daily quota slots).
-  - Global `/help` (`/帮助`) command with tenant-aware topic visibility and recovery lane routing.
-- **Multi-Engine MOA, GrokBot Bidirectional Integration, Multi-Tenant Billing & Encrypted Backups**:
-  - The stock `/moa` engines are `antigravity`, `codex`, and `deepseekharness`. The standalone runner supports custom implementations registered in its process. Guide in [docs/MOA_ARCHITECTURE.md](docs/MOA_ARCHITECTURE.md).
-  - Bidirectional GrokBot / Streamable HTTP MCP (`POST /api/v1/mcp`) + OpenAI-compatible endpoint + Standard Webhooks. Guide in [docs/GROKBOT_INTEGRATION.md](docs/GROKBOT_INTEGRATION.md).
-  - Physically isolated multi-tenant runtime, Caddy routing, self-service Alipay/manual-QR checkout and WeChat QR binding through `/pay`, role-based access control, and `PABAK01` AES-256-GCM encrypted backups with offline restore drills. Guides in [docs/MULTI_TENANT.md](docs/MULTI_TENANT.md) and [docs/OPERATIONS_AND_SECURITY.md](docs/OPERATIONS_AND_SECURITY.md).
-- **WeChat Production Showcase & Ready-to-Run Starters**:
-  - `connectors/wechat` — Full WeChat showcase on `/api/v1/im/*` (QR pairing, encrypted CDN downloads, `#!OPUS_RAW_V1` & `#!SILK_V3` voice, Stage-1/Stage-2 vision, SSE streaming, crash-safe outbox)
-  - `connectors/cli` — Interactive terminal chat + live outbox notifications
-  - `connectors/telegram` — Stdlib-only Telegram Bot API long-polling connector
-  - `connectors/webhook` — HTTP bridge for apps that translate platform events into the gateway webhook format
+- **Multi-Engine MOA, GrokBot Bidirectional Integration & Optional Multi-Tenant Operator Infrastructure**:
+  - Stock `/moa` engines (`antigravity`, `codex`, `deepseekharness`) with custom engine hooks in [docs/MOA_ARCHITECTURE.md](docs/MOA_ARCHITECTURE.md).
+  - Bidirectional GrokBot / Streamable HTTP MCP (`POST /api/v1/mcp`) + OpenAI-compatible endpoint + Standard Webhooks in [docs/GROKBOT_INTEGRATION.md](docs/GROKBOT_INTEGRATION.md).
+  - Optional operator-deployed multi-tenant isolation, Caddy routing, optional self-hosted `/pay` checkout portal for tenant operators, and `PABAK01` AES-256-GCM encrypted backups with offline restore drills in [docs/MULTI_TENANT.md](docs/MULTI_TENANT.md) and [docs/OPERATIONS_AND_SECURITY.md](docs/OPERATIONS_AND_SECURITY.md).
 
 ---
 
-## Local Quick Start with the CLI Connector
-
-The local text demo and CLI use the Python 3.10+ standard library. Install `requirements.txt` for PDF extraction, WeChat media codecs, encryption, and the full test suite.
-
-### 1. Start the Personal Agent Core
-
-```bash
-git clone https://github.com/CanoeFZH/OpenPersonalAgent.git
-cd OpenPersonalAgent
-
-# Starts local server on http://127.0.0.1:8765 (labelled rules/demo mode by default)
-python3 -m server.http_server --state-dir ./runtime --demo
-```
-
-Open `http://127.0.0.1:8765` in your browser and enter the one-time pairing code printed in the terminal to access the Web Dashboard.
-
-### 2. Connect the Interactive CLI IM Connector
-
-In a second terminal:
-
-```bash
-python3 -m connectors.cli --backend http://127.0.0.1:8765 --state-dir ./runtime
-```
-
-Try chatting:
-```text
-You> 记住我每周五下午三点要发项目周报
-You> 明天上午九点提醒我联系设计团队
-You> /help
-You> /rsi status
-```
-
-The CLI and dashboard share the owner’s saved items and settings. IM-originated private nudges and download notifications are scoped to the originating connector and bound sender.
-
----
-
-## Connecting a Real LLM
-
-On the host, save your OpenAI-compatible provider in the Web Dashboard’s model settings. To use environment configuration for the local server, stop the demo server, set these variables in its shell, and restart it:
-
-```bash
-export PA_MODEL_BASE_URL="<provider-base-url>"
-export PA_MODEL_NAME="<model-name>"
-export PA_MODEL_API_KEY="<your-api-key>"
-python3 -m server.http_server --state-dir ./runtime
-```
-
-Host foreground text turns default to **3,600 seconds**. Set `OPA_HOST_TURN_BUDGET_SECONDS` to override the default. When it is unset or blank, the host reads `PA_HOST_TURN_BUDGET_SECONDS`. Positive finite values are clamped to 110–3,600 seconds. Invalid or nonpositive values use the default.
-
----
-
-## Connectors
-
-### WeChat Production Showcase (`connectors/wechat`)
-
-Runs **100% on top of `/api/v1/im/*`** via `connectors.wechat.IMGatewayWechatBackend` with SSE streaming and resumable media/file downloads:
-
-```bash
-# Install optional multimodal & crypto dependencies (cryptography, pypdf, pysilk)
-pip install -r requirements.txt
-
-# 1. Pair your own WeChat account via QR code
-python3 -m connectors.wechat --state-dir ./wechat-state login --wait
-
-# 2. Run the WeChat showcase connector
-python3 -m connectors.wechat \
-  --state-dir ./wechat-state \
-  --api-url http://127.0.0.1:8765 \
-  --api-token-file ./runtime/admin.token \
-  run
-```
-
-For Compose, start the backend and pair WeChat in the state directory mounted by the `wechat` service before running `docker compose --profile wechat up -d --build`.
+## Other Connectors & Custom SDK
 
 ### Telegram Bot Connector (`connectors/telegram`)
 
