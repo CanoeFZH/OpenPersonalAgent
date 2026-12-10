@@ -59,6 +59,7 @@ _CONTENT_RANGE_UNSAT_RE = re.compile(r'^bytes\s+\*/(\d+)$', re.I)
 WECHAT_ARTICLE_HOSTS = frozenset({'mp.weixin.qq.com'})
 MAX_TEXT = 12000
 MAX_DEEP_TEXT = 40000
+HOST_MAX_CANDIDATE_TEXT = 256000
 MAX_REDIRECTS = 3
 DEFAULT_TIMEOUT = 15
 _UNSET = object()
@@ -1758,6 +1759,11 @@ def transport(url, address, timeout, max_bytes, *, extra_headers=None, allow_pro
                 retryable=True,
             )
         headers = {key.lower(): value for key, value in response.getheaders()}
+        raw_status = response.status
+        # HTTPResponse uses int. Test/adapter responses may carry a numeric string.
+        status = int(raw_status) if isinstance(raw_status, (str, int)) and re.fullmatch(r'[1-5][0-9]{2}', str(raw_status)) else 0
+        if status in (204, 304) or 100 <= status < 200:
+            return {'status': raw_status, 'headers': headers, 'body': b''}
         ce = headers.get('content-encoding', '').strip().lower()
         if ce not in {'', 'identity', 'gzip', 'deflate'}:
             raise WebError('网页返回了不支持的压缩格式，未读取正文。')
@@ -1769,9 +1775,12 @@ def transport(url, address, timeout, max_bytes, *, extra_headers=None, allow_pro
         )
         pdf_magic_verified = None
         active_limit = max_bytes
-        has_cl = 'content-length' in headers
+        transfer = headers.get('transfer-encoding', '').strip().lower()
+        if transfer not in ('', 'identity', 'chunked'):
+            raise WebError('网页返回了不支持的传输编码，未读取正文。')
+        has_cl = 'content-length' in headers and transfer != 'chunked'
         try:
-            declared = int(headers.get('content-length', '0'))
+            declared = int(headers['content-length']) if has_cl else 0
         except ValueError:
             raise WebError('网页返回了无效的内容长度。') from None
         declared_cap = pdf_max_bytes if pdf_eligible else max_bytes
@@ -1895,6 +1904,18 @@ def transport(url, address, timeout, max_bytes, *, extra_headers=None, allow_pro
                 stage='body',
                 retryable=True,
                 downloaded_bytes=raw_total,
+            )
+        if has_cl and raw_total < declared:
+            raise WebError(
+                '远端网页响应中断，未完整收到声明长度的内容。',
+                code='remote_connection_drop',
+                origin='remote',
+                stage='body',
+                retryable=True,
+                declared_bytes=declared,
+                downloaded_bytes=raw_total,
+                content_type=resp_ct,
+                is_pdf_hint=(pdf_magic_verified if pdf_magic_verified is not None else (True if pdf_eligible else None)),
             )
         if decompressor is not None and not decompressor.eof:
             raise WebError(
@@ -2168,6 +2189,7 @@ def parsed_page(body, content_type, *, url=''):
         re.match(r'(?is)^(?:<!doctype\s+html|<!--|<(?:html|head|body|article|div|p|script|style)\b)', text.lstrip('\ufeff \t\r\n')[:2000])
         or len(_HTML_IN_PLAIN_RE.findall(text[:6000])) >= 4
     )
+    is_plain_text = False
     if mime in {'text/html', 'application/xhtml+xml'} or plain_html:
         parser = PageText(wechat_article=is_wx); parser.feed(text); parser.close()
         title, extracted = parser.result()
@@ -2181,12 +2203,13 @@ def parsed_page(body, content_type, *, url=''):
                 extracted = fb_text
                 has_wx_body = True
     elif mime == 'text/plain':
-        title, extracted = '', text.strip()
+        title, extracted = '', text.strip('\r\n')
+        is_plain_text = True
     else:
         raise WebError('此链接不是可读取的网页或纯文本；文件请通过资料收件箱上传。')
     if _is_login_or_challenge_wall(title, extracted, has_wx_body=has_wx_body):
         raise WebError('网页要求登录、验证码或客户端验证，目前无法读取正文；没有绕过访问限制。')
-    extracted = _strip_page_boilerplate(extracted, preserve_body=has_wx_body)
+    extracted = _strip_page_boilerplate(extracted, preserve_body=(has_wx_body or is_plain_text))
     if _is_login_or_challenge_wall(title, extracted, has_wx_body=has_wx_body):
         raise WebError('网页要求登录、验证码或客户端验证，目前无法读取正文；没有绕过访问限制。')
     if len(extracted) < 20:
@@ -2644,7 +2667,8 @@ class WebAccess:
             'stop_reason': str(parsed.get('stop_reason') or 'complete'),
             'message': str(parsed.get('message') or ''),
         }
-        truncated = len(full_text) > max_text or pdf_meta['pages_parsed'] < pdf_meta['total_pages']
+        truncated = (len(full_text) > max_text or pdf_meta['pages_parsed'] < pdf_meta['total_pages']
+                     or pdf_meta['stop_reason'] in ('char_limit', 'page_limit') or any(p.get('truncated') for p in pages))
         if len(full_text) > max_text and pages:
             from . import inbox as _inbox
             sampled, sampled_cov, _ = _inbox.sample_pdf_pages_for_budget(pdf_meta, pages, max_text)
@@ -2663,13 +2687,41 @@ class WebAccess:
             'coverage_note': cov_note,
         }
 
+    @staticmethod
+    def _clip_fetched_text(text, eff_max_text):
+        """Return (clipped_text, truncated). Preserve head+middle+tail when extended candidate text overflows."""
+        raw = str(text or '')
+        if len(raw) <= eff_max_text:
+            return raw, False
+        if eff_max_text <= MAX_TEXT:
+            return raw[:eff_max_text], True
+        sep = '\n...\n'
+        usable = eff_max_text - 2 * len(sep)
+        if usable <= 600:
+            return raw[:eff_max_text], True
+        head_len = int(usable * 0.45)
+        tail_len = int(usable * 0.30)
+        mid_len = usable - head_len - tail_len
+        mid_start = max(head_len, (len(raw) - mid_len) // 2)
+        if mid_start + mid_len > len(raw) - tail_len:
+            mid_start = max(head_len, len(raw) - tail_len - mid_len)
+        out = (
+            raw[:head_len].rstrip()
+            + sep
+            + raw[mid_start:mid_start + mid_len].strip()
+            + sep
+            + raw[len(raw) - tail_len:].lstrip()
+        )
+        return out[:eff_max_text], True
+
     def fetch(self, url, *, timeout=None, max_text=None, reject_secret_query=False):
         from . import x_public
 
         result = {'status': 'error', 'url': '', 'title': '', 'text': '', 'content_type': '',
                   'truncated': False, 'retrieved_at': timestamp()}
         deadline = _read_deadline(self.timeout, timeout)
-        eff_max_text = MAX_TEXT if max_text is None else max(500, min(int(max_text), MAX_DEEP_TEXT))
+        max_cap = MAX_DEEP_TEXT if self.strict_tenant_egress else HOST_MAX_CANDIDATE_TEXT
+        eff_max_text = MAX_TEXT if max_text is None else max(500, min(int(max_text), max_cap))
         try:
             clean_url = validate_public_url(
                 url, reject_secret_query=reject_secret_query, https_only=self.strict_tenant_egress,
@@ -2717,16 +2769,22 @@ class WebAccess:
                     h_ct = h_headers.get('content-type', '')
                     h_title, h_text = parsed_page(h_body, h_ct, url=h_final)
                     if _arxiv_representation_matches(h_final, 'html', arxiv_id) and len(h_text) >= 600:
+                        clipped_h, h_trunc = self._clip_fetched_text(h_text, eff_max_text)
                         result.update(
                             status='ok',
                             url=h_final,
                             requested_url=clean_url,
                             title=h_title or f'arXiv:{arxiv_id}',
-                            text=h_text[:eff_max_text],
+                            text=clipped_h,
+                            full_chars=len(h_text),
                             content_type=h_ct,
-                            truncated=len(h_text) > eff_max_text,
+                            truncated=h_trunc,
                             source_kind='arxiv_html',
-                            coverage_note=f'已自动升级读取 arXiv {arxiv_id} 同版本 HTML 全文（原链接为摘要页）。',
+                            coverage_note=(
+                                f'已自动升级读取 arXiv {arxiv_id} 同版本 HTML（正文较长共 {len(h_text):,} 字，已截断采样；原链接为摘要页）。'
+                                if h_trunc
+                                else f'已自动升级读取 arXiv {arxiv_id} 同版本 HTML 全文（原链接为摘要页）。'
+                            ),
                         )
                         return result
                 except BlockedWebTarget:
@@ -2812,11 +2870,13 @@ class WebAccess:
                 )
                 return result
             title, text = parsed_page(body, result['content_type'], url=final)
+            clipped_text, text_trunc = self._clip_fetched_text(text, eff_max_text)
             result.update(
                 status='ok',
                 title=title or urlsplit(final).hostname,
-                text=text[:eff_max_text],
-                truncated=len(text) > eff_max_text,
+                text=clipped_text,
+                full_chars=len(text),
+                truncated=text_trunc,
             )
             if arxiv_id:
                 result['source_kind'] = 'arxiv_abstract'

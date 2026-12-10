@@ -13,6 +13,7 @@ Restores:
 """
 from __future__ import annotations
 
+from collections import deque
 import json
 import math
 import re
@@ -95,10 +96,10 @@ def _clean_public_url(raw_url, *, strict_tenant_egress=False):
         return ''
 
 
-def _replace_url_spans(text, replacements):
+def _replace_url_spans(text, replacements, *, max_chars=_MAX_ASSEMBLED_CHARS):
     parts, links = [], []
     pos = 0
-    remaining = _MAX_ASSEMBLED_CHARS
+    remaining = max_chars
     for start, end, url in replacements:
         if start < pos or start >= end or end > len(text):
             continue
@@ -117,14 +118,14 @@ def _replace_url_spans(text, replacements):
     return ''.join(parts).strip(), links, len(text) - pos > remaining
 
 
-def _expand_facets_text(raw_text_obj, fallback_text, *, strict_tenant_egress=False):
+def _expand_facets_text(raw_text_obj, fallback_text, *, strict_tenant_egress=False, max_chars=_MAX_ASSEMBLED_CHARS):
     """Replace truncated t.co / display URLs using Unicode code-point facet indices without auto-fetching."""
     if not isinstance(raw_text_obj, dict):
-        return _replace_url_spans(str(fallback_text or ''), ())
+        return _replace_url_spans(str(fallback_text or ''), (), max_chars=max_chars)
     base_text = str(raw_text_obj.get('text') or fallback_text or '')
     facets = raw_text_obj.get('facets')
     if not isinstance(facets, list) or not facets:
-        return _replace_url_spans(base_text, ())
+        return _replace_url_spans(base_text, (), max_chars=max_chars)
 
     replacements = []
     for facet in facets:
@@ -138,13 +139,13 @@ def _expand_facets_text(raw_text_obj, fallback_text, *, strict_tenant_egress=Fal
                 and 0 <= indices[0] < indices[1] <= len(base_text)):
             replacements.append((indices[0], indices[1], clean_url))
     replacements.sort(key=lambda item: item[0])
-    return _replace_url_spans(base_text, replacements)
+    return _replace_url_spans(base_text, replacements, max_chars=max_chars)
 
 
-def _render_article(article, *, strict_tenant_egress=False):
+def _render_article(article, *, strict_tenant_egress=False, max_chars=_MAX_ASSEMBLED_CHARS):
     """Render structured X Article content blocks in exact order."""
     if not isinstance(article, dict):
-        return '', '', [], False
+        return '', '', [], False, 0
     title = ' '.join(str(article.get('title') or '').split())
     content = article.get('content') if isinstance(article.get('content'), dict) else {}
     blocks = content.get('blocks') if isinstance(content.get('blocks'), list) else []
@@ -167,11 +168,13 @@ def _render_article(article, *, strict_tenant_egress=False):
                 if u:
                     entity_urls[k] = u
 
-    lines = []
+    prefix = []
+    tail = deque()
+    tail_limit = max(1, max_chars // 3)
+    tail_size = 0
+    full_size = 0
     links = []
     ordered_idx = 0
-    remaining = _MAX_ASSEMBLED_CHARS
-    partial = False
     for blk in blocks:
         if not isinstance(blk, dict):
             continue
@@ -206,20 +209,39 @@ def _render_article(article, *, strict_tenant_egress=False):
                 line = text
         if blk_links:
             line += ' (' + ', '.join(blk_links[:3]) + ')'
-        remaining -= 2 if lines else 0
-        if len(line) > remaining:
-            if remaining > 0:
-                lines.append(line[:remaining])
-            partial = True
-            break
-        lines.append(line)
-        remaining -= len(line)
+        piece = ('\n\n' if full_size else '') + line
+        if full_size < max_chars:
+            prefix.append(piece[:max_chars - full_size])
+        full_size += len(piece)
+        part = piece[-tail_limit:]
+        tail.append(part)
+        tail_size += len(part)
+        while tail_size - len(tail[0]) >= tail_limit:
+            tail_size -= len(tail.popleft())
 
-    body = '\n\n'.join(lines).strip()
-    if not body:
-        body = str(article.get('preview_text') or '').strip()[:_MAX_ASSEMBLED_CHARS]
-        partial = bool(body)
-    return title, body, links, partial
+    if not full_size:
+        preview = str(article.get('preview_text') or '').strip()
+        return title, preview[:max_chars], links, bool(preview), None if preview else 0
+    body = ''.join(prefix)
+    if full_size > max_chars and max_chars >= 8:
+        sep = '\n...\n'
+        body = body[:max_chars - tail_limit - len(sep)] + sep + ''.join(tail)[-tail_limit:]
+    return title, body, links, full_size > max_chars, full_size - len(body)
+
+
+def _clip_assembled(text, limit):
+    if len(text) <= limit:
+        return text
+    if limit < 8:
+        return text[:limit]
+    sep = '\n...\n'
+    tail = limit // 3
+    return text[:limit - tail - len(sep)] + sep + text[-tail:]
+
+
+def _sum_missing(first, second):
+    # A preview/facet truncation has no trustworthy original length.
+    return None if first is None or second is None else first + second
 
 
 def _extract_media_notes(tweet):
@@ -240,7 +262,8 @@ def _extract_media_notes(tweet):
     return notes
 
 
-def _format_fx_tweet(tweet, *, strict_tenant_egress=False, depth=0, seen_ids=None, node_budget=None):
+def _format_fx_tweet(tweet, *, strict_tenant_egress=False, depth=0, seen_ids=None, node_budget=None,
+                     max_chars=_MAX_ASSEMBLED_CHARS):
     """Format a single fxtwitter tweet dict into structured text + coverage flags."""
     if seen_ids is None:
         seen_ids = set()
@@ -258,13 +281,17 @@ def _format_fx_tweet(tweet, *, strict_tenant_egress=False, depth=0, seen_ids=Non
         header += f' · {created}'
 
     text, expanded_links, partial = _expand_facets_text(
-        tweet.get('raw_text'), tweet.get('text') or '', strict_tenant_egress=strict_tenant_egress,
+        tweet.get('raw_text'), tweet.get('text') or '',
+        strict_tenant_egress=strict_tenant_egress, max_chars=max_chars,
     )
     parts = [header]
     if text:
         parts.append(text)
 
-    art_title, art_body, art_links, article_partial = _render_article(tweet.get('article'), strict_tenant_egress=strict_tenant_egress)
+    art_title, art_body, art_links, article_partial, missing = _render_article(
+        tweet.get('article'), strict_tenant_egress=strict_tenant_egress, max_chars=max_chars,
+    )
+    missing = None if partial else missing
     partial |= article_partial
     has_article = bool(art_body)
     if has_article:
@@ -289,9 +316,11 @@ def _format_fx_tweet(tweet, *, strict_tenant_egress=False, depth=0, seen_ids=Non
                 depth=depth + 1,
                 seen_ids=seen_ids,
                 node_budget=node_budget,
+                max_chars=max_chars,
             )
             if q_text:
                 partial |= q_meta['partial']
+                missing = _sum_missing(missing, q_meta['missing'])
                 has_quote = True
                 parts.append('【引用推文】\n' + q_text)
                 for u in q_meta.get('expanded_urls') or ():
@@ -313,6 +342,7 @@ def _format_fx_tweet(tweet, *, strict_tenant_egress=False, depth=0, seen_ids=Non
         'has_content': bool(text or has_article or media_notes or has_quote),
         'has_article': has_article,
         'partial': partial,
+        'missing': missing,
         'has_quote': has_quote,
         'expanded_urls': expanded_links[:12],
         'replying_to_status': str(tweet.get('replying_to_status') or '').strip(),
@@ -338,7 +368,8 @@ def _fetch_fxtwitter_tweet(download_fn, handle, status_id, deadline):
     return tw
 
 
-def _fetch_syndication_tweet(download_fn, status_id, deadline, *, strict_tenant_egress=False):
+def _fetch_syndication_tweet(download_fn, status_id, deadline, *, strict_tenant_egress=False,
+                             max_chars=_MAX_ASSEMBLED_CHARS):
     tok = _syndication_token(status_id)
     api_url = f'https://cdn.syndication.twimg.com/tweet-result?id={status_id}&token={tok}'
     _, _, body = download_fn(api_url, deadline)
@@ -366,18 +397,19 @@ def _fetch_syndication_tweet(download_fn, status_id, deadline, *, strict_tenant_
             replacements[short] = exp
     spans = ((match.start(), match.end(), replacements[match.group()])
              for match in re.finditer(r'https?://t\.co/[A-Za-z0-9]+', text) if match.group() in replacements)
-    text, expanded_links, partial = _replace_url_spans(text, spans)
+    text, expanded_links, partial = _replace_url_spans(text, spans, max_chars=max_chars)
     parts = [header]
     if text:
         parts.append(text)
-    article_title, article_body, article_links, article_partial = _render_article(
-        doc.get('article'), strict_tenant_egress=strict_tenant_egress,
+    article_title, article_body, article_links, article_partial, missing = _render_article(
+        doc.get('article'), strict_tenant_egress=strict_tenant_egress, max_chars=max_chars,
     )
     if article_body:
         parts.append(f'【X 长文：{article_title}】\n{article_body}' if article_title else article_body)
         for link in article_links:
             if link not in expanded_links:
                 expanded_links.append(link)
+    missing = None if partial else missing
     partial |= article_partial
     quoted = doc.get('quoted_tweet') if isinstance(doc.get('quoted_tweet'), dict) else None
     has_quote = False
@@ -396,6 +428,7 @@ def _fetch_syndication_tweet(download_fn, status_id, deadline, *, strict_tenant_
         'title': f"{header}: {' '.join(text.split())[:80]}"[:220],
         'text': '\n\n'.join(parts).strip(),
         'partial': partial,
+        'missing': missing,
         'coverage': {
             'source_provider': 'x_syndication',
             'has_article': bool(article_body),
@@ -421,6 +454,10 @@ def fetch_public_x_status(download_fn, url, deadline, *, strict_tenant_egress=Fa
     seen_ids = {status_id}
     node_budget = [_MAX_TOTAL_NODES]
 
+    from .web_access import HOST_MAX_CANDIDATE_TEXT
+    cap = _MAX_ASSEMBLED_CHARS if strict_tenant_egress else HOST_MAX_CANDIDATE_TEXT
+    eff_max_chars = min(cap, max(1, int(max_text or _MAX_ASSEMBLED_CHARS)))
+
     # 1) Primary: api.fxtwitter.com
     try:
         now = time.monotonic()
@@ -431,7 +468,8 @@ def fetch_public_x_status(download_fn, url, deadline, *, strict_tenant_egress=Fa
 
     if tw is not None:
         main_text, meta = _format_fx_tweet(
-            tw, strict_tenant_egress=strict_tenant_egress, depth=0, seen_ids=seen_ids, node_budget=node_budget,
+            tw, strict_tenant_egress=strict_tenant_egress, depth=0, seen_ids=seen_ids,
+            node_budget=node_budget, max_chars=eff_max_chars,
         )
         # Walk upward parent chain via replying_to_status (bounded hops & time budget)
         parents = []
@@ -450,11 +488,13 @@ def fetch_public_x_status(download_fn, url, deadline, *, strict_tenant_egress=Fa
             if ptw is None:
                 break
             p_text, p_meta = _format_fx_tweet(
-                ptw, strict_tenant_egress=strict_tenant_egress, depth=1, seen_ids=seen_ids, node_budget=node_budget,
+                ptw, strict_tenant_egress=strict_tenant_egress, depth=1, seen_ids=seen_ids,
+                node_budget=node_budget, max_chars=eff_max_chars,
             )
             if p_meta['has_content']:
                 parents.append(p_text)
                 meta['partial'] |= p_meta['partial']
+                meta['missing'] = _sum_missing(meta['missing'], p_meta['missing'])
             parent_id = p_meta.get('replying_to_status') or ''
             parent_user = p_meta.get('replying_to') or 'i'
 
@@ -465,14 +505,15 @@ def fetch_public_x_status(download_fn, url, deadline, *, strict_tenant_egress=Fa
         blocks.append(main_text)
         assembled = '\n\n'.join(b for b in blocks if b).strip()
         if meta['has_content']:
-            if parents and len(assembled) > max_text:
+            if parents and len(assembled) > eff_max_chars:
                 assembled = main_text + '\n\n' + blocks[0]
-            truncated = meta['partial'] or len(assembled) > max_text
+            truncated = meta['partial'] or len(assembled) > eff_max_chars
             return {
                 'status': 'ok',
                 'url': canonical,
                 'title': meta['title'],
-                'text': assembled[:max_text],
+                'text': _clip_assembled(assembled, eff_max_chars),
+                'full_chars': None if meta['missing'] is None else len(assembled) + meta['missing'],
                 'content_type': 'application/json; x-public=fxtwitter',
                 'truncated': truncated,
                 'x_meta': {
@@ -494,12 +535,13 @@ def fetch_public_x_status(download_fn, url, deadline, *, strict_tenant_egress=Fa
         try:
             syn = _fetch_syndication_tweet(
                 download_fn, status_id, deadline, strict_tenant_egress=strict_tenant_egress,
+                max_chars=eff_max_chars,
             )
         except Exception:
             syn = None
         if syn:
             body_text = syn['text']
-            truncated = syn['partial'] or len(body_text) > max_text
+            truncated = syn['partial'] or len(body_text) > eff_max_chars
             cov = dict(syn['coverage'])
             cov['status_id'] = status_id
             cov['handle'] = handle
@@ -507,7 +549,8 @@ def fetch_public_x_status(download_fn, url, deadline, *, strict_tenant_egress=Fa
                 'status': 'ok',
                 'url': canonical,
                 'title': syn['title'],
-                'text': body_text[:max_text],
+                'text': _clip_assembled(body_text, eff_max_chars),
+                'full_chars': None if syn['missing'] is None else len(body_text) + syn['missing'],
                 'content_type': 'application/json; x-public=syndication',
                 'truncated': truncated,
                 'x_meta': cov,

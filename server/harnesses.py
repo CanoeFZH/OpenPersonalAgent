@@ -374,8 +374,13 @@ class Harnesses:
         return value
 
     def request(self, target, route, payload=None, *, timeout=None, extra_headers=None):
+        body = _encode_payload(payload) if payload is not None else None
+        if route == '/v1/run' and body is not None and len(body) > HARNESS_RUN_MAX_BODY_BYTES:
+            raise HarnessError(
+                '单轮发往 Harness 的请求体超过 512 KiB 上限，请缩减资料范围后重试。',
+                stage='backend', kind='invalid_input', http_status=413, body_sent=False,
+            )
         origin, token = self.endpoint(target)
-        body = json.dumps(payload, ensure_ascii=False).encode() if payload is not None else None
         headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}
         if extra_headers:
             headers.update(extra_headers)
@@ -555,6 +560,19 @@ class Harnesses:
         if not isinstance(result, dict):
             raise HarnessError('Harness 没有返回有效的 JSON 对象。', stage='worker', kind='bad_json')
         return result
+
+
+HARNESS_RUN_MAX_BODY_BYTES = 512 * 1024
+HARNESS_RUN_WORK_LIMIT_BYTES = 480 * 1024
+
+
+def _encode_payload(payload):
+    return json.dumps(payload, ensure_ascii=False).encode('utf-8')
+
+
+def encode_run_payload(messages):
+    """Serialize /v1/run payload using the exact UTF-8 wire encoding sent to harness workers."""
+    return _encode_payload({'messages': messages})
 
 
 def _read_active_target(harnesses_ref):

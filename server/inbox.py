@@ -52,14 +52,68 @@ def max_file_bytes_for(filename, content_type=''):
     return MAX_PDF_FILE if is_pdf_filename(filename, content_type) else MAX_FILE
 
 
-def sample_pdf_pages_for_budget(meta, pages, budget):
+def _sample_tokens(query):
+    tokens = set(re.findall(r'[a-z0-9_]{2,80}|[\u3400-\u9fff]{2,}', (query or '')[:300].lower()))
+    for run in list(tokens):
+        if '\u3400' <= run[0] <= '\u9fff':
+            tokens.update(run[i:i + 2] for i in range(len(run) - 1))
+    return sorted(tokens, key=lambda token: (-len(token), token))
+
+
+def sample_text_excerpts(raw_text, limit_chars, *, query=''):
+    """Sample contiguous original spans. Include distant query hits and count every omission marker."""
+    text = str(raw_text or '')
+    limit = max(0, limit_chars)
+    if len(text) <= limit:
+        return text, False
+    sep = '\n...\n'
+    if limit < 3 * len(sep):
+        return text[:limit], True
+    usable = limit - 2 * len(sep)
+    head = max(1, int(usable * .35))
+    tail = max(1, int(usable * .30))
+    end = len(text) - tail
+    middle = usable - head - tail
+    max_windows = min(4, max(1, middle // 300))
+    anchors = []
+    for token in _sample_tokens(query):
+        # Match on the original string: offsets stay valid even for Unicode case expansions.
+        hit = re.compile(re.escape(token), re.I).search(text, head, end)
+        if hit:
+            anchor = (hit.start() + hit.end()) // 2
+            if all(abs(anchor - pos) >= middle // max_windows for pos in anchors):
+                anchors.append(anchor)
+                if len(anchors) == max_windows:
+                    break
+    if not anchors:
+        anchors.append((head + end) // 2)
+    anchors.sort()
+    bounds = [head] + [(a + b) // 2 for a, b in zip(anchors, anchors[1:])] + [end]
+    widths = [b - a for a, b in zip(bounds, bounds[1:])]
+    remaining = middle - (len(anchors) - 1) * len(sep)
+    windows = []
+    for k, i in enumerate(sorted(range(len(widths)), key=widths.__getitem__)):
+        count = min(widths[i], remaining // (len(widths) - k))
+        remaining -= count
+        start = min(bounds[i + 1] - count, max(bounds[i], anchors[i] - count // 2))
+        windows.append((start, start + count))
+    spans = [text[:head], *(text[a:b] for a, b in sorted(windows)), text[end:]]
+    return sep.join(spans), True
+
+
+def _sample_single_page_text(raw_text, limit_chars, *, query=''):
+    return sample_text_excerpts(raw_text, limit_chars, query=query)
+
+
+def sample_pdf_pages_for_budget(meta, pages, budget, *, query=''):
     """Build a page-marked text slice covering head + middle + tail pages within char budget."""
-    text, coverage, truncated, _ = sample_pdf_pages_with_selection(meta, pages, budget)
+    text, coverage, truncated, _ = sample_pdf_pages_with_selection(meta, pages, budget, query=query)
     return text, coverage, truncated
 
 
-def sample_pdf_pages_with_selection(meta, pages, budget):
+def sample_pdf_pages_with_selection(meta, pages, budget, *, query=''):
     """Also return page numbers represented in a sample, or None when all page text fits."""
+    budget = max(0, budget)
     nonempty = [p for p in (pages or []) if str(p.get('text') or '').strip()]
     total_pages = int((meta or {}).get('total_pages') or len(pages or []))
     pages_parsed = int((meta or {}).get('pages_parsed') or len(pages or []))
@@ -68,6 +122,9 @@ def sample_pdf_pages_with_selection(meta, pages, budget):
     char_limited = (meta or {}).get('stop_reason') == 'char_limit'
     limit_note = '；原文超过字符上限，仅保留已索引部分' if char_limited else ''
 
+    index_partial = char_limited or pages_parsed < total_pages or any(p.get('truncated') for p in nonempty)
+    if any(p.get('truncated') for p in nonempty):
+        limit_note += '；已索引页面存在页内截断'
     full_blocks = [f"[第 {int(p['page'])} 页]\n{str(p['text']).strip()}" for p in nonempty]
     joined = '\n\n'.join(full_blocks)
     if len(joined) <= budget:
@@ -76,55 +133,44 @@ def sample_pdf_pages_with_selection(meta, pages, budget):
             cov += f'；后续第 {pages_parsed + 1}–{total_pages} 页未解析'
         if total_pages >= 2 and sparse_pages >= max(1, int(pages_parsed * 0.6)):
             cov += f'；其中 {sparse_pages} 页文字稀疏，可能含扫描件/图片需 OCR 补充'
-        return joined, cov + limit_note, (pages_parsed < total_pages or char_limited), None
+        return joined, cov + limit_note, bool(index_partial), None
 
-    # Sample head (~45%), middle (~25%), tail (~30%) so later sections and conclusions are included.
     n = len(nonempty)
-    head_budget = int(budget * 0.45)
-    mid_budget = int(budget * 0.25)
-    tail_budget = max(500, budget - head_budget - mid_budget)
+    # Reserve real body text alongside each page label. Prefer anchors and query hits,
+    # then spend spare capacity on other pages before widening the selected excerpts.
+    bodies = [str(p['text']).strip() for p in nonempty]
+    labels = [f"[第 {int(p['page'])} 页]\n" for p in nonempty]
+    tokens = _sample_tokens(query)
+    def relevance(idx):
+        low = bodies[idx].lower()
+        return sum(min(len(t), 20) for t in tokens if t in low)
 
-    chosen = []
-    used_indices = set()
+    ranked = sorted(range(n), key=relevance, reverse=True) if tokens else []
+    order = dict.fromkeys([0, n - 1, n // 2, *ranked, *range(n)]) if n else {}
+    remaining = budget
+    sizes = {}
+    min_sample = max(1, min(800, budget // max(1, min(n, 8)) - 16))
+    for idx in order:
+        overhead = len(labels[idx]) + (2 if sizes else 0)
+        available = remaining - overhead
+        if available < 1:
+            continue
+        count = min(len(bodies[idx]), min_sample, available)
+        sizes[idx] = count
+        remaining -= overhead + count
+    # The shortest pages release their share for long pages, including ones already selected.
+    for k, idx in enumerate(sorted(sizes, key=lambda i: len(bodies[i]) - sizes[i])):
+        extra = min(len(bodies[idx]) - sizes[idx], remaining // (len(sizes) - k))
+        sizes[idx] += extra
+        remaining -= extra
 
-    def _take(indices, limit_chars):
-        acc = 0
-        taken = []
-        for idx in indices:
-            if idx in used_indices:
-                continue
-            p = nonempty[idx]
-            block = f"[第 {int(p['page'])} 页]\n{str(p['text']).strip()}"
-            rem = limit_chars - acc
-            if rem <= 40:
-                break
-            if len(block) > rem:
-                block = block[:rem - 12].rstrip() + '…[页内截断]'
-            taken.append((idx, int(p['page']), block))
-            used_indices.add(idx)
-            acc += len(block) + 2
-        return taken
-
-    head_taken = _take(range(0, n), head_budget)
-    mid_start = max(0, n // 2 - 1)
-    mid_order = [i for i in range(mid_start, n)] + [i for i in range(mid_start - 1, -1, -1)]
-    mid_taken = _take(mid_order, mid_budget)
-    tail_taken = _take(range(n - 1, -1, -1), tail_budget)
-
-    chosen = sorted(head_taken + mid_taken + tail_taken, key=lambda row: row[0])
-    text = '\n\n'.join(row[2] for row in chosen)[:budget]
-    sampled_pages = []
-    offset = 0
-    for _, page, block in chosen:
-        if offset + len(f'[第 {page} 页]\n') >= len(text):
-            break
-        sampled_pages.append(page)
-        offset += len(block) + 2
+    sampled_pages = [int(nonempty[i]['page']) for i in sorted(sizes)]
+    text = '\n\n'.join(labels[i] + _sample_single_page_text(bodies[i], sizes[i], query=query)[0]
+                       for i in sorted(sizes))
     page_desc = ', '.join(str(p) for p in sampled_pages[:12]) + ('…' if len(sampled_pages) > 12 else '')
-    cov = (
-        f'文档共 {total_pages} 页（已解析第 1–{pages_parsed} 页，有字 {nonempty_count} 页），'
-        f'已按首/中/尾抽样覆盖第 {page_desc} 页（共 {len(text):,} 字）；如需细读指定页码可按页继续查询'
-    )
+    detail = f'实际抽样送入第 {page_desc} 页' if sampled_pages else '当前预算不足以送入带页码的正文'
+    cov = (f'文档共 {total_pages} 页（已解析第 1–{pages_parsed} 页，有字 {nonempty_count} 页），'
+           f'{detail}（共 {len(text):,} 字）；如需细读指定页码可按页继续查询')
     if total_pages >= 2 and sparse_pages >= max(1, int(pages_parsed * 0.6)):
         cov += f'；其中 {sparse_pages} 页文字稀疏，可能含扫描件/图片需 OCR 补充'
     return text, cov + limit_note, True, sampled_pages
