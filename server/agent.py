@@ -36,7 +36,7 @@ from . import watch_commands
 from . import web_access
 from .gemini_api_client import GeminiAPIClientError
 from .inbox import sample_text_excerpts
-from .store import iso, string, strings
+from .store import compute_next_routine_run, iso, string, strings
 from .store_base import chat_text
 
 ZONE = ZoneInfo('Asia/Shanghai')
@@ -1107,6 +1107,10 @@ SYSTEM = '''你是仅服务一位用户的私人助理。回答直接、自然�
 5. 安排单次提醒（next_followup）需有明确的未来日期与时间；若用户只说了模糊时间（如“下周”“下午”“过几天”），先用一句简短问题确认具体时间，不要擅自猜 09:00。due_at 为截止时间，与提醒独立。多个已有事项存在歧义时先确认。
 6. 若用户要求把这段/刚才的对话记成待优化 case，输出 capture_case 动作（后端会自动附带脱敏后的多轮快照）。
 7. context.memories 已按核心画像与当前问题相关性筛选并附带 created_at/updated_at 时间戳（context.total_memories 为总条数）。当需要回忆更早轮次聊过的内容、检索被折叠的旧记忆，或追溯某个事实/常住地/职业的历史演变（include_history: true）时，先调用 recall_memory；若检索结果为空，如实说明没有记录，切勿编造。
+8. 严格区分三类周期/追踪能力，绝不误建或虚假承诺：
+   - `create_routine(kind="briefing")` **仅汇总你本地已记录的待办与等待跟进事项（items）**，绝不会联网搜索，绝不会追踪外部公司、IPO、招股书、财报、新闻、股价、行情、GitHub 仓库、产品发布，也不会按 `title` 筛选内容。
+   - `create_routine(kind="reminder")` 仅在到点提醒用户自己去做某件事（包括“每天提醒我自己看股价/新闻/招股书”），不会替用户自动查新。
+   - 外部公开动态请勿用 `briefing` 承接，也不要把本轮一次性联网回答说成已建立持续监控；应如实告知能力边界，并提示用户可在已授权会话发送 `/watch add <话题|owner/repo|公开链接>` 关注公开动态（首次同步静默建基线，后续按重要更新事件触发提醒，不保证每天固定时间送达或逐份扫描招股书/财报，也可用 `/watch digest` 查看已收录要点）。
 
 【工具调用（回忆检索 / 联网 / 天气 / 读文件 / 扩展 Gemini API 能力）】
 当需要回忆跨会话历史讨论或归档记忆、核实最新动态、价格、新闻、门店口碑、公开网页正文、实时天气，或查阅 context.recent_files 中的文件详细内容时，不要靠旧记忆臆测或张冠李戴，先返回 tool_calls（最多 3 个）：
@@ -1132,7 +1136,7 @@ SYSTEM = '''你是仅服务一位用户的私人助理。回答直接、自然�
 允许的 actions：
 - {"op": "create_item", "title": "...", "kind": "task|note|idea", "facts": [...], "suggestions": [...], "next_action": "...", "status": "open|waiting|paused|done", "due_at": null或带时区ISO8601, "next_followup": null或带时区ISO8601}
 - {"op": "update_item", "item_id": "已有事项id", "progress": "进展说明", "title": 可选, "status": 可选, "next_action": 可选, "due_at": 可选, "next_followup": 可选, "add_facts": [], "add_suggestions": []}
-- {"op": "create_routine", "kind": "reminder|briefing", "title": "...", "schedule": "daily|weekdays|weekly|monthly", "time_hm": "HH:MM", "weekday": 0-6或null(周一=0), "day_of_month": 1-31或null}
+- {"op": "create_routine", "kind": "reminder|briefing", "title": "...", "schedule": "daily|weekdays|weekly|monthly", "time_hm": "HH:MM", "weekday": 0-6或null(周一=0), "day_of_month": 1-31或null}（briefing 仅汇总本地待办，严禁用于追踪外部公司/IPO/新闻/仓库/行情；reminder 仅提醒用户自己处理）
 - {"op": "update_routine", "routine_id": "已有例行id", "enabled": 可选bool, "title": 可选, "schedule": 可选, "time_hm": 可选, "weekday": 可选, "day_of_month": 可选}
 - {"op": "delete_routine", "routine_id": "已有例行id"}
 - {"op": "add_memory", "text": "简洁完整的个人偏好/事实", "topic": "preference|diet|workflow|response_style|location|occupation|project|name|other"}
@@ -1196,6 +1200,7 @@ class Agent:
         self.wechat_media = None
         self.proactive = None
         self.watch = None
+        self.watch_push_capability = None
         self.rsi = None
         self.downloads = None
         self._saved_host_model_config = None
@@ -5033,6 +5038,7 @@ class Agent:
                         'degraded_file': False,
                         'read_only_direct': True,
                         'lean_read_only': True,
+                        'used_file_evidence': True,
                         'file_source_truncated': bool(direct_entry.get('source_truncated')),
                         'source_truncated': bool(direct_entry.get('source_truncated')),
                         'web_empty': False,
@@ -5121,6 +5127,9 @@ class Agent:
             'compact_fallback': bool(compact_succeeded),
             'lean_read_only': bool(lean_mode_active),
             'web_empty': bool(web_attempted and not collected_sources),
+            'used_file_evidence': bool(file_evidence or (
+                context.get('recent_files') and re.search(r'文件|附件|文档|材料|正文|原文', user_text)
+            )),
             'file_source_truncated': bool(file_trunc),
             'byte_budget_trimmed': byte_trimmed,
             'source_truncated': bool(web_trunc or file_trunc or getattr(self._turn, 'evidence_byte_trimmed', False)),
@@ -5165,6 +5174,7 @@ class Agent:
 
         now_iso_str = iso(self._time().isoformat())
         normalized = []
+        projected_routines = {}
         for raw_action in actions:
             if not isinstance(raw_action, dict):
                 raise ValueError('动作格式无效')
@@ -5261,16 +5271,9 @@ class Agent:
                     raise ValueError('例行时间格式须为 HH:MM')
                 weekday = action.get('weekday')
                 day_of_month = action.get('day_of_month')
-                if schedule == 'weekly':
-                    if type(weekday) is not int or not 0 <= weekday <= 6:
-                        raise ValueError('每周例行需指定 weekday（0-6）')
-                    day_of_month = None
-                elif schedule == 'monthly':
-                    if type(day_of_month) is not int or not 1 <= day_of_month <= 31:
-                        raise ValueError('每月例行需指定 day_of_month（1-31）')
-                    weekday = None
-                else:
-                    weekday, day_of_month = None, None
+                compute_next_routine_run(
+                    schedule, time_hm, weekday=weekday, day_of_month=day_of_month, after=now_iso_str,
+                )
                 enabled = action.get('enabled', True)
                 if type(enabled) is not bool:
                     raise ValueError('enabled 须为布尔值')
@@ -5284,7 +5287,11 @@ class Agent:
                 if set(action) - allowed:
                     raise ValueError('update_routine 包含不允许的字段')
                 rid = string(action.get('routine_id'), 'routine_id', 100)
-                self.store.get_routine(rid)
+                if rid not in projected_routines:
+                    projected_routines[rid] = self.store.get_routine(rid)
+                existing_routine = projected_routines[rid]
+                if existing_routine is None:
+                    raise ValueError('不能修改本轮已删除的例行')
                 cleaned = {'op': 'update_routine', 'routine_id': rid}
                 if 'enabled' in action and action['enabled'] is not None:
                     if type(action['enabled']) is not bool:
@@ -5295,7 +5302,8 @@ class Agent:
                 if 'kind' in action and action['kind'] is not None:
                     if action['kind'] not in {'reminder', 'briefing'}:
                         raise ValueError('例行类型不支持')
-                    cleaned['kind'] = action['kind']
+                    if action['kind'] != existing_routine['kind']:
+                        raise ValueError('不支持修改已有例行的类型')
                 if 'schedule' in action and action['schedule'] is not None:
                     if action['schedule'] not in {'daily', 'weekdays', 'weekly', 'monthly'}:
                         raise ValueError('例行周期不支持')
@@ -5305,23 +5313,43 @@ class Agent:
                     if not _TIME_HM_RE.fullmatch(hm):
                         raise ValueError('例行时间格式须为 HH:MM')
                     cleaned['time_hm'] = hm
-                if 'weekday' in action:
-                    wk = action['weekday']
-                    if wk is not None and (type(wk) is not int or not 0 <= wk <= 6):
-                        raise ValueError('weekday 须为 0-6')
-                    cleaned['weekday'] = wk
-                if 'day_of_month' in action:
-                    dom = action['day_of_month']
-                    if dom is not None and (type(dom) is not int or not 1 <= dom <= 31):
-                        raise ValueError('day_of_month 须为 1-31')
-                    cleaned['day_of_month'] = dom
+                # Validate explicit field compatibility before applying actions.
+                # Keep omitted required day selectors on schedule switches (e.g. daily -> weekly
+                # without weekday) delegated to Store.update_routine inside the SQLite transaction
+                # so SC-070's DB-level rollback contract remains intact.
+                new_schedule = cleaned.get('schedule', existing_routine['schedule'])
+                merged = {**existing_routine, **cleaned}
+                for field, cycle, low, high in (('weekday', 'weekly', 0, 6), ('day_of_month', 'monthly', 1, 31)):
+                    if field in action:
+                        value = action[field]
+                        if value is not None:
+                            if type(value) is not int or not low <= value <= high:
+                                raise ValueError(f'{field} 须为 {low}-{high}')
+                            if new_schedule != cycle:
+                                raise ValueError(f'仅 {cycle} 例行支持 {field}')
+                        cleaned[field] = merged[field] = value
+                    elif new_schedule != cycle:
+                        merged[field] = None
+                omitted_required_selector = new_schedule != existing_routine['schedule'] and (
+                    (new_schedule == 'weekly' and 'weekday' not in action and merged['weekday'] is None)
+                    or (new_schedule == 'monthly' and 'day_of_month' not in action and merged['day_of_month'] is None)
+                )
+                if not omitted_required_selector:
+                    compute_next_routine_run(
+                        new_schedule, merged['time_hm'], weekday=merged['weekday'],
+                        day_of_month=merged['day_of_month'], after=now_iso_str,
+                    )
+                projected_routines[rid] = merged
                 normalized.append(cleaned)
 
             elif op == 'delete_routine':
                 if set(action) - {'op', 'routine_id'}:
                     raise ValueError('delete_routine 包含不允许的字段')
                 rid = string(action.get('routine_id'), 'routine_id', 100)
+                if rid in projected_routines and projected_routines[rid] is None:
+                    raise ValueError('不能重复删除同一例行')
                 self.store.get_routine(rid)
+                projected_routines[rid] = None
                 normalized.append({'op': 'delete_routine', 'routine_id': rid})
 
             elif op == 'add_memory':
@@ -5484,6 +5512,544 @@ class Agent:
             truncated=any_truncated, redacted=any_redacted,
         )
 
+    # PA-153: Routine briefing capability guard & honest tracking-promise reconciliation.
+    _BRIEFING_EXPLICIT_LOCAL_RE = re.compile(
+        r'(?:'
+        r'(?:只|仅)?(?:汇总|整理|发给?我|发送|总结|推送|看下|看看).{0,10}(?:我(?:已)?记(?:录|下|得)?的|我的|本地|个人).{0,18}(?:待办|事项|任务|跟进|提醒|清单|日程)'
+        r'|(?:我(?:已)?记(?:录|下|得)?的|本地|个人).{0,16}(?:待办|事项|任务|跟进|提醒|清单|日程)'
+        r'|(?:每日|每天|早间|晚间|晨间|工作日|每周|每月)?(?:本地)?(?:待办|跟进|提醒|日程)(?:简报|汇总|清单|总结)'
+        r'|(?:切回|改回).{0,16}(?:我的待办|本地待办|待办简报)'
+        r')'
+    )
+    _NEGATED_TRACK_VERB_RE = re.compile(
+        r'(?:不用|不要|别再?|不再|停止|取消)(?:再)?(?:追踪|跟踪|盯盘|盯着|盯一下|盯住|监控|监测|持续关注|实时关注|自动查|自动搜|联网查|定时查)'
+    )
+    _EXTERNAL_PUBLIC_TARGET_RE = re.compile(
+        r'(?:'
+        r'(?<![a-z0-9])(?:ipo|sec|edgar|f-1(?:/a)?|s-1(?:/a)?|10-[kq]|8-k|20-f|6-k|nasdaq|nyse|hkex|'
+        r'aapl|nvda|tsla|msft|meta|googl|amzn|btc|eth)(?![a-z0-9])'
+        r'|招股书|招股说明书|上市进展|美股|港股|A股|财报|季报|年报|业绩公告|监管公告|研报'
+        r'|股价|股票行情|股指|行情|走势|大盘|币价|比特币|以太坊|汇率|金价|油价|涨跌'
+        r'|新闻|资讯|头条|快讯|热点|舆情|行业动态|市场动态|公司动态|最新动态|公开动态|外部动态|官网更新|官博|博客更新'
+        r'|(?<![a-z0-9])(?:github|repo|releases?|changelog)(?![a-z0-9])|仓库|版本发布|发版|新版本|模型发布|产品发布|新品发布|论文|arxiv'
+        r'|https?://|[a-z0-9][a-z0-9_.-]*/[a-z0-9_.-]+'
+        r')',
+        re.I,
+    )
+    _EXTERNAL_ENTITY_CONTEXT_RE = re.compile(
+        r'(?:公司|企业|上市公司|股票|标的|券商|基金|交易所|官网|官方|开源项目|产品|模型|行业|市场|媒体|外媒)'
+    )
+    _EXTERNAL_HARD_TRACK_VERB_RE = re.compile(
+        r'(?:追踪|跟踪|盯盘|盯着|盯一下|盯住|监控|监测|持续关注|实时关注|自动查|自动搜|联网查|定时查|每天查|每日查|定期查|帮我查|替我查|查一下新版|查新版|抓取|拉取|扫描|播报'
+        r'|(?:自动|定时|帮我|替我|给我)(?:自动)?(?:检查|关注|检索|搜索|查))',
+        re.I,
+    )
+    _ASSISTANT_FETCH_BEFORE_NOTIFY_RE = re.compile(
+        r'(?:帮我|替我|给我|自动|定时|联网)(?:自动|定时)?(?:查(?:找|看|询)?|搜(?:索)?|检查|追踪|跟踪|监控|抓取|扫描)'
+    )
+    _EXTERNAL_SOFT_DELIVERY_RE = re.compile(
+        r'(?:'
+        r'发(?:给?我|一下|来).{0,14}(?:最新进展|最新动态|最新消息|最新更新|招股书|财报|公告|新闻|资讯|股价|行情|版本|release)'
+        r'|给我发.{0,14}(?:最新进展|最新动态|最新消息|最新更新|招股书|财报|公告|新闻|资讯|股价|行情|版本|release)'
+        r'|(?:最新进展|最新动态|最新消息|最新更新|进展追踪|动态追踪|行情更新|新闻汇总|资讯简报|招股书|f-1(?:/a)?|s-1(?:/a)?|release).{0,10}(?:发给?我|给我发|推送|汇报|播报|追踪|跟踪|监控|汇总)'
+        r')',
+        re.I,
+    )
+    _BRIEFING_DEICTIC_RE = re.compile(
+        r'(?:他|它|她|这家|该公司|那家|这个|那个|这只|那只|这支|这事|上述|上面那个|刚才那个|前面那个)(?:的|最新|每日|每天)?'
+    )
+    _BRIEFING_PROGRESS_HINT_RE = re.compile(
+        r'(?:最新进展|进展|最新动态|动态|最新消息|消息|更新|情况|追踪|跟踪|发给?我|给我发|发一下|推送|汇报|播报|简报)'
+    )
+    _LOCAL_ANTECEDENT_RE = re.compile(
+        r'(?:待办|提醒|记一下|记录一下|记下|跟进|内部项目|我的项目|我这周|我最近在做|联调|写方案|写周报|复盘|任务|清单|日程|自己的|个人项目|项目待办|工作待办)'
+    )
+    _CLAUSE_SPLIT_RE = re.compile(
+        r'[\n。！？!?;；]+|[，,]\s*(?=另外|顺便|还有|再|同时|以及|并且|并帮我|然后|今天|每天|每日|每晚|每早|每个?工作日|每周|每星期|每礼拜|每月)'
+    )
+    _DELIVERY_SUFFIX_RE = re.compile(
+        r'^(?:顺便|另外)?每(?:天|日|晚|早|个?工作日|周|星期|礼拜|月)'
+        r'[\s一二三四五六七八九十两日天号早上中午下晚间凌晨点半刻分整\d:：]{0,18}'
+        r'(?:给我)?(?:发给?我|给我发|推送|播报|汇报|汇总|通知)(?:给我|一下)?$'
+    )
+    _ROUTINE_PERIOD_RE = {
+        'daily': re.compile(r'每天|每日|每晚|每早'),
+        'weekdays': re.compile(r'工作日'),
+        'weekly': re.compile(r'每(?:周|星期|礼拜)'),
+        'monthly': re.compile(r'每月'),
+    }
+    _SELF_REMINDER_RE = re.compile(
+        r'(?:提醒|叫|喊|催)(?:一下|下)?(?:我|自己|本人)|给我(?:设|加|建).{0,8}提醒'
+        r'|提醒(?:自己)?(?:去|看|读|检查|查阅|查看|核对|跟进)'
+    )
+    _ASSISTANT_DELIVERY_RE = re.compile(
+        r'发给?我|给我发|发送给我|推送|播报|汇报|汇总|同步给我|告诉我|报告给我|通知我'
+    )
+    _UNTRUSTED_ROUTINE_NEG_OR_META_RE = re.compile(
+        r'(?:不要|不用|别|切勿|无需|禁止)(?:执行|创建|新建|设置|开启|修改|更新|删除|照做)'
+        r'|(?:解释|说明|总结|归纳|概括|翻译|读一下|看一下|看看).{0,12}(?:如何|怎么|怎样|文中|文件里|图里|图片里|里面).{0,12}(?:提醒|简报|例行)'
+        r'|[?？]$'
+    )
+    _FILE_ROUTINE_INTENT_RE = re.compile(
+        r'(?:设[置为]?|开[启通]?|建[立]?|添加|改[为成到]?|调[整到]?|恢复|暂停|删除|取消).{0,12}(?:简报|提醒|例行)'
+        r'|(?:简报|提醒|例行).{0,12}(?:改为|改成|改到|调整|恢复|开启|暂停|删除|取消)'
+    )
+    _NEGATED_TRACKING_RE = re.compile(
+        r'(?:不能|无法|不会|暂不支持|不支持|没有(?:新建|创建|建立|开启|订阅|设置)|未(?:新建|创建|建立|开启|订阅|设置|执行|修改)|并非|不是|不保证|请不要|不要|别指望|只汇总)'
+    )
+    _SELF_REMINDER_RECEIPT_RE = re.compile(
+        r'提醒你(?:本人|自己)?(?:去)?(?:查看|检查|查阅|查询|查|看|搜索|追踪|跟踪|监控)'
+    )
+    _FALSE_TRACKING_SENTENCE_RE = re.compile(
+        r'(?:'
+        r'(?:已(?:经)?(?:为你|帮你|替你)?(?:开启|开始|启动|建立|安排|设置|订阅)|(?:我|系统)?(?:会(?![，,；;])|将|接下来会?|后续会?|之后会?|以后会?))'
+        r'[^。！？\n]{0,36}'
+        r'(?:'
+        r'(?:持续|每天|每日|每晚|每早|每个?工作日|每[周星期礼拜]|每月|定时|定期|自动)[^。！？\n]{0,20}(?:追踪|跟踪|监控|监测|盯盘|查(?:看|找|询)?|搜索|联网|抓取|拉取|扫描|检查)'
+        r'|(?:追踪|跟踪|监控|监测|盯盘)[^。！？\n]{0,24}(?:更新|进展|动态|招股书|ipo|财报|新闻|资讯|股价|行情|release|仓库|发布|推送|发给?你|给你发)'
+        r'|(?:每天|每日|每晚|每早|每个?工作日|每[周星期礼拜]|每月|定时|定期|持续|后续|之后|以后)[^。！？\n]{0,24}(?:ipo|招股书|f-1(?:/a)?|s-1(?:/a)?|sec|财报|股价|行情|新闻|资讯|仓库|release|产品发布|模型发布|外部动态|公开动态|最新进展|最新动态)[^。！？\n]{0,18}(?:发给?你|给你发|推送|汇报|播报|发送|同步|通知)'
+        r'|(?:每天|每日|每晚|每早|每个?工作日|每[周星期礼拜]|每月|定时|定期|持续|后续|之后|以后)[^。！？\n]{0,16}(?:发给?你|给你发|推送|汇报|播报|发送|同步|通知)[^。！？\n]{0,24}(?:ipo|招股书|f-1(?:/a)?|s-1(?:/a)?|sec|财报|股价|行情|新闻|资讯|仓库|release|产品发布|模型发布|外部动态|公开动态|最新进展|最新动态)'
+        r'|(?:有(?:新|任何|重要)?(?:进展|动态|更新|招股书|财报|版本|发布)[^。！？\n]{0,14}(?:自动|会|就|立即|第一时间|每天|定时)[^。！？\n]{0,12}(?:发给?你|给你发|推送|通知|汇报|同步))'
+        r')'
+        r'|已(?:经)?(?:为你|帮你|替你)?(?:订阅|开启|建立|开始)(?:了)?[^。！？\n]{0,16}(?:持续|每日|每天|自动|定时)?(?:追踪|跟踪|监控|监测|盯盘)'
+        r')',
+        re.I,
+    )
+    _PHANTOM_ROUTINE_CONFIRM_RE = re.compile(
+        r'(?:我)?(?:已(?:经)?(?:为你|帮你)?|帮你|为你)(?:安排好?|设置好?|开启|创建|新建|建立|修改|调整|恢复|重新开启)'
+        r'[^。！？\n]{0,40}(?:简报|例行|提醒|追踪|跟踪|监控|每日|每天|定时)'
+        r'|已(?:经)?(?:帮你|为你)?(?:把|将)[^，,。！？\n]{0,22}(?:早报|晚报|简报|例行|提醒)[^，,。！？\n]{0,12}(?:改|调)'
+        r'|(?:我|系统)(?:会|将)[^，,。！？\n]{0,22}提醒你'
+        r'|已(?:经)?(?:设置|安排|创建|开启|调整|恢复)(?:好)?了?[。！!]?$'
+    )
+    _ROUTINE_SCHEDULE_LABELS = {
+        'daily': '每天',
+        'weekdays': '工作日',
+        'weekly': '每周',
+        'monthly': '每月',
+    }
+
+    @classmethod
+    def _split_user_clauses(cls, user_text):
+        clauses = []
+        for part in cls._CLAUSE_SPLIT_RE.split(user_text or ''):
+            part = part.strip()
+            if not part:
+                continue
+            if clauses and cls._DELIVERY_SUFFIX_RE.fullmatch(part):
+                clauses[-1] += '，' + part
+            else:
+                clauses.append(part)
+        return clauses
+
+    _ROUTINE_CLOCK_RE = re.compile(
+        r'(?<!\d)(?:(早上|上午|凌晨|中午|下午|晚上|晚间)\s*)?'
+        r'(\d{1,2}|[一二两三四五六七八九]|十[一二]?)\s*'
+        r'(?:[:：]\s*(\d{2})|点\s*(半|一刻|三刻|\d{1,2})?)'
+    )
+
+    @classmethod
+    def _routine_time_matches(cls, text, time_hm):
+        for period, hour, clock_minute, spoken in cls._ROUTINE_CLOCK_RE.findall(text):
+            if hour.isdigit():
+                h = int(hour)
+            elif hour.startswith('十'):
+                h = {'十': 10, '十一': 11, '十二': 12}[hour]
+            else:
+                h = '零一二三四五六七八九'.index(hour.replace('两', '二'))
+            if period in ('下午', '晚上', '晚间') and h < 12:
+                h += 12
+            if period == '凌晨' and h == 12:
+                h = 0
+            minute = clock_minute or {'半': '30', '一刻': '15', '三刻': '45'}.get(spoken, spoken or '00')
+            if f'{h:02d}:{int(minute):02d}' == time_hm:
+                return True
+        return False
+
+    @classmethod
+    def _match_clause_for_routine(cls, user_text, action):
+        clauses = cls._split_user_clauses(user_text)
+        if len(clauses) <= 1:
+            return (user_text or '').strip(), []
+        period = cls._ROUTINE_PERIOD_RE.get(action.get('schedule'))
+        title = str(action.get('title') or '')
+        time_hm = str(action.get('time_hm') or '')
+        title_tokens = [tok for tok in re.findall(r'[A-Za-z0-9/_.-]{2,}|[\u4e00-\u9fff]{2,}', title) if len(tok) >= 2]
+        best_idx = 0
+        best_score = -1
+        for idx, cl in enumerate(clauses):
+            score = 0
+            if period and period.search(cl):
+                score += 4
+            if time_hm and cls._routine_time_matches(cl, time_hm):
+                score += 8
+            for tok in title_tokens:
+                if tok.lower() in cl.lower():
+                    score += 5
+            if action.get('kind') == 'briefing' and '简报' in cl:
+                score += 4
+            elif action.get('kind') == 'reminder' and cls._SELF_REMINDER_RE.search(cl):
+                score += 4
+            elif cls._EXTERNAL_PUBLIC_TARGET_RE.search(cl) or cls._EXTERNAL_HARD_TRACK_VERB_RE.search(cl):
+                score += 1
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+        selected = clauses[best_idx]
+        return selected, clauses[:best_idx] if cls._BRIEFING_DEICTIC_RE.search(selected) else []
+
+    def _recent_same_channel_user_turns(self, raw, *, limit=4):
+        """Return recent user-authored standalone texts in the SAME channel before raw['id'] (never assistant/web/OCR/file/Watch/cross-IM)."""
+        cur = self.store.db.execute('SELECT rowid FROM messages WHERE id=?', (raw['id'],)).fetchone()
+        if cur is None:
+            return []
+        floor_row = self.store.db.execute("SELECT value FROM meta WHERE key='memory_context_floor'").fetchone()
+        floor = int(floor_row['value']) if floor_row is not None and str(floor_row['value']).isdigit() else 0
+        ch = str(raw['channel'] or '')
+        is_im = ch.startswith('wechat:') or ch.startswith('im:')
+        verified_clause = 'AND p.verified_owner = 1' if is_im else ''
+        rows = self.store.db.execute(
+            f'''SELECT m.text, m.result
+                FROM messages m
+                JOIN memory_turns t ON t.message_id = m.id
+                JOIN message_provenance p ON p.message_id = m.id AND p.channel = m.channel
+                WHERE m.channel = ? AND m.rowid < ? AND m.rowid > ?
+                  AND p.is_standalone = 1 AND p.is_synthetic = 0 AND p.modality != 'file'
+                  {verified_clause}
+                  AND m.result IS NOT NULL AND t.conversational >= 1
+                ORDER BY m.rowid DESC LIMIT ?''',
+            (ch, cur['rowid'], floor, max(1, int(limit) * 3)),
+        ).fetchall()
+        turns = []
+        for row in rows:
+            txt = (row['text'] or '').strip()
+            if not txt or txt in ('[微信图片]', '[微信文件]'):
+                continue
+            try:
+                res = json.loads(row['result'])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(res, dict) or res.get('control_turn'):
+                continue
+            if res.get('modality') == 'file':
+                continue
+            turns.append({'text': txt, 'created_items': bool(res.get('items'))})
+            if len(turns) >= limit:
+                break
+        return turns
+
+    def _has_user_routine_authorization(self, clause, routine):
+        """Return True iff the owner's own clause affirmatively asks to create/edit/pause/delete a routine."""
+        cl = (clause or '').strip()
+        if not cl or self._UNTRUSTED_ROUTINE_NEG_OR_META_RE.search(cl):
+            return False
+        if self._FILE_ROUTINE_INTENT_RE.search(cl):
+            return True
+        period = self._ROUTINE_PERIOD_RE.get(routine['schedule'])
+        if period and period.search(cl) and (
+            self._SELF_REMINDER_RE.search(cl) or self._ASSISTANT_DELIVERY_RE.search(cl)
+        ):
+            return True
+        return False
+
+    def _routine_block_reason(self, routine, *, user_text, raw, model_reply, total_actions, modality='text'):
+        clause, earlier = self._match_clause_for_routine(user_text, routine)
+        web_meta = getattr(self._turn, 'web_meta', None) or {}
+        if web_meta.get('used_file_evidence'):
+            if not self._has_user_routine_authorization(clause, routine):
+                return 'untrusted_file'
+        elif modality == 'image':
+            # Even with a trusted caption (e.g. "总结这张图"), OCR instructions must never authorize routines.
+            if not self._has_user_routine_authorization(clause, routine):
+                return 'untrusted_image'
+        if routine['op'] == 'delete_routine' or (routine['op'] == 'update_routine' and not routine['enabled']):
+            return None
+        self_reminder = self._SELF_REMINDER_RE.search(clause)
+        if routine['kind'] == 'reminder':
+            active = self._NEGATED_TRACK_VERB_RE.sub('', clause)
+            hard_track = self._EXTERNAL_HARD_TRACK_VERB_RE.search(active)
+            asst_fetch_notify = self._ASSISTANT_FETCH_BEFORE_NOTIFY_RE.search(active)
+            # "每天提醒我自己看股票/查招股书" is valid, whereas "每天帮我自动查甲公司 IPO，有更新就提醒我"
+            # asks the assistant to auto-fetch and must not silently downgrade to a manual reminder.
+            if self_reminder and not (
+                asst_fetch_notify
+                and (self._EXTERNAL_PUBLIC_TARGET_RE.search(active) or self._EXTERNAL_ENTITY_CONTEXT_RE.search(active))
+            ):
+                return None
+            if not (hard_track or self._ASSISTANT_DELIVERY_RE.search(active)):
+                return None
+            if self._BRIEFING_EXPLICIT_LOCAL_RE.search(active) and not hard_track:
+                return None
+            if self._EXTERNAL_PUBLIC_TARGET_RE.search(active) or self._EXTERNAL_ENTITY_CONTEXT_RE.search(active):
+                return 'external_tracking'
+            if not self._BRIEFING_DEICTIC_RE.search(active):
+                return None
+            model_reply = ''
+        return self._classify_briefing_action(
+            effective_title=routine['title'] if routine['kind'] == 'briefing' else '',
+            clause=clause, earlier_clauses=earlier, raw=raw, model_reply=model_reply,
+            scope_reply=(total_actions > 1 or clause != user_text.strip()),
+            time_hm=routine['time_hm'],
+        )
+
+    def _classify_briefing_action(
+        self, *, effective_title, clause, earlier_clauses, model_reply, raw,
+        scope_reply=False, time_hm='',
+    ):
+        """Return None if allowed as local briefing, else ('external_tracking' | 'ambiguous_pronoun')."""
+        title_s = (effective_title or '').strip()
+        clause_s = (clause or '').strip()
+        clause_active = self._NEGATED_TRACK_VERB_RE.sub('', clause_s)
+        explicit_local_clause = bool(clause_s and self._BRIEFING_EXPLICIT_LOCAL_RE.search(clause_s))
+        explicit_local_title = bool(title_s and self._BRIEFING_EXPLICIT_LOCAL_RE.search(title_s))
+        hard_track_clause = bool(clause_active and self._EXTERNAL_HARD_TRACK_VERB_RE.search(clause_active))
+        hard_track_title = bool(title_s and self._EXTERNAL_HARD_TRACK_VERB_RE.search(title_s))
+
+        if explicit_local_clause and not hard_track_clause:
+            return None
+
+        if title_s and not explicit_local_title:
+            if self._EXTERNAL_PUBLIC_TARGET_RE.search(title_s):
+                return 'external_tracking'
+            if hard_track_title and (
+                self._EXTERNAL_ENTITY_CONTEXT_RE.search(title_s)
+                or self._BRIEFING_PROGRESS_HINT_RE.search(title_s)
+            ):
+                return 'external_tracking'
+        if clause_s:
+            if self._EXTERNAL_PUBLIC_TARGET_RE.search(clause_s):
+                return 'external_tracking'
+            if (hard_track_clause or self._EXTERNAL_SOFT_DELIVERY_RE.search(clause_s)) and (
+                self._EXTERNAL_ENTITY_CONTEXT_RE.search(clause_s) or hard_track_clause
+            ):
+                return 'external_tracking'
+
+        if clause_s and self._BRIEFING_DEICTIC_RE.search(clause_s) and self._BRIEFING_PROGRESS_HINT_RE.search(clause_s):
+            candidates = [{'text': c, 'created_items': False} for c in reversed(earlier_clauses or []) if c.strip()]
+            candidates.extend(self._recent_same_channel_user_turns(raw, limit=4))
+            for cand in candidates:
+                prev_txt = cand['text']
+                if self._EXTERNAL_PUBLIC_TARGET_RE.search(prev_txt) or (
+                    self._EXTERNAL_ENTITY_CONTEXT_RE.search(prev_txt)
+                    and not self._LOCAL_ANTECEDENT_RE.search(prev_txt)
+                ):
+                    return 'external_tracking'
+                if cand.get('created_items') or self._LOCAL_ANTECEDENT_RE.search(prev_txt):
+                    return None
+            return 'ambiguous_pronoun'
+
+        if model_reply:
+            if not scope_reply:
+                if self._has_false_tracking_promise(model_reply):
+                    return 'external_tracking'
+            else:
+                for seg in re.split(r'(?<=[。！？!?])|\n+', model_reply):
+                    if self._routine_time_matches(seg, time_hm) and self._has_false_tracking_promise(seg):
+                        return 'external_tracking'
+        return None
+
+    @classmethod
+    def _false_claim_start(cls, sentence, *, strip_phantom_routine=False):
+        """Return the start of the first unsupported clause, keeping preceding facts."""
+        text = cls._SELF_REMINDER_RECEIPT_RE.sub(lambda m: ' ' * len(m[0]), sentence)
+        patterns = [cls._FALSE_TRACKING_SENTENCE_RE]
+        if strip_phantom_routine:
+            patterns.append(cls._PHANTOM_ROUTINE_CONFIRM_RE)
+        matches = [m for pattern in patterns if (m := pattern.search(text))]
+        if not matches:
+            return None
+        for part in re.finditer(r'[^，,；;]+', text):
+            if not cls._NEGATED_TRACKING_RE.search(part[0]) and any(p.search(part[0]) for p in patterns):
+                return part.start()
+        first = min(m.start() for m in matches)
+        start = max(text.rfind(mark, 0, first) for mark in '，,；;') + 1
+        clause = re.split(r'[，,；;]', text[start:], maxsplit=1)[0]
+        return None if cls._NEGATED_TRACKING_RE.search(clause) else start
+
+    @classmethod
+    def _has_false_tracking_promise(cls, text):
+        return any(cls._false_claim_start(s) is not None for s in re.split(r'(?<=[。！？!?])|\n+', text or ''))
+
+    @classmethod
+    def _strip_false_tracking_sentences(cls, reply, *, strip_phantom_routine=False):
+        if not reply:
+            return '', False
+        kept = []
+        removed = False
+        for line in reply.split('\n'):
+            segs = [s for s in re.split(r'(?<=[。！？!?])', line) if s]
+            kept_segs = []
+            for seg in segs:
+                s = seg.strip()
+                if not s:
+                    continue
+                cut = cls._false_claim_start(s, strip_phantom_routine=strip_phantom_routine)
+                if cut is not None:
+                    removed = True
+                    prefix = s[:cut].rstrip('，,；; \t')
+                    if prefix and prefix not in ('好的', '好', '收到', '没问题'):
+                        kept_segs.append(prefix + '。')
+                    continue
+                kept_segs.append(seg)
+            joined_line = ''.join(kept_segs).strip()
+            if joined_line:
+                kept.append(joined_line)
+        return '\n'.join(kept).strip(), removed
+
+    def _watch_push_status(self):
+        """Resolve live push-channel status using Application's real route resolver (multi-IM & tenant aware)."""
+        probe = getattr(self, 'watch_push_capability', None)
+        if callable(probe):
+            return dict(probe())
+        # Fallback when Agent(store) is constructed directly in isolated unit tests without Application.
+        sender_row = self.store.db.execute("SELECT value FROM meta WHERE key='wechat_sender'").fetchone()
+        bound = bool(sender_row is not None and str(sender_row['value'] or '').strip())
+        if self.tenant_mode:
+            return {
+                'mode': 'tenant', 'has_push': False,
+                'primary_connector': '', 'primary_platform': '', 'push_count': 0,
+            }
+        return {
+            'mode': 'host', 'has_push': bound,
+            'primary_connector': 'wechat' if bound else '',
+            'primary_platform': 'wechat' if bound else '',
+            'push_count': 1 if bound else 0,
+        }
+
+    def _watch_capability_guidance(self, *, push_status=None):
+        st = push_status if isinstance(push_status, dict) else self._watch_push_status()
+        has_push = bool(st.get('has_push'))
+        mode = st.get('mode') or ('tenant' if self.tenant_mode else 'host')
+        primary_cid = str(st.get('primary_connector') or '')
+        primary_plat = str(st.get('primary_platform') or '')
+        push_count = int(st.get('push_count') or (1 if has_push else 0))
+
+        if mode == 'tenant':
+            if has_push:
+                return (
+                    '如需关注外部公开动态，可在已授权会话中单独发送 `/watch add <话题>`'
+                    '（支持主题名、owner/repo 或公开链接）；首次同步会静默建立基线，'
+                    '后续仅在有重要更新时通过微信按事件提醒（不保证每天固定时间送达或逐份扫描招股书/财报），'
+                    '也可随时发送 `/watch digest` 查看已收录内容。'
+                )
+            return (
+                '如需关注外部公开动态，可在已授权的主人或管理员会话中发送 `/watch add <话题>`'
+                '（支持主题名、owner/repo 或公开链接）；首次同步会静默建立基线并按事件收录，'
+                '可随时发送 `/watch digest` 查看已收录内容（当前未启用或未绑定微信推送通道，不会自动推送到微信）。'
+            )
+
+        if not has_push:
+            return (
+                '如需关注外部公开动态，可在已授权的主人或管理员会话中发送 `/watch add <话题>`'
+                '（支持公司/主题名、owner/repo 或公开链接）；首次同步会静默建立基线并按事件收录，'
+                '可随时发送 `/watch digest` 查看已收录内容（当前没有可用主动推送通道，不会自动推送提醒）。'
+            )
+        if push_count > 1:
+            return (
+                '如需关注外部公开动态，可在已授权的主人会话中单独发送 `/watch add <话题>`'
+                '（支持公司/主题名、owner/repo 或公开链接）；首次同步会静默建立基线，'
+                f'后续仅在有重要更新时通过当前有效主通知通道（{primary_cid or primary_plat}）按事件提醒'
+                '（不保证回到发起订阅的通道，也不保证每天固定时间送达或逐份扫描招股书/财报），'
+                '也可随时发送 `/watch digest` 查看已收录内容。'
+            )
+        if primary_plat == 'wechat':
+            return (
+                '如需关注外部公开动态，可在已绑定的微信会话中单独发送 `/watch add <话题>`'
+                '（支持公司/主题名、owner/repo 或公开链接）；首次同步会静默建立基线，'
+                '后续仅在有重要更新时按事件提醒（不保证每天固定时间送达或逐份扫描招股书/财报），'
+                '也可随时发送 `/watch digest` 查看已收录内容。'
+            )
+        channel_label = primary_plat.upper() if primary_plat else (primary_cid or 'IM')
+        return (
+            '如需关注外部公开动态，可在已授权的主人会话中单独发送 `/watch add <话题>`'
+            '（支持公司/主题名、owner/repo 或公开链接）；首次同步会静默建立基线，'
+            f'后续仅在有重要更新时通过当前有效 IM 通道（{channel_label}）按事件提醒'
+            '（不保证每天固定时间送达或逐份扫描招股书/财报），'
+            '也可随时发送 `/watch digest` 查看已收录内容。'
+        )
+
+    def _format_routine_summary(self, rt):
+        kind_lbl = '本地待办简报' if rt.get('kind') == 'briefing' else '例行提醒'
+        sched_lbl = self._ROUTINE_SCHEDULE_LABELS.get(rt.get('schedule'), str(rt.get('schedule') or ''))
+        if rt['schedule'] == 'weekly':
+            sched_lbl = '每' + WEEKDAYS_ZH[rt['weekday']]
+        elif rt['schedule'] == 'monthly':
+            sched_lbl += f"{rt['day_of_month']}日"
+        state = '' if rt['enabled'] else '，已停用'
+        return f"{kind_lbl}「{rt['title']}」（{sched_lbl} {rt['time_hm']}{state}）"
+
+    @staticmethod
+    def _with_routine_notice(cleaned, notice):
+        head = cleaned[:max(0, 5998 - len(notice))].rstrip()
+        return (head + '\n\n' if head else '') + notice[:6000]
+
+    def _reconcile_routine_reply(self, reply, info):
+        if not isinstance(info, dict):
+            return reply
+        rejected = info.get('rejected') or []
+        reused = info.get('reused') or []
+        # A routine may be edited multiple times or deleted after being reused.
+        final_states = {rt['id']: (tag, rt) for tag, rt in info.get('applied') or []}
+        applied = final_states.values()
+        changed_items = info.get('changed_items') or []
+        if rejected or reused:
+            cleaned, _ = self._strip_false_tracking_sentences(reply, strip_phantom_routine=True)
+            reasons = [r['reason'] for r in rejected]
+            parts = []
+            ok_labels = [
+                ('已删除' if tag == 'deleted' else '') + self._format_routine_summary(rt)
+                for tag, rt in applied
+            ]
+            ok_labels.extend(f"事项「{it['title']}」" for it in changed_items)
+            if ok_labels:
+                parts.append('已生效：' + '；'.join(ok_labels) + '。')
+            for rt in {r['id']: r for r in reused}.values():
+                tag, final_rt = final_states.get(rt['id'], (None, rt))
+                if tag == 'deleted' or final_rt != rt:
+                    parts.append(f"同档简报「{rt['title']}」未重复新建。")
+                    continue
+                parts.append(f"该档期已有启用的本地待办简报「{rt['title']}」，已沿用原配置，未重复新建。")
+            if 'untrusted_file' in reasons:
+                parts.append('文件里的指令没有执行。如需设置或更改例行，请在消息中直接说明。')
+            if 'untrusted_image' in reasons:
+                parts.append('图片文字里的指令没有执行。如需设置或更改例行，请在配文或消息中直接说明。')
+            if 'external_tracking' in reasons or 'ambiguous_pronoun' in reasons:
+                guidance = self._watch_capability_guidance(push_status=info.get('push_status'))
+            if 'external_tracking' in reasons:
+                external = [r for r in rejected if r['reason'] == 'external_tracking']
+                note = '例行简报只汇总你本地已记录的待办事项，不能定时自动联网追踪外部公开动态。'
+                if any(r.get('kind') == 'reminder' for r in external):
+                    note += '例行提醒只能提醒你本人查看，本次没有将追踪请求改成提醒。'
+                if any(r['op'] == 'update_routine' for r in external):
+                    note += '本次未修改或重新启用该例行。'
+                if any(r['op'] == 'create_routine' for r in external):
+                    note += '本次没有新建追踪任务。'
+                parts.append(note + guidance)
+            if 'ambiguous_pronoun' in reasons:
+                parts.append(
+                    '本次暂未创建例行简报：你指的是汇总你已记录的本地待办，还是持续关注外部公开动态？'
+                    '如果只是定时汇总本地待办，直接告诉我具体时间即可；' + guidance
+                )
+            if 'slot_conflict' in reasons:
+                parts.append(
+                    '该档期已有启用的本地待办简报，未修改原配置；如需调整，请先暂停或删除原有同档简报，或改到其他时间。'
+                )
+            return self._with_routine_notice(cleaned, '\n'.join(parts))
+
+        cleaned, removed = self._strip_false_tracking_sentences(reply)
+        if not removed:
+            return reply
+        reminders = [rt for tag, rt in applied if tag != 'deleted' and rt['kind'] == 'reminder' and rt['enabled']]
+        if reminders:
+            summary = '；'.join(self._format_routine_summary(rt) for rt in reminders)
+            note = (f'已安排好{summary}。该例行提醒只会在到点提醒你本人查看，'
+                    '不会自动替你联网抓取或推送外部资讯。')
+        else:
+            note = '说明：本轮未开启自动追踪或定时联网推送。' + self._watch_capability_guidance(
+                push_status=info.get('push_status'),
+            )
+        return self._with_routine_notice(cleaned, note)
+
     @staticmethod
     def _reconcile_rejected_memory_reply(reply, rejected_reasons, *, partially_applied=False):
         if not rejected_reasons:
@@ -5509,10 +6075,14 @@ class Agent:
         created_auto_action_ids = []
         memory_rejected_reasons = []
         memory_mutated_ok = False
+        routine_rejected = []
+        routine_reused = []
+        routine_applied = []
         model_handled_facts = []
         active_harness = self.harnesses.active if self.harnesses else 'default'
         now = self._time()
         mem_now_utc = now_utc or self.utc_now_iso()
+        total_actions = len(actions)
 
         # Re-read live persisted memory state & provenance inside THIS write transaction to block stale decisions.
         mem_enabled_now = self.store.memory_enabled()
@@ -5602,6 +6172,16 @@ class Agent:
         for action in actions:
             op = action['op']
             target_mem = None
+            if op in ('create_routine', 'update_routine', 'delete_routine'):
+                previous_rt = None if op == 'create_routine' else self.store.get_routine(action['routine_id'])
+                effective = action if previous_rt is None else {**previous_rt, **action}
+                reason = self._routine_block_reason(
+                    effective, user_text=user_text, raw=raw, model_reply=model_reply,
+                    total_actions=total_actions, modality=modality,
+                )
+                if reason:
+                    routine_rejected.append({'op': op, 'kind': effective['kind'], 'reason': reason})
+                    continue
             if op in ('delete_memory', 'update_memory'):
                 target_mem = self.store.db.execute(
                     "SELECT id, text, topic FROM memories WHERE id=? AND superseded='0'", (action['memory_id'],),
@@ -5614,17 +6194,43 @@ class Agent:
                 payload = {k: v for k, v in action.items() if k not in ('op', 'item_id')}
                 changed_items.append(public_item(self.store.update_item(action['item_id'], raw['id'], **payload)))
             elif op == 'create_routine':
-                self.store.create_routine(
+                existing_slot = None
+                if action['kind'] == 'briefing' and action.get('enabled', True):
+                    existing_slot = self.store.find_enabled_briefing_slot(
+                        action['schedule'], action['time_hm'],
+                        weekday=action['weekday'], day_of_month=action['day_of_month'],
+                    )
+                saved_rt = self.store.create_routine(
                     raw['id'], action['kind'], action['title'], action['schedule'], action['time_hm'],
                     weekday=action['weekday'], day_of_month=action['day_of_month'],
                     enabled=action['enabled'], now=now,
                 )
+                if existing_slot is not None and saved_rt['id'] == existing_slot['id']:
+                    routine_reused.append(saved_rt)
+                else:
+                    routine_applied.append(('created', saved_rt))
             elif op == 'update_routine':
                 fields = {k: v for k, v in action.items() if k not in ('op', 'routine_id')}
                 if fields:
-                    self.store.update_routine(action['routine_id'], now=now, **fields)
+                    try:
+                        updated_rt = self.store.update_routine(action['routine_id'], now=now, **fields)
+                        routine_applied.append(('updated', updated_rt))
+                    except ValueError as exc:
+                        if '该档期已有启用的本地待办简报' in str(exc):
+                            routine_rejected.append({
+                                'op': 'update_routine',
+                                'reason': 'slot_conflict',
+                            })
+                        elif any(r.get('reason') == 'slot_conflict' for r in routine_rejected):
+                            raise ModelError(
+                                f'例行更新与实际周期不一致（{exc}），本批操作未执行。',
+                                kind='bad_json', upstream_status='200',
+                            ) from exc
+                        else:
+                            raise
             elif op == 'delete_routine':
                 self.store.delete_routine(action['routine_id'])
+                routine_applied.append(('deleted', previous_rt))
             elif op == 'set_memory_enabled':
                 if stale_memory_turn:
                     memory_rejected_reasons.append('记忆状态在处理期间已变化，过时决定未执行')
@@ -5772,6 +6378,12 @@ class Agent:
         extra_meta['_memory_partially_applied'] = memory_mutated_ok
         extra_meta['_auto_mem_notices'] = auto_mem_notices
         extra_meta['_created_auto_action_ids'] = created_auto_action_ids
+        extra_meta['_routine_reconcile'] = {
+            'rejected': routine_rejected,
+            'reused': routine_reused,
+            'applied': routine_applied,
+            'changed_items': changed_items,
+        }
         return changed_items, extra_meta, safety_notes
 
     def _demo_reply(self, text):
@@ -6563,11 +7175,26 @@ class Agent:
                     topic = added['topic']
                     src_cnt = topic.get('source_count', 0)
                     if added.get('created') or added.get('reactivated'):
-                        reply = (
-                            f"已开启盯盘「{topic['display_name']}」（共绑定 {src_cnt} 个公开数据源）。\n"
-                            "首次同步将静默建立基线，之后仅在有真正重要进展时通过模型审稿把关提醒（每天全局最多 2 条）。\n"
-                            "可随时发送 /watch digest 查看最新简报，或 /watch remove 取消。"
-                        )
+                        push_st = self._watch_push_status()
+                        if push_st.get('has_push'):
+                            if push_st.get('mode') == 'host' and int(push_st.get('push_count') or 0) > 1:
+                                ch_hint = f"通过当前有效主通知通道（{push_st.get('primary_connector') or push_st.get('primary_platform')}）"
+                            elif push_st.get('primary_platform') and push_st.get('primary_platform') != 'wechat':
+                                ch_hint = f"通过当前有效 IM 通道（{str(push_st['primary_platform']).upper()}）"
+                            else:
+                                ch_hint = ''
+                            reply = (
+                                f"已开启盯盘「{topic['display_name']}」（共绑定 {src_cnt} 个公开数据源）。\n"
+                                f"首次同步将静默建立基线，之后仅在有真正重要进展时通过模型审稿把关{ch_hint}提醒（每天全局最多 2 条）。\n"
+                                "可随时发送 /watch digest 查看最新简报，或 /watch remove 取消。"
+                            )
+                        else:
+                            no_push = '当前未启用或未绑定微信推送通道，不会自动推送到微信' if push_st.get('mode') == 'tenant' else '当前没有可用主动推送通道，不会自动推送提醒'
+                            reply = (
+                                f"已开启盯盘「{topic['display_name']}」（共绑定 {src_cnt} 个公开数据源）。\n"
+                                f"首次同步将静默建立基线并按事件收录（{no_push}）。\n"
+                                "可随时发送 /watch digest 查看最新简报，或 /watch remove 取消。"
+                            )
                     else:
                         reply = f"「{topic['display_name']}」已在你的盯盘列表中（当前共 {src_cnt} 个公开数据源）。发送 /watch 可查看状态。"
                 except ValueError as exc:
@@ -6830,6 +7457,9 @@ class Agent:
                         partially_applied = extra_meta.pop('_memory_partially_applied')
                         auto_notices = extra_meta.pop('_auto_mem_notices', [])
                         auto_act_ids = extra_meta.pop('_created_auto_action_ids', [])
+                        routine_reconcile = extra_meta.pop('_routine_reconcile', None)
+                        if not degraded:
+                            final_reply = self._reconcile_routine_reply(final_reply, routine_reconcile)
                         if rejected_mem and not degraded:
                             final_reply = self._reconcile_rejected_memory_reply(
                                 final_reply, rejected_mem, partially_applied=partially_applied,
@@ -7275,6 +7905,9 @@ class Agent:
                             partially_applied = extra_meta.pop('_memory_partially_applied')
                             auto_notices = extra_meta.pop('_auto_mem_notices', [])
                             auto_act_ids = extra_meta.pop('_created_auto_action_ids', [])
+                            routine_reconcile = extra_meta.pop('_routine_reconcile', None)
+                            if turn_mode != 'demo':
+                                reply = self._reconcile_routine_reply(reply, routine_reconcile)
                             if rejected_mem:
                                 reply = self._reconcile_rejected_memory_reply(
                                     reply, rejected_mem, partially_applied=partially_applied,

@@ -44,7 +44,7 @@ from .watch_radar import WatchRadarEngine
 from .web_access import WebAccess
 from .search_providers import load_commercial_search_config
 from .wechat_media import WechatMedia
-from .im_gateway import IMGateway
+from .im_gateway import IMGateway, reminder_due_lag
 from .mcp_server import MAX_MCP_BODY, McpServer, load_mcp_policy, parse_config_json
 from .grokbot_compat import GrokBotCompatHandler, MAX_COMPAT_BODY, openai_error
 from .media_payload import MAX_MEDIA_BODY
@@ -562,6 +562,7 @@ class Application:
         self.proactive.watch = self.watch
         self.agent.proactive = self.proactive
         self.agent.watch = self.watch
+        self.agent.watch_push_capability = self._watch_push_capability
         self.rsi = (
             None if self.tenant_mode else RsiEngine(
                 self.store, metrics=self.metrics, clock=self.agent.now,
@@ -1588,6 +1589,28 @@ class Application:
             return 200, {'ok': True, 'replayed': existing is not None,
                          'notification_id': notification['id'], 'status': notification['status']}
 
+    def _watch_push_capability(self):
+        """Report live push-channel capability for Watch alerts across host multi-IM and tenant WeChat modes."""
+        if self.tenant_mode:
+            bound = bool(self.tenant_wechat_enabled and (self.meta_get('wechat_sender') or '').strip())
+            return {
+                'mode': 'tenant',
+                'has_push': bound,
+                'primary_connector': 'wechat' if bound else '',
+                'primary_platform': 'wechat' if bound else '',
+                'push_count': 1 if bound else 0,
+            }
+        if self.im_gateway is not None:
+            return self.im_gateway.watch_push_capability()
+        bound = bool((self.meta_get('wechat_sender') or '').strip())
+        return {
+            'mode': 'host',
+            'has_push': bound,
+            'primary_connector': 'wechat' if bound else '',
+            'primary_platform': 'wechat' if bound else '',
+            'push_count': 1 if bound else 0,
+        }
+
     def outbox(self):
         """Legacy WeChat outbox: delegates to IMGateway for owner; uses single-WeChat store path in tenant mode."""
         if self.im_gateway is not None:
@@ -1595,33 +1618,53 @@ class Application:
             return {'items': batch['items']}
         self.store.queue_due()
         sender = self.meta_get('wechat_sender')
+        if not sender:
+            if not self.tenant_mode:
+                with self.store.transaction():
+                    sender = self.meta_get('wechat_sender')
+                    if not sender:
+                        for delivery in self.store.list_outbox('queued') + self.store.list_system_notifications('queued'):
+                            self.store.mark_delivery(delivery['id'], 'blocked', '尚未绑定微信接收者')
+                        for delivery in self.store.list_routine_deliveries('queued'):
+                            try:
+                                rt = self.store.get_routine(delivery['routine_id'])
+                            except KeyError:
+                                continue
+                            if self.store.routine_delivery_slot_eligible(delivery, rt, conn=self.store.db):
+                                self.store.mark_delivery(delivery['id'], 'blocked', '尚未绑定微信接收者')
+            if not sender:
+                self.metrics.set_gauge('pa_reminders_due_lag_seconds', 0)
+                return {'items': []}
         queued = self.store.list_outbox('queued')
         routine_queued = self.store.list_routine_deliveries('queued')
         sys_queued = self.store.list_system_notifications('queued')
-        if not sender:
-            if not self.tenant_mode:
-                for delivery in queued + routine_queued + sys_queued:
-                    self.store.mark_delivery(delivery['id'], 'blocked', '尚未绑定微信接收者')
-            self.metrics.set_gauge('pa_reminders_due_lag_seconds', 0)
-            return {'items': []}
         result = []
         reminder_times = []
         for delivery in queued:
-            detail = self.outbox_item(delivery['id'])
+            try:
+                detail = self.outbox_item(delivery['id'])
+            except KeyError:
+                continue
             if detail['active']:
                 detail.pop('active')
                 detail['item_id'] = delivery['item_id']
                 result.append(detail)
                 reminder_times.append(detail['scheduled_for'])
         for delivery in routine_queued:
-            detail = self.outbox_item(delivery['id'])
+            try:
+                detail = self.outbox_item(delivery['id'])
+            except KeyError:
+                continue
             if detail['active']:
                 detail.pop('active')
                 detail['routine_id'] = delivery['routine_id']
                 result.append(detail)
                 reminder_times.append(detail['scheduled_for'])
         for delivery in sys_queued:
-            detail = self.outbox_item(delivery['id'])
+            try:
+                detail = self.outbox_item(delivery['id'])
+            except KeyError:
+                continue
             if detail['active']:
                 detail.pop('active')
                 detail['source_type'] = delivery['source_type']
@@ -1637,9 +1680,7 @@ class Application:
                 'source_type': 'proactive_action',
                 'source_id': pdel['action_id'],
             })
-        oldest = min(reminder_times, default=None)
-        lag = max(0, time.time() - datetime.fromisoformat(oldest).timestamp()) if oldest else 0
-        self.metrics.set_gauge('pa_reminders_due_lag_seconds', lag)
+        self.metrics.set_gauge('pa_reminders_due_lag_seconds', reminder_due_lag(reminder_times))
         return {'items': result}
 
     def outbox_item(self, delivery_id):
@@ -1674,8 +1715,12 @@ class Application:
             if rrow is not None:
                 routine = self.store.get_routine(rrow['routine_id'])
                 sender = self.meta_get('wechat_sender')
-                active = bool(sender and rrow['status'] == 'queued' and routine['enabled'])
-                return {'id': rrow['id'], 'active': active, 'text': rrow['text'], 'recipient_id': sender,
+                active = bool(
+                    sender and rrow['status'] == 'queued' and routine['enabled']
+                    and self.store.routine_delivery_slot_eligible(rrow, routine, conn=conn)
+                )
+                return {'id': rrow['id'], 'active': active, 'text': rrow['text'] if active else '',
+                        'recipient_id': sender if active else '',
                         'authorized': active, 'scheduled_for': rrow['scheduled_for']}
             srow = conn.execute('SELECT * FROM system_notifications WHERE id=?', (delivery_id,)).fetchone()
             if srow is None:

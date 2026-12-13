@@ -10,6 +10,25 @@ _PREFIX_RE = re.compile(r'^/(?:watch|盯盘)(?:\s+|[:：]\s*|$)(.*)$', re.IGNORE
 _NL_QUESTION_RE = re.compile(r'[?？]|(?:吗|么|呢|要不要|是不是|能不能|可不可以|是否)\s*[。！!]?$')
 _NL_NEGATION_RE = re.compile(r'不要盯|别盯|不用盯|不再盯|停止盯|取消盯|别再关注|不用关注')
 _NL_QUOTE_RE = re.compile(r'^(?:转发|引用|原文|朋友说|别人说|有人说|听说|如果|假设|比如|例如)')
+# Reject fixed-schedule delivery qualifiers so e.g. "帮我追踪某公司 IPO 每天九点发我"
+# does not swallow "每天九点发我" into a watch topic name; it falls through to honest capability feedback.
+_NL_PERIOD = (
+    r'(?:每天|每日|每晚|每早|(?:每个?)?工作日|每(?:周|星期|礼拜)[一二三四五六日天末]?'
+    r'|每月(?:\s*(?:\d{1,2}|[一二三四五六七八九十廿]{1,3})\s*[日号])?)'
+)
+_NL_CLOCK = (
+    r'(?:早上|上午|中午|下午|晚上|晚间|凌晨|早|晚)?\s*'
+    r'(?:\d{1,2}\s*[:：]\s*\d{2}|(?:\d{1,2}|[一二两三四五六七八九十]{1,3})\s*点(?:半|整|一刻|三刻|\d{1,2}分)?)'
+)
+_NL_DELIVERY = (
+    r'(?:发给?我|给我发|发一下|发来|发送|推送|播报|汇报|汇总|提醒|同步|通知'
+    r'|给我(?:一份|一条)?(?:简报|早报|晚报|日报|周报|月报))'
+)
+_NL_FIXED_SCHEDULE_RE = re.compile(
+    rf'{_NL_PERIOD}\s*{_NL_CLOCK}'
+    rf'|(?:{_NL_PERIOD}|{_NL_CLOCK}|定时|准点|固定时间).{{0,20}}?{_NL_DELIVERY}'
+    r'|(?:定时|准点|固定时间)\s*[。！!]?$'
+)
 
 _NL_REMOVE_RE = re.compile(
     r'^(?:请|帮我)?(?:别再?|不要|不用|停止|取消)(?:盯着?|关注|追踪)(?:一下|点)?\s*([^\n。！？!?，,]{1,80}?)(?:的?(?:最新动态|最新进展|动态|进展|更新|消息))?(?:\s*了)?[。！!]?$',
@@ -88,6 +107,8 @@ def parse_explicit_watch_request(text):
         return None
     m_add = _NL_ADD_RE.match(cleaned)
     if m_add:
+        if _NL_FIXED_SCHEDULE_RE.search(cleaned):
+            return None
         target = m_add.group(1).strip(' 「」《》"\'：:')
         if target and not re.search(r'一下我|自己|这件|这件事|它$', target):
             return ('add', target)

@@ -38,6 +38,29 @@ from .store_base import (
 )
 
 
+_BRIEFING_SLOT_META_PREFIX = 'briefing_slot:'
+
+
+def _canonical_routine_slot(scheduled_for):
+    try:
+        return iso(scheduled_for)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _routine_clock(time_hm):
+    # The existing HH:MM validator accepts Unicode decimal digits in the units positions.
+    if isinstance(time_hm, str) and not time_hm.isascii():
+        return re.sub(r'\d', lambda m: str(int(m[0])), time_hm)
+    return time_hm
+
+
+def _routine_slot_key(schedule, time_hm, weekday=None, day_of_month=None):
+    eff_weekday = weekday if schedule == 'weekly' else None
+    eff_dom = day_of_month if schedule == 'monthly' else None
+    return (schedule, _routine_clock(time_hm), eff_weekday, eff_dom)
+
+
 class ItemsRepository:
     def ingest(self, channel, message_id, text):
         channel = string(channel, 'channel', 160)
@@ -227,14 +250,77 @@ class ItemsRepository:
         with self.read_connection() as conn:
             return self._routine(conn.execute('SELECT * FROM routines WHERE id=?', (routine_id,)).fetchone())
 
+    def _find_matching_enabled_briefing(self, conn, schedule, time_hm, weekday=None, day_of_month=None, *, exclude_id=None):
+        slot = _routine_slot_key(schedule, time_hm, weekday, day_of_month)
+        rows = conn.execute(
+            """SELECT * FROM routines
+               WHERE kind='briefing' AND enabled=1 AND schedule=? AND (time_hm=? OR time_hm GLOB '*[^0-9:]*')
+                 AND weekday IS ? AND day_of_month IS ? AND id IS NOT ?
+               ORDER BY created_at, id""",
+            (*slot, exclude_id),
+        )
+        return next((self._routine(row) for row in rows if _routine_clock(row['time_hm']) == slot[1]), None)
+
+    def find_enabled_briefing_slot(self, schedule, time_hm, weekday=None, day_of_month=None, *, exclude_id=None):
+        with self.read_connection() as conn:
+            return self._find_matching_enabled_briefing(
+                conn, schedule, time_hm, weekday=weekday, day_of_month=day_of_month, exclude_id=exclude_id,
+            )
+
+    @staticmethod
+    def _routine_slot_occupied(conn, scheduled_for, *, exclude_id=None, reminder_id=None):
+        # Narrow the indexed ranges to the possible local dates. Use Store.iso for
+        # exact comparisons because SQLite datetime() misses offsets such as +0800.
+        slot = _canonical_routine_slot(scheduled_for)
+        if slot is None:
+            return True
+        params = {'slot': slot, 'prefix': _BRIEFING_SLOT_META_PREFIX, 'exclude': exclude_id, 'rid': reminder_id}
+        if reminder_id is None:
+            tombstones = conn.execute(
+                """SELECT substr(key, length(:prefix) + 1) FROM meta
+                   WHERE key >= :prefix || date(:slot, '-1 day') AND key < :prefix || date(:slot, '+2 days')""",
+                params,
+            )
+            if any(_canonical_routine_slot(row[0]) == slot for row in tombstones):
+                return True
+        source = "routine_id IN (SELECT id FROM routines WHERE kind='briefing')" if reminder_id is None else "routine_id=:rid"
+        candidates = conn.execute(
+            f"""SELECT scheduled_for FROM routine_deliveries
+                WHERE {source} AND id IS NOT :exclude AND scheduled_for >= date(:slot, '-1 day')
+                  AND scheduled_for < date(:slot, '+2 days')""",
+            params,
+        )
+        return any(_canonical_routine_slot(row[0]) == slot for row in candidates)
+
+    def routine_delivery_slot_eligible(self, delivery_row, routine, *, conn=None):
+        """Legacy duplicates fail closed. Never replace or renumber an in-flight ID."""
+        if routine['kind'] != 'briefing':
+            return True
+        if conn is None:
+            with self.read_connection() as read_conn:
+                return self.routine_delivery_slot_eligible(delivery_row, routine, conn=read_conn)
+        return not self._routine_slot_occupied(
+            conn, delivery_row['scheduled_for'], exclude_id=delivery_row['id'],
+        )
+
     def create_routine(self, source_message_id, kind, title, schedule, time_hm, weekday=None, day_of_month=None, enabled=True, now=None):
         if kind not in ROUTINE_KINDS:
             raise ValueError('例行类型仅支持 briefing 或 reminder')
         title = string(title, 'title', 160)
         enabled_flag = 1 if enabled else 0
-        next_run = compute_next_routine_run(schedule, time_hm, weekday=weekday, day_of_month=day_of_month, after=now) if enabled_flag else None
+        computed_next = compute_next_routine_run(
+            schedule, time_hm, weekday=weekday, day_of_month=day_of_month, after=now,
+        )
+        time_hm = _routine_clock(time_hm)
+        next_run = computed_next if enabled_flag else None
         with self.transaction():
             self._source(source_message_id)
+            if kind == 'briefing' and enabled_flag:
+                existing = self._find_matching_enabled_briefing(
+                    self.db, schedule, time_hm, weekday=weekday, day_of_month=day_of_month,
+                )
+                if existing is not None:
+                    return existing
             routine_id, when = 'rtn-' + uid(), now_iso()
             self.db.execute(
                 '''INSERT INTO routines(id,kind,title,schedule,weekday,day_of_month,time_hm,enabled,
@@ -261,8 +347,26 @@ class ItemsRepository:
             else:
                 new_dom = day_of_month
             new_enabled = old['enabled'] if enabled is UNSET else bool(enabled)
-            next_run = (compute_next_routine_run(new_schedule, new_time, weekday=new_weekday, day_of_month=new_dom, after=now)
-                        if new_enabled else None)
+            computed_next = compute_next_routine_run(
+                new_schedule, new_time, weekday=new_weekday, day_of_month=new_dom, after=now,
+            )
+            new_time = _routine_clock(new_time)
+            old_slot = _routine_slot_key(old['schedule'], old['time_hm'], old['weekday'], old.get('day_of_month'))
+            new_slot = _routine_slot_key(new_schedule, new_time, new_weekday, new_dom)
+            # An unchanged enabled slot introduces no new collision, even on a legacy duplicate.
+            if old['kind'] == 'briefing' and new_enabled and (not old['enabled'] or old_slot != new_slot):
+                conflict = self._find_matching_enabled_briefing(
+                    self.db, new_schedule, new_time, weekday=new_weekday, day_of_month=new_dom,
+                    exclude_id=routine_id,
+                )
+                if conflict is not None:
+                    raise ValueError('该档期已有启用的本地待办简报')
+            if not new_enabled:
+                next_run = None
+            elif old['enabled'] and old_slot == new_slot and old.get('next_run_at'):
+                next_run = old['next_run_at']
+            else:
+                next_run = computed_next
             self.db.execute(
                 'UPDATE routines SET title=?,schedule=?,weekday=?,day_of_month=?,time_hm=?,enabled=?,next_run_at=?,updated_at=? WHERE id=?',
                 (new_title, new_schedule, new_weekday, new_dom, new_time, 1 if new_enabled else 0, next_run, now_iso(), routine_id),
@@ -276,7 +380,19 @@ class ItemsRepository:
 
     def delete_routine(self, routine_id):
         with self.transaction():
-            self.get_routine(routine_id)
+            routine = self.get_routine(routine_id)
+            if routine['kind'] == 'briefing':
+                rows = self.db.execute(
+                    'SELECT DISTINCT scheduled_for FROM routine_deliveries WHERE routine_id=?',
+                    (routine_id,),
+                ).fetchall()
+                for row in rows:
+                    canon = _canonical_routine_slot(row['scheduled_for'])
+                    if canon:
+                        self.db.execute(
+                            'INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)',
+                            (_BRIEFING_SLOT_META_PREFIX + canon, '1'),
+                        )
             self.db.execute('DELETE FROM routines WHERE id=?', (routine_id,))
 
     def get_message(self, message_id):
@@ -499,29 +615,30 @@ class ItemsRepository:
                 self.db.execute('INSERT INTO outbox VALUES (?,?,?,?,?,?,?,?)',
                     (delivery_id, item['id'], item['next_followup'], message, 'queued', None, when, when))
                 self.db.execute('INSERT INTO delivery_events VALUES (?,?,?,?,?)', (uid(), delivery_id, 'queued', None, when))
-            due_routines = self.db.execute(
-                'SELECT * FROM routines WHERE enabled=1 AND next_run_at IS NOT NULL AND next_run_at<=? ORDER BY next_run_at',
+            candidates = self.db.execute(
+                '''SELECT * FROM routines
+                   WHERE enabled=1 AND next_run_at < date(?, '+2 days')''',
                 (when_iso,),
-            ).fetchall()
-            for row in due_routines:
+            )
+            due_routines = [
+                (slot, row) for row in candidates
+                if (slot := _canonical_routine_slot(row['next_run_at'])) and slot <= when_iso
+            ]
+            due_routines.sort(key=lambda entry: (entry[0], entry[1]['created_at'], entry[1]['id']))
+            for scheduled_for, row in due_routines:
                 routine = self._routine(row)
-                scheduled_for = routine['next_run_at']
-                next_after = max(scheduled_for, when_iso)
                 next_run = compute_next_routine_run(
                     routine['schedule'], routine['time_hm'], weekday=routine['weekday'],
-                    day_of_month=routine.get('day_of_month'), after=next_after,
+                    day_of_month=routine.get('day_of_month'), after=when_iso,
                 )
                 self.db.execute(
                     'UPDATE routines SET last_run_at=?,next_run_at=?,updated_at=? WHERE id=?',
                     (scheduled_for, next_run, now_iso(), routine['id']),
                 )
-                existing = self.db.execute(
-                    'SELECT 1 FROM routine_deliveries WHERE routine_id=? AND scheduled_for=?',
-                    (routine['id'], scheduled_for),
-                ).fetchone()
-                if existing:
+                is_briefing = routine['kind'] == 'briefing'
+                if self._routine_slot_occupied(self.db, scheduled_for, reminder_id=None if is_briefing else routine['id']):
                     continue
-                message = (self.briefing_text(when_iso) if routine['kind'] == 'briefing'
+                message = (self.briefing_text(when_iso) if is_briefing
                            else '例行提醒「%s」：到时间处理或跟进一下。' % routine['title'])
                 now_stamp = now_iso()
                 self.db.execute(

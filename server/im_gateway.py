@@ -15,6 +15,7 @@ import ssl
 import time
 import urllib.parse
 from datetime import datetime
+from itertools import islice
 
 from . import help_commands
 from .agent import _public_chat_result
@@ -180,12 +181,21 @@ def _can_receive_owner_push(connector):
             and 'push_outbox' in (connector.get('capabilities') or []))
 
 
+def reminder_due_lag(reminder_times):
+    # Legacy timestamps can use Z or a local UTC offset. Compare instants, not strings.
+    oldest = min((datetime.fromisoformat(t.replace('Z', '+00:00')).timestamp() for t in reminder_times), default=None)
+    return max(0, time.time() - oldest) if oldest is not None else 0
+
+
 class IMGateway:
     """Universal IM connector registry, inbound router, media/file adapter, and outbox router."""
 
     def __init__(self, app):
         self.app = app
         self.store = app.store
+        # Only the gateway's own synchronous Webhook sends can claim a routine.
+        # Revalidation and claim are serialized by the writer, never the network I/O.
+        self._routine_webhooks_inflight = set()
 
     def register_connector(self, payload):
         if not isinstance(payload, dict):
@@ -693,6 +703,20 @@ class IMGateway:
             return self._target_connector_for_proactive('proactive')
         return self._target_connector_for_delivery(channel)
 
+    def watch_push_capability(self):
+        """Describe real active push routing for Watch alerts (single source of truth with _proactive_route_resolver)."""
+        with self.store.read_connection():
+            rows = self.store.list_im_connectors()
+            push_targets = {c['connector_id']: c for c in rows if _can_receive_owner_push(c)}
+            target = push_targets.get(self.resolve_primary_connector(connectors=rows))
+            return {
+                'mode': 'host',
+                'has_push': target is not None,
+                'primary_connector': target['connector_id'] if target else '',
+                'primary_platform': target['platform'] if target else '',
+                'push_count': len(push_targets),
+            }
+
     def outbox(self, *, connector_id=None):
         """Return pending proactive/reminder/routine/MOA deliveries routed to a connector (or preview all)."""
         self.store.queue_due()
@@ -707,91 +731,52 @@ class IMGateway:
                 # Keep IM-sourced work queued while its connector is offline or has lost
                 # push capability. Dashboard reminders retain their visible no-sender state.
                 if not self.resolve_primary_connector():
-                    unsourced = [
-                        d for d in self.store.list_outbox('queued')
-                        if not connector_from_channel(self.store.get_item(d['item_id'], history=False)['source_channel'])
-                    ]
+                    unsourced = []
+                    for d in self.store.list_outbox('queued'):
+                        try:
+                            item = self.store.get_item(d['item_id'], history=False)
+                        except KeyError:
+                            continue
+                        if not connector_from_channel(item['source_channel']):
+                            unsourced.append(d)
+                    for d in self.store.list_routine_deliveries('queued'):
+                        if d['id'] in self._routine_webhooks_inflight:
+                            continue
+                        try:
+                            rt = self.store.get_routine(d['routine_id'])
+                        except KeyError:
+                            continue
+                        if not connector_from_channel(self._routine_source_channel(rt)):
+                            # Never prematurely block legacy duplicate briefing rows so real in-flight ACKs stay valid.
+                            if self.store.routine_delivery_slot_eligible(d, rt, conn=self.store.db):
+                                unsourced.append(d)
                     unsourced.extend(
-                        d for d in self.store.list_routine_deliveries('queued')
-                        if not connector_from_channel(self._routine_source_channel(self.store.get_routine(d['routine_id'])))
-                    )
-                    unsourced.extend(
-                        d for d in self.store.list_system_notifications('queued', limit=1000)
+                        d for d in self.store.iter_queued_system_notifications()
                         if d['source_type'] not in {'moa_job', 'download_job'} and not connector_from_channel(self._notification_source_channel(d))
                     )
                     for d in unsourced:
-                        self.store.mark_delivery(d['id'], 'blocked', '尚未绑定任何支持主动推送的 IM 连接器')
+                        try:
+                            self.store.mark_delivery(d['id'], 'blocked', '尚未绑定任何支持主动推送的 IM 连接器')
+                        except KeyError:
+                            continue
             self.app.metrics.set_gauge('pa_reminders_due_lag_seconds', 0)
             return {'items': [], 'connector_id': filter_cid or ''}
 
-        result = []
-        reminder_times = []
+        # A concurrent ACK, deletion or route change may invalidate a row after listing.
+        # Use the same WAL revalidation and masking as the single-item endpoint.
+        def active_details(rows):
+            for delivery in rows:
+                try:
+                    detail, _ = self._delivery_for_connector(delivery['id'], filter_cid)
+                except KeyError:
+                    continue
+                if detail.pop('active'):
+                    yield detail
 
-        for delivery in self.store.list_outbox('queued'):
-            item = self.store.get_item(delivery['item_id'])
-            if item['status'] not in {'open', 'waiting'} or item['next_followup'] != delivery['scheduled_for']:
-                continue
-            target = self._target_connector_for_reminder(item)
-            if target is None:
-                continue
-            if filter_cid and target['connector_id'] != filter_cid:
-                continue
-            result.append({
-                'id': delivery['id'],
-                'kind': 'reminder',
-                'connector_id': target['connector_id'],
-                'platform': target['platform'],
-                'recipient_id': target['bound_sender_id'],
-                'text': delivery['text'],
-                'authorized': True,
-                'scheduled_for': delivery['scheduled_for'],
-                'item_id': delivery['item_id'],
-            })
-            reminder_times.append(delivery['scheduled_for'])
-
-        for delivery in self.store.list_routine_deliveries('queued'):
-            routine = self.store.get_routine(delivery['routine_id'])
-            if not routine['enabled']:
-                continue
-            target = self._target_connector_for_routine(routine)
-            if target is None:
-                continue
-            if filter_cid and target['connector_id'] != filter_cid:
-                continue
-            result.append({
-                'id': delivery['id'],
-                'kind': 'routine',
-                'connector_id': target['connector_id'],
-                'platform': target['platform'],
-                'recipient_id': target['bound_sender_id'],
-                'text': delivery['text'],
-                'authorized': True,
-                'scheduled_for': delivery['scheduled_for'],
-                'routine_id': delivery['routine_id'],
-            })
-            reminder_times.append(delivery['scheduled_for'])
-
-        batch_limit = len(result) + 1000
-        for delivery in self.store.iter_queued_system_notifications():
-            target = self._target_connector_for_system_notification(delivery)
-            if target is None:
-                continue
-            if filter_cid and target['connector_id'] != filter_cid:
-                continue
-            result.append({
-                'id': delivery['id'],
-                'kind': 'notification',
-                'connector_id': target['connector_id'],
-                'platform': target['platform'],
-                'recipient_id': target['bound_sender_id'],
-                'text': delivery['text'],
-                'authorized': True,
-                'scheduled_for': delivery['scheduled_for'],
-                'source_type': delivery['source_type'],
-                'source_id': delivery['source_id'],
-            })
-            if len(result) >= batch_limit:
-                break
+        result = list(active_details(self.store.list_outbox('queued')))
+        result.extend(active_details(self.store.list_routine_deliveries('queued')))
+        reminder_times = [d['scheduled_for'] for d in result]
+        result.extend(islice(active_details(self.store.iter_queued_system_notifications()), 1000))
 
         # Proactive Engine & Watch Radar L2 deliveries:
         # - With connector_id: reserve eligible rows for this connector (non-starving across foreign rows).
@@ -824,9 +809,7 @@ class IMGateway:
                 entry['preview'] = True
             result.append(entry)
 
-        oldest = min(reminder_times, default=None)
-        lag = max(0, time.time() - datetime.fromisoformat(oldest).timestamp()) if oldest else 0
-        self.app.metrics.set_gauge('pa_reminders_due_lag_seconds', lag)
+        self.app.metrics.set_gauge('pa_reminders_due_lag_seconds', reminder_due_lag(reminder_times))
         return {'items': result, 'connector_id': filter_cid or ''}
 
     def outbox_item(self, delivery_id, *, connector_id=None):
@@ -889,11 +872,16 @@ class IMGateway:
 
     def _delivery_for_connector(self, delivery_id, connector_id):
         """Return the masked public detail and, for the matching connector, the stored state (pure WAL read)."""
+        detail, stored_state, _ = self._delivery_for_connector_state(delivery_id, connector_id)
+        return detail, stored_state
+
+    def _delivery_for_connector_state(self, delivery_id, connector_id):
+        """Return (detail, stored_state_if_matched, ack_eligible) from one consistent WAL read snapshot."""
         filter_cid = validate_connector_id(connector_id) if connector_id else None
         with self.store.read_connection() as conn:
             row = conn.execute('SELECT * FROM outbox WHERE id=?', (delivery_id,)).fetchone()
             if row is not None:
-                item = self.store.get_item(row['item_id'])
+                item = self.store.get_item(row['item_id'], history=False)
                 target = self._target_connector_for_reminder(item)
                 matched = target is not None and (not filter_cid or target['connector_id'] == filter_cid)
                 active = bool(
@@ -908,13 +896,21 @@ class IMGateway:
                     'recipient_id': target['bound_sender_id'] if (active and target) else '',
                     'text': row['text'] if active else '',
                     'scheduled_for': row['scheduled_for'], 'item_id': row['item_id'],
-                }, row['status'] if matched else None
+                }, (row['status'] if matched else None), active
             rrow = conn.execute('SELECT * FROM routine_deliveries WHERE id=?', (delivery_id,)).fetchone()
             if rrow is not None:
                 routine = self.store.get_routine(rrow['routine_id'])
                 target = self._target_connector_for_routine(routine)
                 matched = target is not None and (not filter_cid or target['connector_id'] == filter_cid)
-                active = bool(matched and rrow['status'] == 'queued' and routine['enabled'])
+                slot_eligible = self.store.routine_delivery_slot_eligible(rrow, routine, conn=conn)
+                available = (matched and rrow['status'] == 'queued' and routine['enabled']
+                             and delivery_id not in self._routine_webhooks_inflight)
+                active = bool(available and slot_eligible)
+                # Keep real in-flight ACKs reconcilable for legacy duplicate briefing rows on the matching connector,
+                # while keeping wrong connectors, paused routines, and stale items strictly denied.
+                legacy_ack_ok = bool(
+                    available and routine['kind'] == 'briefing' and not slot_eligible
+                )
                 return {
                     'id': rrow['id'], 'kind': 'routine', 'active': active, 'authorized': active,
                     'connector_id': target['connector_id'] if (active and target) else '',
@@ -922,7 +918,7 @@ class IMGateway:
                     'recipient_id': target['bound_sender_id'] if (active and target) else '',
                     'text': rrow['text'] if active else '',
                     'scheduled_for': rrow['scheduled_for'], 'routine_id': rrow['routine_id'],
-                }, rrow['status'] if matched else None
+                }, (rrow['status'] if matched else None), (active or legacy_ack_ok)
             srow = conn.execute('SELECT * FROM system_notifications WHERE id=?', (delivery_id,)).fetchone()
             if srow is None:
                 raise KeyError('发送记录不存在')
@@ -937,7 +933,7 @@ class IMGateway:
                 'text': srow['text'] if active else '',
                 'scheduled_for': srow['scheduled_for'],
                 'source_type': srow['source_type'], 'source_id': srow['source_id'],
-            }, srow['status'] if matched else None
+            }, (srow['status'] if matched else None), active
 
     def ack_outbox(self, delivery_id, payload):
         if not isinstance(payload, dict) or set(payload) - {'state', 'error', 'connector_id', 'attempt_id'}:
@@ -983,11 +979,13 @@ class IMGateway:
             return {'ok': True, 'delivery_id': delivery_id}
 
         with self.store.transaction():
+            if delivery_id in self._routine_webhooks_inflight:
+                raise PermissionError('该例行正由 Webhook 投递')
             if cid is not None:
-                detail, stored_state = self._delivery_for_connector(delivery_id, cid)
+                _, stored_state, ack_eligible = self._delivery_for_connector_state(delivery_id, cid)
                 if stored_state is None:
                     raise PermissionError(f'连接器 {cid} 无权确认发送记录 {delivery_id}')
-                if stored_state == 'queued' and not detail['active'] and stored_state != state:
+                if stored_state == 'queued' and not ack_eligible and stored_state != state:
                     raise PermissionError(f'连接器 {cid} 无权确认发送记录 {delivery_id}')
             self.store.mark_delivery(delivery_id, state, payload.get('error'))
         return {'ok': True, 'delivery_id': delivery_id}
@@ -1038,55 +1036,78 @@ class IMGateway:
                 latest = self.store.get_im_connector(cid, required=False)
                 if not latest or latest['webhook_url'] != url or latest['webhook_secret'] != secret:
                     continue
-                if target_error is not None:
-                    if not item['id'].startswith('proact-') and self.outbox_item(item['id'], connector_id=cid)['active']:
-                        self.ack_outbox(item['id'], {'state': 'failed', 'error': target_error, 'connector_id': cid})
-                    failed += 1
+                try:
+                    if target_error is not None:
+                        if not item['id'].startswith('proact-') and self.outbox_item(item['id'], connector_id=cid)['active']:
+                            self.ack_outbox(item['id'], {'state': 'failed', 'error': target_error, 'connector_id': cid})
+                        failed += 1
+                        continue
+                    check = self.outbox_item(item['id'], connector_id=cid)
+                except KeyError:
                     continue
-                check = self.outbox_item(item['id'], connector_id=cid)
-            if not check.get('active'):
-                continue
-            attempt_id = check.get('attempt_id') or None
-            body_obj = {
-                'id': check['id'],
-                'kind': check.get('kind') or item.get('kind') or 'notification',
-                'connector_id': check['connector_id'],
-                'platform': check['platform'],
-                'recipient_id': check['recipient_id'],
-                'text': check['text'],
-                'authorized': True,
-                'scheduled_for': check.get('scheduled_for') or item.get('scheduled_for') or '',
-            }
-            for opt_key in ('item_id', 'routine_id', 'source_type', 'source_id', 'action_id', 'proactive_kind', 'attempt_id'):
-                if check.get(opt_key):
-                    body_obj[opt_key] = check[opt_key]
-            raw = json.dumps(body_obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-            headers = {
-                'Content-Type': 'application/json; charset=utf-8',
-                'User-Agent': 'OpenPersonalAgent-IMGateway/1.1',
-            }
-            if secret:
-                sig = hmac.new(secret.encode('utf-8'), raw, hashlib.sha256).hexdigest()
-                headers['X-OPA-Signature'] = 'sha256=' + sig
-            ack_base = {'connector_id': cid}
-            if attempt_id:
-                ack_base['attempt_id'] = attempt_id
+                if not check['active']:
+                    continue
+                is_routine = check['kind'] == 'routine'
+                if is_routine:
+                    self._routine_webhooks_inflight.add(check['id'])
             try:
-                status = self._post_webhook_pinned(target_info, raw, headers, timeout=timeout)
-                if 200 <= status < 300:
-                    self.ack_outbox(item['id'], {**ack_base, 'state': 'sent'})
-                    pushed += 1
-                elif 300 <= status < 500:
-                    err = f'Webhook 拒绝重定向（HTTP {status}）' if status < 400 else f'Webhook 拒绝投递（HTTP {status}）'
-                    self.ack_outbox(item['id'], {**ack_base, 'state': 'failed', 'error': err})
-                    failed += 1
+                state, error = self._send_authorized_webhook(check, target_info, secret, timeout)
+                if is_routine:
+                    # This is the result of our own authorized POST, even if the primary
+                    # changed in flight. Never overwrite a concurrent pause or deletion.
+                    with self.store.transaction():
+                        pending = self.store.db.execute(
+                            "SELECT 1 FROM routine_deliveries WHERE id=? AND routine_id=? AND status='queued'",
+                            (check['id'], check['routine_id']),
+                        ).fetchone()
+                        if pending:
+                            self.store.mark_delivery(check['id'], state, error)
                 else:
-                    self.ack_outbox(item['id'], {**ack_base, 'state': 'uncertain', 'error': f'Webhook 服务端错误（HTTP {status}）'})
+                    ack = {'connector_id': cid, 'state': state, 'error': error}
+                    if check.get('attempt_id'):
+                        ack['attempt_id'] = check['attempt_id']
+                    self.ack_outbox(check['id'], ack)
+                if state == 'sent':
+                    pushed += 1
+                else:
                     failed += 1
-            except (http.client.HTTPException, OSError, TimeoutError, ssl.SSLError) as exc:
-                self.ack_outbox(item['id'], {**ack_base, 'state': 'uncertain', 'error': f'Webhook 推送异常：{str(exc)[:180]}'})
-                failed += 1
+            finally:
+                if is_routine:
+                    self._routine_webhooks_inflight.discard(check['id'])
         return {'pushed': pushed, 'failed': failed}
+
+    def _send_authorized_webhook(self, check, target_info, secret, timeout):
+        body_obj = {
+            'id': check['id'],
+            'kind': check['kind'],
+            'connector_id': check['connector_id'],
+            'platform': check['platform'],
+            'recipient_id': check['recipient_id'],
+            'text': check['text'],
+            'authorized': True,
+            'scheduled_for': check['scheduled_for'],
+        }
+        for opt_key in ('item_id', 'routine_id', 'source_type', 'source_id', 'action_id', 'proactive_kind', 'attempt_id'):
+            if check.get(opt_key):
+                body_obj[opt_key] = check[opt_key]
+        raw = json.dumps(body_obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        headers = {
+            'Content-Type': 'application/json; charset=utf-8',
+            'User-Agent': 'OpenPersonalAgent-IMGateway/1.1',
+        }
+        if secret:
+            sig = hmac.new(secret.encode('utf-8'), raw, hashlib.sha256).hexdigest()
+            headers['X-OPA-Signature'] = 'sha256=' + sig
+        try:
+            status = self._post_webhook_pinned(target_info, raw, headers, timeout=timeout)
+        except (http.client.HTTPException, OSError, TimeoutError, ssl.SSLError) as exc:
+            return 'uncertain', f'Webhook 推送异常：{str(exc)[:180]}'
+        if 200 <= status < 300:
+            return 'sent', None
+        if 300 <= status < 500:
+            reason = '拒绝重定向' if status < 400 else '拒绝投递'
+            return 'failed', f'Webhook {reason}（HTTP {status}）'
+        return 'uncertain', f'Webhook 服务端错误（HTTP {status}）'
 
     @staticmethod
     def schema():
