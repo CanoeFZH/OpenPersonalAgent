@@ -35,6 +35,7 @@ from .store_base import (
     strings,
     uid,
 )
+from .wechat_format import safe_text_prefix
 
 
 class JobsRepository:
@@ -782,19 +783,40 @@ class JobsRepository:
     def _moa_job_row(self, row, *, include_claim_token=False):
         if row is None:
             return None
+        from . import moa_commands as _moa_cmd
         doc = dict(row)
+        doc['engine'] = doc.get('engine') or 'antigravity'
         try:
             parsed = json.loads(doc.pop('delegated_agents_json') or '[]')
-            doc['delegated_agents'] = parsed if isinstance(parsed, list) else []
+            doc['delegated_agents'] = (
+                _moa_cmd.sanitize_delegated_agents(parsed, engine=doc['engine'])
+                if isinstance(parsed, list) else []
+            )
         except ValueError:
             doc['delegated_agents'] = []
         doc['cancel_requested'] = bool(doc.get('cancel_requested'))
-        doc['engine'] = doc.get('engine') or 'antigravity'
         if include_claim_token:
             doc['claim_token'] = doc.get('claim_token') or ''
         else:
             doc.pop('claim_token', None)
         return doc
+
+    def _suppress_queued_moa_progress_in_tx(self, job_id, *, when, keys=None):
+        """Atomically suppress still-queued intermediate progress notifications for one MOA job."""
+        target_keys = tuple(keys) if keys is not None else (
+            f'moa_progress:{job_id}:delegating',
+            f'moa_progress:{job_id}:synthesizing',
+        )
+        if not target_keys:
+            return
+        placeholders = ','.join('?' for _ in target_keys)
+        self.db.execute(
+            f"""UPDATE system_notifications
+                SET status='blocked', error='moa_progress_superseded', updated_at=?
+                WHERE source_type='moa_job' AND source_id=? AND status='queued'
+                  AND dedupe_key IN ({placeholders})""",
+            (when, job_id, *target_keys),
+        )
 
     def create_moa_job(self, message_id, channel, request_text, *, trigger_source='command',
                        mode='subagents', engine='antigravity', fast_reply=''):
@@ -869,15 +891,19 @@ class JobsRepository:
                        delegated_agents=UNSET, final_reply=UNSET, duration_seconds=UNSET,
                        error=UNSET, notify_text=None, notify_key=None, record_history=False,
                        claim_token=None, caller_role='admin'):
+        from . import moa_commands as _moa_cmd
         allowed_statuses = {'queued', 'running', 'done', 'failed', 'cancelled'}
         terminal_statuses = {'done', 'failed', 'cancelled'}
+        stage_ranks = {'queued': 0, 'preparing': 1, 'delegating': 2, 'synthesizing': 3}
         key = string(job_id, 'job_id', 40).upper()
+        if caller_role != 'runner' and isinstance(notify_key, str) and notify_key.strip().startswith('moa_progress:'):
+            raise ValueError('保留的 MOA 进度通知键不可手工指定')
         with self.transaction():
             row = self.db.execute('SELECT * FROM moa_jobs WHERE id=?', (key,)).fetchone()
             if row is None:
                 raise KeyError(f'多代理任务 {key} 不存在')
-            # Single-terminal-state & claim-token guard: once terminal or superseded by recover/cancel,
-            # stale late worker writes NEVER overwrite status or emit duplicate notifications/history.
+            # Single-terminal-state & strict claim-token fencing: once terminal or superseded by
+            # recover/cancel, stale late writes NEVER overwrite status or emit duplicate notifications.
             if row['status'] in terminal_statuses:
                 if caller_role == 'runner':
                     raise PermissionError('多代理任务已结束或租约已失效')
@@ -886,72 +912,115 @@ class JobsRepository:
             if caller_role == 'runner':
                 if row['status'] != 'running' or not cur_tok or not claim_token or str(claim_token).strip() != cur_tok:
                     raise PermissionError('多代理任务租约无效或已过期')
-                if status is not UNSET and status not in {'running', 'done', 'failed', 'cancelled'}:
+                if status is not UNSET and status not in ('running', 'done', 'failed', 'cancelled'):
                     raise PermissionError('runner 令牌无权设置该 MOA 状态')
             elif row['status'] == 'running' and cur_tok:
                 if not claim_token or str(claim_token).strip() != cur_tok:
                     return self._moa_job_row(row)
 
+            when = now_iso()
             eff_status = status
             eff_stage = stage
+            eff_fast_reply = fast_reply
+            eff_delegated_agents = delegated_agents
+            eff_final_reply = final_reply
+            eff_duration = duration_seconds
             eff_error = error
             eff_notify = notify_text
             eff_notify_key = notify_key
             eff_record_history = record_history
-            if row['cancel_requested'] and eff_status in ('done', 'failed'):
-                # Runner must explicitly acknowledge cancellation before releasing its claim.
-                return self._moa_job_row(row)
+
+            if row['cancel_requested']:
+                if eff_status in ('done', 'failed', 'cancelled'):
+                    eff_status = 'cancelled'
+                    eff_stage = 'cancelled'
+                    eff_error = '用户已取消任务'
+                    eff_delegated_agents = UNSET
+                    eff_fast_reply = UNSET
+                    eff_final_reply = ''
+                    eff_duration = None
+                    eff_notify = f'已停止并取消多代理任务 {key}。'
+                    eff_notify_key = f'moa_terminal:{key}'
+                    eff_record_history = False
+                else:
+                    # Late non-terminal progress updates while cancelling must never regress stage
+                    # or re-emit intermediate notifications.
+                    self._suppress_queued_moa_progress_in_tx(key, when=when)
+                    return self._moa_job_row(row)
             elif caller_role == 'runner':
                 # Server derives MOA notification text, dedupe key, and history policy from accepted transitions.
                 eff_notify = None
                 eff_notify_key = f'moa_terminal:{key}'
                 eff_record_history = (eff_status == 'done')
 
+            if eff_status is not UNSET and (not isinstance(eff_status, str) or eff_status not in allowed_statuses):
+                raise ValueError('无效的 MOA 任务状态')
+            if eff_status in terminal_statuses:
+                eff_stage = eff_status
+                if eff_status == 'cancelled':
+                    eff_final_reply, eff_duration = '', None
+                elif eff_status == 'failed':
+                    eff_final_reply = ''
+                elif eff_status == 'done':
+                    eff_final_reply = string(eff_final_reply, 'final_reply', 12000)
+            else:
+                if eff_final_reply is not UNSET:
+                    raise ValueError('执行中不能预写 MOA 终稿')
+                if row['status'] == 'running' and eff_status == 'queued':
+                    raise ValueError('执行中的 MOA 任务不能重新排队')
+                if eff_stage is not UNSET:
+                    eff_stage = string(eff_stage, 'stage', 80)
+                    if eff_stage not in stage_ranks:
+                        raise ValueError('无效的 MOA 进度阶段')
+                    if stage_ranks[eff_stage] < stage_ranks.get(row['stage'], 0):
+                        # Discard the whole stale snapshot, including its agent statuses.
+                        return self._moa_job_row(row)
+
             updates = []
             params = []
-            when = now_iso()
             if eff_status is not UNSET:
-                if eff_status not in allowed_statuses:
-                    raise ValueError('无效的 MOA 任务状态')
                 updates.append('status=?')
                 params.append(eff_status)
                 if eff_status in terminal_statuses:
                     updates.append('finished_at=?')
                     params.append(when)
                     updates.append("claim_token=''")
-                    if eff_notify and not eff_notify_key:
-                        eff_notify_key = f'moa_terminal:{key}'
-                    elif eff_notify:
+                    if eff_notify:
                         eff_notify_key = f'moa_terminal:{key}'
             for col, val, maxlen in (
                 ('stage', eff_stage, 80),
-                ('fast_reply', fast_reply, 1000),
-                ('final_reply', final_reply, 12000),
+                ('fast_reply', eff_fast_reply, 1000),
+                ('final_reply', eff_final_reply, 12000),
                 ('error', eff_error, 2000),
             ):
                 if val is not UNSET:
                     updates.append(f'{col}=?')
                     params.append(clean_optional_string(val, col, maxlen))
-            if duration_seconds is not UNSET:
-                if duration_seconds is not None:
-                    if isinstance(duration_seconds, bool) or not isinstance(duration_seconds, (int, float)) or duration_seconds < 0:
+            if eff_duration is not UNSET:
+                if eff_duration is not None:
+                    if (isinstance(eff_duration, bool) or not isinstance(eff_duration, (int, float))
+                            or not 0 <= eff_duration < float('inf')):
                         raise ValueError('duration_seconds 必须为非负数字')
                     updates.append('duration_seconds=?')
-                    params.append(round(float(duration_seconds), 2))
+                    params.append(round(float(eff_duration), 2))
                 else:
                     updates.append('duration_seconds=?')
                     params.append(None)
-            if delegated_agents is not UNSET:
-                if not isinstance(delegated_agents, list) or len(delegated_agents) > 20:
+            if eff_delegated_agents is not UNSET:
+                if not isinstance(eff_delegated_agents, list) or len(eff_delegated_agents) > 20:
                     raise ValueError('delegated_agents 必须是最多 20 项的列表')
-                cleaned_agents = []
-                for item in delegated_agents:
-                    if isinstance(item, dict):
-                        cleaned_agents.append({
-                            'role': str(item.get('role') or '')[:80],
-                            'type_name': str(item.get('type_name') or '')[:40],
-                            'status': str(item.get('status') or '')[:24],
-                        })
+                cleaned_agents = _moa_cmd.sanitize_delegated_agents(
+                    eff_delegated_agents, engine=row['engine'] or 'antigravity',
+                )
+                if eff_status not in terminal_statuses and eff_stage in (UNSET, row['stage']):
+                    # The runner publishes ordered snapshots. A delayed prefix of the same
+                    # roster must neither remove later experts nor reopen settled slots.
+                    previous = self._moa_job_row(row)['delegated_agents']
+                    if all(old['role'] == new['role'] for old, new in zip(previous, cleaned_agents)):
+                        for old, new in zip(previous, cleaned_agents):
+                            if old['status'] in terminal_statuses and new['status'] not in terminal_statuses:
+                                new['status'] = old['status']
+                        cleaned_agents.extend(previous[len(cleaned_agents):])
                 updates.append('delegated_agents_json=?')
                 params.append(json.dumps(cleaned_agents, ensure_ascii=False))
             updates.append('updated_at=?')
@@ -959,51 +1028,84 @@ class JobsRepository:
             params.append(key)
             self.db.execute(f"UPDATE moa_jobs SET {', '.join(updates)} WHERE id=?", params)
             updated_row = self.db.execute('SELECT * FROM moa_jobs WHERE id=?', (key,)).fetchone()
-            if caller_role == 'runner' and eff_status in terminal_statuses:
-                from . import moa_commands as _moa_cmd
-                if eff_status == 'done' and updated_row['final_reply']:
-                    upd_doc = self._moa_job_row(updated_row)
-                    eff_notify = _moa_cmd.format_final_notification(
-                        upd_doc,
-                        updated_row['final_reply'],
-                        delegated_agents=upd_doc.get('delegated_agents') or [],
-                        duration_seconds=updated_row['duration_seconds'],
+            final_status = updated_row['status']
+            upd_doc = self._moa_job_row(updated_row)
+
+            if final_status in terminal_statuses:
+                # Atomically supersede any still-queued intermediate progress rows before enqueueing terminal notice.
+                self._suppress_queued_moa_progress_in_tx(key, when=when)
+                if caller_role == 'runner':
+                    if final_status == 'done' and updated_row['final_reply']:
+                        eff_notify = _moa_cmd.format_final_notification(
+                            upd_doc,
+                            updated_row['final_reply'],
+                            delegated_agents=upd_doc.get('delegated_agents') or [],
+                            duration_seconds=updated_row['duration_seconds'],
+                        )
+                    elif final_status == 'cancelled':
+                        eff_notify = f'已停止并取消多代理任务 {key}。'
+                    elif final_status == 'failed':
+                        err_clean = (updated_row['error'] or '执行失败')[:320]
+                        eff_notify = f'❌ 多代理任务 {key} 未完成：\n{err_clean}\n你可以稍后重新发送 /moa 需求，或直接普通对话提问。'
+                if eff_notify:
+                    self.enqueue_system_notification(
+                        'moa_job', key, eff_notify, dedupe_key=eff_notify_key or f'moa_terminal:{key}',
                     )
-                elif eff_status == 'cancelled':
-                    eff_notify = f'已停止并取消多代理任务 {key}。'
-                elif eff_status == 'failed':
-                    err_clean = (updated_row['error'] or '执行失败')[:320]
-                    eff_notify = f'❌ 多代理任务 {key} 未完成：\n{err_clean}\n你可以稍后重新发送 /moa 需求，或直接普通对话提问。'
-            if eff_notify:
-                self.enqueue_system_notification('moa_job', key, eff_notify, dedupe_key=eff_notify_key)
-            if (eff_record_history and updated_row['status'] == 'done'
-                    and updated_row['final_reply'] and updated_row['channel']):
-                ext_id = f'moa-result:{key}'
-                exists = self.db.execute(
-                    'SELECT id FROM messages WHERE channel=? AND external_id=?',
-                    (updated_row['channel'], ext_id),
-                ).fetchone()
-                if exists is None:
-                    hist_mid = uid()
-                    hist_text = f"[MOA {key}] {updated_row['request_text'][:260]}"
-                    hist_result = {
-                        'reply': updated_row['final_reply'][:5800],
-                        'mode': 'model',
-                        'items': [],
-                        'replayed': False,
-                        'modality': 'text',
-                    }
-                    self.db.execute(
-                        'INSERT INTO messages VALUES (?,?,?,?,?,?)',
-                        (hist_mid, updated_row['channel'], ext_id, hist_text, when, json.dumps(hist_result, ensure_ascii=False)),
-                    )
-                    self.db.execute('INSERT OR REPLACE INTO memory_turns VALUES (?,?)', (hist_mid, 1))
-                    self.record_message_provenance(
-                        hist_mid, updated_row['channel'],
-                        verified_owner=False, modality='text', is_standalone=False,
-                        is_synthetic=True, memory_eligible=False, created_at=when,
-                    )
-            return self._moa_job_row(updated_row)
+                if (eff_record_history and final_status == 'done'
+                        and updated_row['final_reply'] and updated_row['channel']):
+                    ext_id = f'moa-result:{key}'
+                    exists = self.db.execute(
+                        'SELECT id FROM messages WHERE channel=? AND external_id=?',
+                        (updated_row['channel'], ext_id),
+                    ).fetchone()
+                    if exists is None:
+                        hist_mid = uid()
+                        hist_text = f"[MOA {key}] {updated_row['request_text'][:260]}"
+                        hist_result = {
+                            'reply': safe_text_prefix(updated_row['final_reply'], 5800),
+                            'mode': 'model',
+                            'items': [],
+                            'replayed': False,
+                            'modality': 'text',
+                        }
+                        self.db.execute(
+                            'INSERT INTO messages VALUES (?,?,?,?,?,?)',
+                            (hist_mid, updated_row['channel'], ext_id, hist_text, when, json.dumps(hist_result, ensure_ascii=False)),
+                        )
+                        self.db.execute('INSERT OR REPLACE INTO memory_turns VALUES (?,?)', (hist_mid, 1))
+                        self.record_message_provenance(
+                            hist_mid, updated_row['channel'],
+                            verified_owner=False, modality='text', is_standalone=False,
+                            is_synthetic=True, memory_eligible=False, created_at=when,
+                        )
+            elif final_status == 'running' and not updated_row['cancel_requested']:
+                # Monotonic progress notification FSM (max 2 milestones: P1 delegating, P2 synthesizing).
+                p1_key = f'moa_progress:{key}:delegating'
+                p2_key = f'moa_progress:{key}:synthesizing'
+                prog_rows = self.db.execute(
+                    """SELECT dedupe_key, status FROM system_notifications
+                       WHERE source_type='moa_job' AND source_id=? AND dedupe_key IN (?, ?)""",
+                    (key, p1_key, p2_key),
+                ).fetchall()
+                existing_prog = {r['dedupe_key']: r['status'] for r in prog_rows}
+                cur_stage = (updated_row['stage'] or '').strip()
+                valid_agents = upd_doc.get('delegated_agents') or []
+                if cur_stage == 'synthesizing':
+                    if p2_key not in existing_prog:
+                        self._suppress_queued_moa_progress_in_tx(key, when=when, keys=(p1_key,))
+                        p2_text = _moa_cmd.format_progress_notification(
+                            upd_doc, 'synthesizing', delegated_agents=valid_agents,
+                        )
+                        if p2_text:
+                            self.enqueue_system_notification('moa_job', key, p2_text, dedupe_key=p2_key)
+                elif cur_stage == 'delegating' and valid_agents:
+                    if p1_key not in existing_prog and p2_key not in existing_prog:
+                        p1_text = _moa_cmd.format_progress_notification(
+                            upd_doc, 'delegating', delegated_agents=valid_agents,
+                        )
+                        if p1_text:
+                            self.enqueue_system_notification('moa_job', key, p1_text, dedupe_key=p1_key)
+            return upd_doc
 
     def request_cancel_moa_job(self, job_id):
         key = string(job_id, 'job_id', 40).upper()
@@ -1017,14 +1119,17 @@ class JobsRepository:
             if cur in ('done', 'failed'):
                 raise ValueError(f'多代理任务 {key} 已结束（{cur}），无需取消。')
             when = now_iso()
+            self._suppress_queued_moa_progress_in_tx(key, when=when)
             if cur == 'running':
                 self.db.execute(
-                    "UPDATE moa_jobs SET cancel_requested=1, stage='cancelling', updated_at=? WHERE id=?",
+                    "UPDATE moa_jobs SET cancel_requested=1, stage='cancelling', final_reply='', "
+                    "duration_seconds=NULL, updated_at=? WHERE id=?",
                     (when, key),
                 )
                 return self._moa_job_row(self.db.execute('SELECT * FROM moa_jobs WHERE id=?', (key,)).fetchone()), 'cancelling'
             self.db.execute(
-                "UPDATE moa_jobs SET status='cancelled', stage='cancelled', cancel_requested=1, claim_token='', finished_at=?, updated_at=? WHERE id=?",
+                "UPDATE moa_jobs SET status='cancelled', stage='cancelled', cancel_requested=1, claim_token='', "
+                "final_reply='', duration_seconds=NULL, finished_at=?, updated_at=? WHERE id=?",
                 (when, when, key),
             )
             return self._moa_job_row(self.db.execute('SELECT * FROM moa_jobs WHERE id=?', (key,)).fetchone()), 'cancelled'
@@ -1056,6 +1161,7 @@ class JobsRepository:
                     except (ValueError, TypeError):
                         pass
                 job_id = row['id']
+                self._suppress_queued_moa_progress_in_tx(job_id, when=when)
                 if row['cancel_requested']:
                     status, stage = 'cancelled', 'cancelled'
                     detail = '用户已取消任务'
@@ -1068,7 +1174,8 @@ class JobsRepository:
                         detail = f'{detail}（中断前阶段：{prev_stage}）'
                     notice = f'⚠️ 多代理任务 {job_id} 因后台服务重启中断，已标记为失败。如需继续请重新发送 /moa 任务。'
                 self.db.execute(
-                    "UPDATE moa_jobs SET status=?, stage=?, claim_token='', error=?, finished_at=?, updated_at=? WHERE id=?",
+                    "UPDATE moa_jobs SET status=?, stage=?, claim_token='', final_reply='', "
+                    "duration_seconds=NULL, error=?, finished_at=?, updated_at=? WHERE id=?",
                     (status, stage, detail[:2000], when, when, job_id),
                 )
                 self.enqueue_system_notification(

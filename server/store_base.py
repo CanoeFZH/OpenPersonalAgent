@@ -606,7 +606,7 @@ class StoreBase:
     def list_channel_objects(self, channel, before_message_id, *, kind=None, limit=20):
         """Return registered objects in the same channel after memory_context_floor and strictly before before_message_id."""
         with self.read_connection() as conn:
-            cur = conn.execute('SELECT rowid FROM messages WHERE id=?', (before_message_id,)).fetchone()
+            cur = conn.execute('SELECT rowid FROM messages WHERE id=? AND channel=?', (before_message_id, channel)).fetchone()
             if cur is None:
                 return []
             floor_row = conn.execute("SELECT CAST(value AS INTEGER) AS v FROM meta WHERE key='memory_context_floor'").fetchone()
@@ -620,7 +620,7 @@ class StoreBase:
             rows = conn.execute(
                 f'''SELECT co.*, m.rowid AS msg_rowid, m.created_at AS msg_created_at
                     FROM channel_objects co
-                    JOIN messages m ON (co.message_id = m.id OR (co.message_id IS NULL AND m.channel = co.channel AND m.external_id = co.parent_message_id))
+                    JOIN messages m ON m.channel = co.channel AND (co.message_id = m.id OR (co.message_id IS NULL AND m.external_id = co.parent_message_id))
                     WHERE co.channel = ? AND m.rowid > ? AND m.rowid < ?{kind_sql}
                     ORDER BY m.rowid DESC, co.seq DESC
                     LIMIT ?''',

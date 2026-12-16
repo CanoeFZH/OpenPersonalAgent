@@ -54,6 +54,7 @@ try:
         read_sse_stream,
     )
     from server.telemetry import MetricsRegistry, parse_retry_after, sanitize_label
+    from server.wechat_format import format_wechat_text
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from server.help_commands import is_recovery_help_command, normalize_chat_text
@@ -66,6 +67,7 @@ except ImportError:
         read_sse_stream,
     )
     from server.telemetry import MetricsRegistry, parse_retry_after, sanitize_label
+    from server.wechat_format import format_wechat_text
 
 API_ORIGIN = "https://ilinkai.weixin.qq.com"
 # Protocol generation from Tencent's package.json; suffix identifies this independent client.
@@ -1182,8 +1184,9 @@ class Bridge:
             self.metrics.inc("pa_bridge_ops_total", {"stage": "wx_send", "result": "blocked"})
             self._refresh_metrics_gauges()
             return
-        text = record.get("reply", "")
-        if not isinstance(text, str) or not text.strip():
+        raw_text = record.get("reply", "")
+        text = format_wechat_text(raw_text) if isinstance(raw_text, str) else ""
+        if not text.strip():
             record.update(status="blocked", reason="没有可发送的文字")
             self.save()
             self.metrics.inc("pa_bridge_ops_total", {"stage": "wx_send", "result": "blocked"})
@@ -1357,7 +1360,9 @@ class Bridge:
             wait_clause = f"已转入后台断点续传，最长等待 {ddl_minutes} 分钟，完成后自动{action_text}并通知你；期间可继续正常聊天。"
         else:
             wait_clause = f"已转入后台断点续传，完成后自动{action_text}并通知你；期间可继续正常聊天。"
-        text = f"{label}拉取较慢，当前受阻于{origin_text}{detail}。{wait_clause}"
+        text = format_wechat_text(f"{label}拉取较慢，当前受阻于{origin_text}{detail}。{wait_clause}")
+        if not text.strip():
+            return False
         client_id = "pa-prog-" + uuid.uuid4().hex
         notice = {
             "client_id": client_id,

@@ -1,6 +1,7 @@
 """Stdlib-only Telegram Bot API long-polling connector built on /api/v1/im/*."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import urllib.error
@@ -208,8 +209,23 @@ class TelegramConnector(IMConnector):
                 fallback_name, raw_bytes = self.bot.download_file(str(doc['file_id']))
                 filename = str(doc.get('file_name') or fallback_name)
                 mime = str(doc.get('mime_type') or 'application/octet-stream')
+                if direct_msg:
+                    file_req_id = 'im-file-' + hashlib.sha256(f'{message_id}/0'.encode('utf-8')).hexdigest()
+                    b_ctx = {
+                        'sender_id': chat_id,
+                        'parent_message_id': message_id,
+                        'seq': 0,
+                    }
+                else:
+                    file_req_id = f'doc-{mid}'
+                    b_ctx = None
                 res = self.client.upload_file(
-                    self.connector_id, f'doc-{mid}', filename, raw_bytes, content_type=mime
+                    self.connector_id,
+                    file_req_id,
+                    filename,
+                    raw_bytes,
+                    content_type=mime,
+                    bridge_context=b_ctx,
                 )
                 entry = res.get('entry') or {}
                 fb = entry.get('extraction_feedback') or '已保存到资料收件箱。'

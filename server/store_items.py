@@ -220,18 +220,27 @@ class ItemsRepository:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def recent_sent_reminder(self, within_seconds=1800, now=None):
+    def recent_sent_reminder(self, within_seconds=1800, now=None, *, channel=None):
         ref = now if now is not None else datetime.now(timezone.utc)
         if isinstance(ref, str):
             ref = datetime.fromisoformat(ref.replace('Z', '+00:00'))
         cutoff = (ref.astimezone(timezone.utc) - timedelta(seconds=within_seconds)).isoformat(timespec='seconds')
         with self.read_connection() as conn:
-            row = conn.execute('''SELECT i.*, m.text AS original_text, m.channel AS source_channel
-                FROM outbox o
-                JOIN items i ON i.id=o.item_id
-                JOIN messages m ON m.id=i.source_message_id
-                WHERE o.status='sent' AND o.updated_at>=? AND i.status IN ('open','waiting')
-                ORDER BY o.updated_at DESC, o.rowid DESC LIMIT 1''', (cutoff,)).fetchone()
+            if channel:
+                row = conn.execute('''SELECT i.*, m.text AS original_text, m.channel AS source_channel
+                    FROM outbox o
+                    JOIN items i ON i.id=o.item_id
+                    JOIN messages m ON m.id=i.source_message_id
+                    WHERE o.status='sent' AND o.updated_at>=? AND i.status IN ('open','waiting')
+                      AND m.channel=?
+                    ORDER BY o.updated_at DESC, o.rowid DESC LIMIT 1''', (cutoff, str(channel))).fetchone()
+            else:
+                row = conn.execute('''SELECT i.*, m.text AS original_text, m.channel AS source_channel
+                    FROM outbox o
+                    JOIN items i ON i.id=o.item_id
+                    JOIN messages m ON m.id=i.source_message_id
+                    WHERE o.status='sent' AND o.updated_at>=? AND i.status IN ('open','waiting')
+                    ORDER BY o.updated_at DESC, o.rowid DESC LIMIT 1''', (cutoff,)).fetchone()
             return self._item(row) if row else None
 
     def _routine(self, row):
@@ -763,6 +772,18 @@ class ItemsRepository:
                 raise KeyError('发送记录不存在')
             if srow['status'] != 'queued':
                 if srow['status'] == status:
+                    return dict(srow)
+                # Narrow idempotent ACK exception for in-flight MOA progress notifications superseded
+                # atomically by a newer stage or terminal state (preserves blocked/moa_progress_superseded).
+                if (
+                    srow['status'] == 'blocked'
+                    and srow['error'] == 'moa_progress_superseded'
+                    and srow['source_type'] == 'moa_job'
+                    and srow['dedupe_key'] in (
+                        f"moa_progress:{srow['source_id']}:delegating",
+                        f"moa_progress:{srow['source_id']}:synthesizing",
+                    )
+                ):
                     return dict(srow)
                 raise ValueError('仅待发送记录可以标记发送结果')
             self.db.execute(

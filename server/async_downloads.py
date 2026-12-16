@@ -31,6 +31,7 @@ from . import memory as personal_memory
 from . import pdf_worker as pdf_worker_mod
 from . import web_access
 from .store_base import current_now_iso, uid
+from .wechat_format import safe_text_prefix
 
 DOWNLOAD_JOBS_SCHEMA_VERSION = '1'
 DEFAULT_DDL_SECONDS = 1200  # 20 minutes
@@ -291,16 +292,16 @@ def build_fallback_summary(imported: dict, *, parse_error_code: str = '') -> str
         return '下载已完成并保存原文件，但本地 PDF 解析超时（下载服务侧）。可在资料收件箱重试或稍后按需读取。'
     if status != 'ready':
         msg = str(entry.get('parse_message') or '未能提取可读正文，原文件已完整保留。').strip()
-        return msg[:600]
+        return safe_text_prefix(msg, 600)
     if isinstance(pdf_meta, dict) and pdf_pages:
         sampled, cov, _ = inbox_mod.sample_pdf_pages_for_budget(pdf_meta, pdf_pages, 1200)
-        snippet = ' '.join(sampled.split())[:700]
+        snippet = safe_text_prefix(' '.join(sampled.split()), 700)
         parts = [f'覆盖说明：{cov}。']
         if snippet:
             parts.append(f'正文摘录：{snippet}' + ('…' if len(sampled) > 700 else ''))
         return '\n'.join(parts)
     raw_txt = str(entry.get('extracted_text') or '').strip()
-    snippet = ' '.join(raw_txt.split())[:700]
+    snippet = safe_text_prefix(' '.join(raw_txt.split()), 700)
     if snippet:
         return f'正文摘录：{snippet}' + ('…' if len(raw_txt) > 700 else '')
     return '文件已保存并完成提取。'
@@ -326,7 +327,7 @@ def format_enqueued_reply(jobs, *, has_other_sources: bool = False) -> str:
             lines.append(
                 f'【后台异步下载已排队 · {jid}{state_note}】「{label}」因「{cause}」，'
                 f'已转入后台流式下载（支持 HTTP Range 断点续传，最长 {ddl_str}），完成后将自动推送结果。'
-                f'可发 `/downloads status {jid}` 查看进度。'
+                f'可发 /downloads status {jid} 查看进度。'
             )
         return '\n'.join(lines)
 
@@ -345,9 +346,9 @@ def format_enqueued_reply(jobs, *, has_other_sources: bool = False) -> str:
         return (
             f'本轮同步读取「{label}」{size_note}未完成。\n'
             f'· 原因归因：{cause}\n'
-            f'· 处理方式：{dedup_note}任务编号 **{jid}**，支持 HTTP Range 断点续传，最长重试/下载窗口 {ddl_str}。\n'
+            f'· 处理方式：{dedup_note}任务编号 {jid}，支持 HTTP Range 断点续传，最长重试/下载窗口 {ddl_str}。\n'
             f'· 后续动作：下载并解析完成后会自动保存到资料收件箱并把摘要/结果发给你；'
-            f'也可随时发 `/downloads` 查看进度，或 `/downloads cancel {jid}` 取消。'
+            f'也可随时发 /downloads 查看进度，或 /downloads cancel {jid} 取消。'
         )
 
     lines = ['本轮同步读取以下链接未完成，已自动转入后台异步下载队列（支持 HTTP Range 断点续传）：']
@@ -362,7 +363,7 @@ def format_enqueued_reply(jobs, *, has_other_sources: bool = False) -> str:
         )
         tag = '（复用进行中）' if j.get('_enqueue_state') == 'deduplicated' else ''
         lines.append(f'· {jid}{tag}「{label}」— {cause}（窗口 {ddl_str}）')
-    lines.append('完成后会自动保存到资料收件箱并推送结果；可发 `/downloads` 查看进度或 `/downloads cancel <编号>` 取消。')
+    lines.append('完成后会自动保存到资料收件箱并推送结果；可发 /downloads 查看进度或 /downloads cancel <编号> 取消。')
     return '\n'.join(lines)
 
 
@@ -392,7 +393,7 @@ def format_enqueue_outcomes(outcomes, *, has_other_sources: bool = False) -> str
             reason = (
                 '后台异步下载服务已关闭（未排队）'
                 if state == 'disabled'
-                else '后台异步下载队列已满（未排队，可发 `/downloads` 查看或取消旧任务后重试）'
+                else '后台异步下载队列已满（未排队，可发 /downloads 查看或取消旧任务后重试）'
             )
             if has_other_sources or queued:
                 rej_lines.append(f'【未入队】「{label}」因「{cause}」同步读取未完成；{reason}。')
@@ -433,7 +434,7 @@ def format_completion_notice(job: dict, summary: str, imported: dict) -> str:
         f"你可以直接继续追问这份文档的细节或指定页码。"
     )
     text = f"{header}\n（{' · '.join(meta_bits)}）\n\n{body}\n\n{footer}"
-    return text[:3900]
+    return safe_text_prefix(text, 3900)
 
 
 def format_failure_notice(job: dict, *, expired: bool = False) -> str:
@@ -458,9 +459,9 @@ def format_failure_notice(job: dict, *, expired: bool = False) -> str:
     ]
     msg = str(job.get('last_error_message') or '').strip()
     if msg:
-        lines.append(f'· 详情：{msg[:200]}')
-    lines.append(f'临时分片已清理。如需重新尝试，可发送 `/downloads retry {jid}`，或改用资料收件箱手动上传原文件。')
-    return '\n'.join(lines)[:3900]
+        lines.append(f'· 详情：{safe_text_prefix(msg, 200)}')
+    lines.append(f'临时分片已清理。如需重新尝试，可发送 /downloads retry {jid}，或改用资料收件箱手动上传原文件。')
+    return safe_text_prefix('\n'.join(lines), 3900)
 
 
 def format_job_list(jobs) -> str:
@@ -479,7 +480,7 @@ def format_job_list(jobs) -> str:
             extra.append(_origin_badge(j['last_error_code'], origin=j.get('last_error_origin', ''), http_status=j.get('http_status')))
         suffix = (' · ' + ' · '.join(extra)) if extra else ''
         lines.append(f"· {j['id']} [{st_lbl}]「{label}」— {prog}{suffix}")
-    lines.append('发送 `/downloads status <编号>` 查看详情，`/downloads cancel <编号>` 取消，`/downloads retry <编号>` 重试。')
+    lines.append('发送 /downloads status <编号> 查看详情，/downloads cancel <编号> 取消，/downloads retry <编号> 重试。')
     return '\n'.join(lines)
 
 
@@ -1175,7 +1176,7 @@ class AsyncDownloadManager:
                 return
         else:
             return
-        self.store.enqueue_system_notification('download_job', job_id, text[:4000], dedupe_key=dedupe_key)
+        self.store.enqueue_system_notification('download_job', job_id, safe_text_prefix(text, 4000), dedupe_key=dedupe_key)
 
     def _insert_synthetic_message_in_tx(
         self,
@@ -1215,7 +1216,7 @@ class AsyncDownloadManager:
                     'preview_truncated': bool(entry.get('preview_truncated')) if entry.get('parse_status') == 'ready' else False,
                 }
             hist_result = {
-                'reply': result_text[:5800],
+                'reply': safe_text_prefix(result_text, 5800),
                 'mode': 'model',
                 'items': [],
                 'replayed': False,
@@ -1919,7 +1920,7 @@ class AsyncDownloadManager:
                     try:
                         cand_sum = self.summarizer(job, imported)
                         if isinstance(cand_sum, str) and cand_sum.strip():
-                            summary = cand_sum.strip()[:2800]
+                            summary = safe_text_prefix(cand_sum.strip(), 2800)
                     except Exception:
                         summary = ''
                 if not summary:

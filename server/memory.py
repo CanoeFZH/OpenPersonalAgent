@@ -85,7 +85,7 @@ CASE_LABELED_SECRET_RE = re.compile(
     r'((?<![A-Za-z0-9_])Authorization[ \t]*:[ \t]*Token[ \t]+'
     r'|(?<![A-Za-z0-9_])(?:password|passwd|pwd|secret)["\']?[ \t]*[：:=][ \t]*'
     r'|(?:密码|密钥|口令|验证码|API[\s_-]?key|access[\s_-]?token|refresh[\s_-]?token|'
-    r'secret[\s_-]?key|client[\s_-]?secret|(?<![A-Za-z])token)(?:\s*[：:=是为]\s*|\s+))'
+    r'secret[\s_-]?key|client[\s_-]?secret|(?<![A-Za-z])token)(?:["\']?\s*[：:=是为]\s*|\s+))'
     # A copied assignment may end midway through a quoted value. Mask that
     # line as well, and allow quotes or parentheses inside an unquoted value.
     r'(?:"(?:\\[^\n]?|[^"\\\n])*"?|\'(?:\\[^\n]?|[^\'\\\n])*\'?|'
@@ -96,7 +96,7 @@ CASE_EMAIL_RE = re.compile(r'(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}')
 CASE_ID_CARD_RE = re.compile(
     r'(?<!\d)\d{6}[\s-]?(?:19|20)\d{2}[\s-]?(?:0[1-9]|1[0-2])[\s-]?(?:0[1-9]|[12]\d|3[01])[\s-]?\d{3}[\dxX](?!\d)'
 )
-CASE_CN_MOBILE_RE = re.compile(r'(?<!\d)(?:\+?86[\s-]?)?1[3-9]\d(?:[\s-]?\d){9}(?!\d)')
+CASE_CN_MOBILE_RE = re.compile(r'(?<!\d)(?:\+?86[\s-]?)?1[3-9]\d(?:[\s-]?\d){8}(?!\d)')
 CASE_SPACED_DIGITS_RE = re.compile(r'(?<!\d)(?!20\d\d-\d\d-\d\d)(?:\d[\s-]?){11,22}\d(?!\d)')
 CASE_LONG_DIGITS_RE = re.compile(r'(?<!\d)\d{7,}(?!\d)')
 CASE_RESIDUAL_SECRET_RE = re.compile(
@@ -183,8 +183,9 @@ def redact_for_case(text, max_bytes=2048):
     _sub(CASE_LABELED_NUM_RE, r'\1：[已脱敏]')
     _sub(CASE_EMAIL_RE, '[已脱敏邮箱]')
     _sub(CASE_ID_CARD_RE, '[已脱敏证件号]')
-    _sub(CASE_CN_MOBILE_RE, '[已脱敏手机号]')
+    # Mask longer digit groups before a phone-sized prefix can leave a trailing fragment.
     _sub(CASE_SPACED_DIGITS_RE, '[已脱敏号码]')
+    _sub(CASE_CN_MOBILE_RE, '[已脱敏手机号]')
     _sub(CASE_LONG_DIGITS_RE, '[已脱敏号码]')
 
     if CASE_RESIDUAL_SECRET_RE.search(out):

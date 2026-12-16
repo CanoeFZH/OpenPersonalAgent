@@ -26,7 +26,7 @@ def parse_download_command(text: str):
     if not m:
         return None
     if '\n' in cleaned or '\r' in cleaned:
-        return ('invalid', '命令须为单行，例如：`/downloads` 或 `/downloads status D-001`。')
+        return ('invalid', '命令须为单行，例如：/downloads 或 /downloads status D-001。')
     rest = (m.group(1) or '').strip()
     if not rest:
         return ('list', '')
@@ -37,7 +37,7 @@ def parse_download_command(text: str):
         return ('help', '')
     if head in ('list', 'ls', '列表'):
         if tail:
-            return ('invalid', '用法：`/downloads` 或 `/downloads list`')
+            return ('invalid', '用法：/downloads 或 /downloads list')
         return ('list', '')
     if head in ('status', 'show', 'info', 'detail', '状态', '查看', '详情'):
         if not tail:
@@ -55,14 +55,14 @@ def parse_download_command(text: str):
         jid = normalize_job_id(head)
         if jid:
             return ('status', jid)
-    return ('invalid', f'不支持的子命令「{rest[:40]}」。发送 `/downloads help` 查看用法。')
+    return ('invalid', f'不支持的子命令「{rest[:40]}」。发送 /downloads help 查看用法。')
 
 
 def format_help() -> str:
     return (
-        '后台异步下载命令：\n'
-        '· `/downloads`（或 `/dl`、`/下载`）— 查看最近下载任务与进度\n'
-        '· `/downloads status <编号>` — 查看任务详情与超时归因（如 `D-001`）\n'
-        '· `/downloads cancel <编号>` — 取消排队中或下载中的任务并清理分片\n'
-        '· `/downloads retry <编号>` — 重新排队已失败或已取消的任务（重置 20 分钟窗口）'
+        '【后台异步下载命令】\n'
+        '· /downloads（或 /dl、/下载）— 查看最近下载任务与进度\n'
+        '· /downloads status <编号> — 查看任务详情与超时归因（如 D-001）\n'
+        '· /downloads cancel <编号> — 取消排队中或下载中的任务并清理分片\n'
+        '· /downloads retry <编号> — 重新排队已失败或已取消的任务（重置 20 分钟窗口）'
     )

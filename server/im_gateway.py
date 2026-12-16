@@ -30,6 +30,17 @@ REQUEST_ID_RE = re.compile(r'^[A-Za-z0-9._:-]{1,128}$')
 VALID_CAPABILITIES = frozenset({'text', 'voice', 'image', 'video', 'file', 'push_outbox', 'webhook'})
 DEFAULT_CAPABILITIES = ('text', 'push_outbox')
 SYSTEM_PROACTIVE_CHANNELS = frozenset({'', 'watch', 'proactive', 'dashboard', 'debug', 'web'})
+VALID_NON_IM_MOA_CHANNELS = frozenset({'debug', 'web', 'dashboard', 'cli'})
+
+
+def _is_moa_progress_notification(srow):
+    if srow is None or srow['source_type'] != 'moa_job':
+        return False
+    src_id = srow['source_id']
+    return srow['dedupe_key'] in (
+        f'moa_progress:{src_id}:delegating',
+        f'moa_progress:{src_id}:synthesizing',
+    )
 
 
 def _resolve_and_validate_webhook_target(url):
@@ -193,9 +204,11 @@ class IMGateway:
     def __init__(self, app):
         self.app = app
         self.store = app.store
-        # Only the gateway's own synchronous Webhook sends can claim a routine.
+        # Only the gateway's own synchronous Webhook sends can claim a routine or MOA notification.
         # Revalidation and claim are serialized by the writer, never the network I/O.
         self._routine_webhooks_inflight = set()
+        self._moa_webhooks_inflight = set()
+        self._moa_jobs_inflight = set()
 
     def register_connector(self, payload):
         if not isinstance(payload, dict):
@@ -565,18 +578,67 @@ class IMGateway:
         if not isinstance(req_id, str) or not REQUEST_ID_RE.fullmatch(req_id.strip()):
             raise ValueError('request_id 格式无效')
         req_clean = req_id.strip()
-        if cid == 'wechat' and req_clean.startswith('wechat-file-'):
-            canonical_req_id = req_clean
+        raw_ctx = payload.get('bridge_context')
+        if cid == 'wechat':
+            canonical_req_id = req_clean if req_clean.startswith('wechat-file-') else f'im-{cid}-{req_clean}'
+            body = {
+                'request_id': canonical_req_id,
+                'source': 'wechat_file',
+                'file': payload.get('file'),
+            }
+            if raw_ctx is not None:
+                body['bridge_context'] = raw_ctx
+            res = self.app.inbox.upload(body, role=role)
+            return {**res, 'connector_id': cid}
+
+        trusted_im_ctx = None
+        if raw_ctx is not None:
+            if getattr(self.app, 'tenant_mode', False) or role != 'admin':
+                raise ValueError('收集请求包含不支持的字段')
+            if not isinstance(raw_ctx, dict):
+                raise ValueError('bridge_context 格式无效')
+            ctx_allowed = {'sender_id', 'parent_message_id', 'seq', 'has_caption'}
+            if not {'sender_id', 'parent_message_id', 'seq'} <= set(raw_ctx) or set(raw_ctx) - ctx_allowed:
+                raise ValueError('bridge_context 字段无效')
+            sender_id = string(raw_ctx.get('sender_id'), 'sender_id', 200)
+            parent_message_id = string(raw_ctx.get('parent_message_id'), 'parent_message_id', 200)
+            seq = raw_ctx.get('seq')
+            if type(seq) is not int or not 0 <= seq < 64:
+                raise ValueError('bridge_context.seq 无效')
+            has_caption = raw_ctx.get('has_caption', False)
+            if type(has_caption) is not bool:
+                raise ValueError('bridge_context.has_caption 必须为布尔值')
+            expected_req = 'im-file-' + _sha256(f'{parent_message_id}/{seq}')
+            if req_clean != expected_req:
+                raise ValueError('IM 文件 request_id 与父消息附件序号不匹配')
+            with self.store.read_connection():
+                conn_rec = self.store.get_im_connector(cid, required=False)
+            if conn_rec is None:
+                raise PermissionError(f'连接器 {cid} 尚未注册')
+            if is_automation_connector(conn_rec):
+                raise PermissionError('自动化连接器无权绑定主人对话文件上下文')
+            bound_sender = str(conn_rec.get('bound_sender_id') or '').strip()
+            if not bound_sender:
+                raise PermissionError(f'连接器 {cid} 尚未建立可信主人绑定')
+            if bound_sender != sender_id:
+                raise PermissionError(f'连接器 {cid} 已绑定其他主人身份')
+            canonical_req_id = f'im-{cid}-{_sha256(sender_id)[:16]}-{req_clean}'
+            trusted_im_ctx = {
+                'connector_id': cid,
+                'sender_id': sender_id,
+                'channel': channel_for(cid, sender_id),
+                'parent_message_id': parent_message_id,
+                'seq': seq,
+                'has_caption': has_caption,
+            }
         else:
             canonical_req_id = f'im-{cid}-{req_clean}'
         body = {
             'request_id': canonical_req_id,
-            'source': 'wechat_file' if cid == 'wechat' else 'im_file',
+            'source': 'im_file',
             'file': payload.get('file'),
         }
-        if isinstance(payload.get('bridge_context'), dict):
-            body['bridge_context'] = payload['bridge_context']
-        res = self.app.inbox.upload(body, role=role)
+        res = self.app.inbox.upload(body, role=role, trusted_im_context=trusted_im_ctx)
         return {**res, 'connector_id': cid}
 
     def _target_connector_for_delivery(self, source_channel='', explicit_connector=''):
@@ -598,9 +660,11 @@ class IMGateway:
         If the MOA job originated from an IM channel (`wechat:<hash>` or `im:<cid>:<hash>`),
         deliver ONLY to that exact connector AND exact bound sender hash — never misroute
         onto primary or a rebound connector if the original connector was deleted or changed.
-        Jobs without an IM source channel (e.g., Web UI) fall back to the primary connector.
+        Only explicitly recognized non-IM origins (`debug`, `web`, `dashboard`, `cli`) fall back
+        to the primary connector; missing or malformed channels fail closed (return None).
         """
-        src_cid, src_hash = parse_im_channel(source_channel)
+        raw = (source_channel or '').strip()
+        src_cid, src_hash = parse_im_channel(raw)
         with self.store.read_connection():
             rows = self.store.list_im_connectors()
             connectors = {c['connector_id']: c for c in rows}
@@ -609,6 +673,8 @@ class IMGateway:
                 if (_can_receive_owner_push(c)
                         and _sha256(c['bound_sender_id']) == src_hash):
                     return c
+                return None
+            if raw not in VALID_NON_IM_MOA_CHANNELS:
                 return None
             primary = self.resolve_primary_connector(connectors=rows)
             if primary:
@@ -694,9 +760,14 @@ class IMGateway:
             return None
 
     def _target_connector_for_system_notification(self, delivery):
-        channel = self._notification_source_channel(delivery)
         if delivery['source_type'] == 'moa_job':
-            return self._target_connector_for_moa(channel)
+            try:
+                job = self.store.get_moa_job(delivery['source_id'])
+            except (KeyError, ValueError):
+                # Notification source IDs can be longer than valid MOA job IDs.
+                return None
+            return self._target_connector_for_moa(job.get('channel') or '')
+        channel = self._notification_source_channel(delivery)
         if delivery['source_type'] == 'download_job':
             return self._target_connector_for_download_job(channel)
         if delivery['source_type'] == 'grokbot_mcp':
@@ -878,6 +949,8 @@ class IMGateway:
     def _delivery_for_connector_state(self, delivery_id, connector_id):
         """Return (detail, stored_state_if_matched, ack_eligible) from one consistent WAL read snapshot."""
         filter_cid = validate_connector_id(connector_id) if connector_id else None
+        # A POST can settle and release its claim while the WAL snapshot still says queued.
+        moa_claimed_at_start = delivery_id in self._moa_webhooks_inflight
         with self.store.read_connection() as conn:
             row = conn.execute('SELECT * FROM outbox WHERE id=?', (delivery_id,)).fetchone()
             if row is not None:
@@ -924,7 +997,11 @@ class IMGateway:
                 raise KeyError('发送记录不存在')
             target = self._target_connector_for_system_notification(srow)
             matched = target is not None and (not filter_cid or target['connector_id'] == filter_cid)
-            active = bool(matched and srow['status'] == 'queued')
+            inflight_moa = srow['source_type'] == 'moa_job' and (
+                moa_claimed_at_start or delivery_id in self._moa_webhooks_inflight
+                or srow['source_id'] in self._moa_jobs_inflight
+            )
+            active = bool(matched and srow['status'] == 'queued' and not inflight_moa)
             return {
                 'id': srow['id'], 'kind': 'notification', 'active': active, 'authorized': active,
                 'connector_id': target['connector_id'] if (active and target) else '',
@@ -981,6 +1058,18 @@ class IMGateway:
         with self.store.transaction():
             if delivery_id in self._routine_webhooks_inflight:
                 raise PermissionError('该例行正由 Webhook 投递')
+            moa_claimed = delivery_id in self._moa_webhooks_inflight
+            if cid is None or moa_claimed:
+                srow_check = self.store.db.execute(
+                    'SELECT source_type, source_id, dedupe_key, status FROM system_notifications WHERE id=?',
+                    (delivery_id,),
+                ).fetchone()
+                if (srow_check is not None and srow_check['status'] == 'queued'
+                        and srow_check['source_type'] == 'moa_job'
+                        and (moa_claimed or srow_check['source_id'] in self._moa_jobs_inflight)):
+                    raise PermissionError('该 MOA 通知正由 Webhook 投递')
+                if cid is None and _is_moa_progress_notification(srow_check):
+                    raise PermissionError('确认 MOA 进度通知回执必须提供有效的 connector_id')
             if cid is not None:
                 _, stored_state, ack_eligible = self._delivery_for_connector_state(delivery_id, cid)
                 if stored_state is None:
@@ -1048,8 +1137,13 @@ class IMGateway:
                 if not check['active']:
                     continue
                 is_routine = check['kind'] == 'routine'
+                is_moa_notif = (check['kind'] == 'notification' and check.get('source_type') == 'moa_job')
                 if is_routine:
                     self._routine_webhooks_inflight.add(check['id'])
+                elif is_moa_notif:
+                    # Do not let a newer milestone or terminal POST overtake this job's progress.
+                    self._moa_webhooks_inflight.add(check['id'])
+                    self._moa_jobs_inflight.add(check['source_id'])
             try:
                 state, error = self._send_authorized_webhook(check, target_info, secret, timeout)
                 if is_routine:
@@ -1061,6 +1155,17 @@ class IMGateway:
                             (check['id'], check['routine_id']),
                         ).fetchone()
                         if pending:
+                            self.store.mark_delivery(check['id'], state, error)
+                elif is_moa_notif:
+                    # Settle our own authorized MOA webhook POST against the exact DB row.
+                    # Never overwrite a superseded progress notification or already-terminal row.
+                    with self.store.transaction():
+                        srow = self.store.db.execute(
+                            "SELECT status "
+                            "FROM system_notifications WHERE id=? AND source_type='moa_job' AND source_id=?",
+                            (check['id'], check['source_id']),
+                        ).fetchone()
+                        if srow is not None and srow['status'] == 'queued':
                             self.store.mark_delivery(check['id'], state, error)
                 else:
                     ack = {'connector_id': cid, 'state': state, 'error': error}
@@ -1074,6 +1179,9 @@ class IMGateway:
             finally:
                 if is_routine:
                     self._routine_webhooks_inflight.discard(check['id'])
+                elif is_moa_notif:
+                    self._moa_webhooks_inflight.discard(check['id'])
+                    self._moa_jobs_inflight.discard(check['source_id'])
         return {'pushed': pushed, 'failed': failed}
 
     def _send_authorized_webhook(self, check, target_info, secret, timeout):

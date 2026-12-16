@@ -549,7 +549,7 @@ class Inbox:
         }
 
     def _merge_parent_file_message(self, channel, parent_message_id, obj_summary, *, reply=None,
-                                   mode_snapshot='demo', has_caption=False):
+                                   mode_snapshot='demo', has_caption=False, placeholder='[微信文件]'):
         """Attach file metadata onto the single parent messages row without creating duplicate turns."""
         existing = self.store.db.execute(
             'SELECT * FROM messages WHERE channel=? AND external_id=?',
@@ -567,12 +567,14 @@ class Inbox:
                 self.store.finish(existing['id'], stored)
             return existing['id']
         if existing is None:
-            raw, _ = self.store.ingest(channel, parent_message_id, '[微信文件]')
+            raw, _ = self.store.ingest(channel, parent_message_id, placeholder)
             msg_id = raw['id']
             stored = None
         else:
             msg_id = existing['id']
             stored = json.loads(existing['result']) if existing['result'] else None
+            if channel.startswith('im:') and (existing['text'] != placeholder or (stored or {}).get('modality') != 'file'):
+                raise ValueError('无附言的 IM 文件不能复用已有文字消息的编号')
         self.store.mark_memory_turn(msg_id, conversational=1)
         if reply is not None:
             objs = list((stored or {}).get('objects') or [])
@@ -594,7 +596,7 @@ class Inbox:
             self.store.finish(msg_id, new_result)
         return msg_id
 
-    def upload(self, payload, *, role='admin', allow_bridge_context=None):
+    def upload(self, payload, *, role='admin', allow_bridge_context=None, trusted_im_context=None):
         from .store import string
         allowed_fields = {'request_id', 'source', 'text', 'title', 'file'}
         tenant_mode = getattr(self.app, 'tenant_mode', False)
@@ -617,6 +619,11 @@ class Inbox:
         bridge_ctx = None
         if 'bridge_context' in payload and payload['bridge_context'] is not None:
             bridge_ctx = self._validate_bridge_context(payload['bridge_context'], request_id, source, has_file)
+        trusted_im_ctx = None
+        if trusted_im_context is not None:
+            if source != 'im_file' or not has_file or not allow_bridge or not isinstance(trusted_im_context, dict):
+                raise ValueError('trusted_im_context 仅适用于已授权的非微信 IM 文件上传')
+            trusted_im_ctx = dict(trusted_im_context)
         filename = None
         if has_text:
             if len(text) > MAX_TEXT:
@@ -664,6 +671,7 @@ class Inbox:
         with self.store.acquire_dispatch_lock('inbox_upload', lock_key):
             entry_id, replayed = self._archive_upload(
                 request_id, fingerprint, title, source, filename, content_type, data, text, bridge_ctx,
+                trusted_im_ctx=trusted_im_ctx,
             )
             if not tenant_mode and bridge_ctx is not None:
                 with self.store.read_connection() as conn:
@@ -712,7 +720,7 @@ class Inbox:
             raise OverflowError('租户收件箱存储配额已满（最多 200 份文件或 64 MiB）')
 
     def _archive_upload(self, request_id, fingerprint, title, source, filename, content_type,
-                        data, text, bridge_ctx):
+                        data, text, bridge_ctx, *, trusted_im_ctx=None):
         from .store import now_iso, uid
         with self.store.read_connection() as conn:
             old = conn.execute('SELECT * FROM inbox_entries WHERE request_id=?', (request_id,)).fetchone()
@@ -820,6 +828,58 @@ class Inbox:
                                 (new_entry_id, channel, bridge_ctx['parent_message_id'], bridge_ctx['seq'],
                                  1 if bound_eligible else 0, 1 if bridge_ctx['has_caption'] else 0,
                                  '', 'pending' if will_quick else 'none', '', frozen_reply, now_iso()),
+                            )
+                        elif trusted_im_ctx is not None:
+                            cid = trusted_im_ctx['connector_id']
+                            conn_rec = self.store.get_im_connector(cid, required=False)
+                            if conn_rec is None:
+                                raise PermissionError(f'连接器 {cid} 尚未注册')
+                            meta = conn_rec.get('metadata') if isinstance(conn_rec.get('metadata'), dict) else {}
+                            if (conn_rec.get('platform') in {'grokbot'}
+                                    or str(meta.get('connector_kind') or '').strip().lower() == 'automation'):
+                                raise PermissionError('自动化连接器无权绑定主人对话文件上下文')
+                            bound_val = str(conn_rec.get('bound_sender_id') or '').strip()
+                            if not bound_val:
+                                raise PermissionError(f'连接器 {cid} 尚未建立可信主人绑定')
+                            if bound_val != trusted_im_ctx['sender_id']:
+                                raise PermissionError(f'连接器 {cid} 已绑定其他主人身份')
+                            expected_ch = f"im:{cid}:{hashlib.sha256(bound_val.encode('utf-8')).hexdigest()}"
+                            channel = trusted_im_ctx['channel']
+                            if channel != expected_ch:
+                                raise PermissionError('IM 文件频道归属校验失败')
+                            fb_info = extraction_feedback(
+                                parsed['extracted_text'], parsed['parse_status'], parsed['parse_message'], filename
+                            )
+                            obj_summary = {
+                                'kind': 'file',
+                                'entry_id': new_entry_id,
+                                'filename': filename,
+                                'parse_status': parsed['parse_status'],
+                                'extracted_chars': fb_info['extracted_chars'],
+                                'preview': fb_info['extracted_preview'] if parsed['parse_status'] == 'ready' else '',
+                                'preview_truncated': fb_info['preview_truncated'] if parsed['parse_status'] == 'ready' else False,
+                            }
+                            basic_receipt = format_bridge_file_receipt(
+                                filename, parsed['parse_status'], parsed['parse_message'], fb_info
+                            )
+                            msg_id = self._merge_parent_file_message(
+                                channel, trusted_im_ctx['parent_message_id'], obj_summary,
+                                reply=basic_receipt, mode_snapshot=mode_snapshot,
+                                has_caption=trusted_im_ctx['has_caption'],
+                                placeholder='[IM文件]',
+                            )
+                            self.store.register_channel_object(
+                                channel=channel,
+                                parent_message_id=trusted_im_ctx['parent_message_id'],
+                                seq=trusted_im_ctx['seq'],
+                                kind='file',
+                                object_ref=new_entry_id,
+                                message_id=msg_id,
+                                filename=filename,
+                                parse_status=parsed['parse_status'],
+                                extracted_chars=fb_info['extracted_chars'],
+                                preview=obj_summary['preview'],
+                                summary=obj_summary,
                             )
                     committed = True
                     return new_entry_id, False

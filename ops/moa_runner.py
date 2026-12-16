@@ -54,6 +54,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from server import moa_commands
+from server.wechat_format import safe_text_prefix, scrub_file_links
 
 MOA_TIMEOUT_SECONDS = 300
 LEASE_REFRESH_INTERVAL = 60
@@ -204,30 +205,34 @@ def _kill_pgrp(proc):
 
 
 def sanitize_final_text(text):
-    cleaned = _FILE_LINK_RE.sub(r'\1', (text or '').strip())
+    cleaned = scrub_file_links((text or '').strip())
     cleaned = re.sub(r'\n{3,}', '\n\n', cleaned)
-    return cleaned[:11500]
+    return safe_text_prefix(cleaned, 11500)
 
 
 def build_moa_prompt(job):
     """Build the native AGY multi-agent delegation prompt according to job mode."""
     mode = (job.get('mode') or 'subagents').strip().lower()
     req = (job.get('request_text') or '').strip()
+    format_rule = (
+        '请输出清晰易读的中文纯文本（分段用【模块标题】，要点用“· ”开头，段落间空一行；'
+        '不要使用 Markdown 标题 ###、加粗 **、反引号 `、分割线 --- 或表格；不超过 1600 字，'
+        '不要包含 file:// 路径、内部工具名或“正在等待子代理”等过程废话）。'
+    )
     if mode == 'workflow':
         return (
             '你是用户的 MOA（多代理协作）主协调专家。请按以下流程完成用户任务：\n'
             '1. 使用 `run_workflow` 编写简洁 Python 工作流，通过 `parallel()` 并行启动 2～3 位互补视角的专家代理'
             '（`type_name="research"`, `model="flash"`, `schema={"type":"string"}`，按任务自动拆分维度，如事实核查/方案对比/成本风险）。\n'
             '2. 严禁读写本地文件、执行系统命令或调用 MCP 工具；需要最新事实时可让专家调用 `search_web` 核实。\n'
-            '3. 等待 `parallel()` 全部返回后，由你交叉核验、消除矛盾、提炼重点，最终只输出一段适合聊天阅读的中文统一结论'
-            '（结构清晰、要点分明、不超过 1600 字，不要包含 file:// 路径或内部工具名）。\n\n'
+            f'3. 等待 `parallel()` 全部返回后，由你交叉核验、消除矛盾、提炼重点，最终只输出一份统一结论。{format_rule}\n\n'
             f'【用户任务】\n{req}'
         )
     if mode == 'swarm':
         return (
             '/swarm 请作为协调者拆分下面任务，拉起 2～3 位只读研究视角专家与 1 位核验者并行分析'
-            '（仅做分析与联网核查，严禁读写文件或执行终端命令），等全部汇报完毕后，输出一份适合聊天阅读的统一中文结论'
-            '（结构清晰、不超过 1600 字，不要包含 file:// 路径或内部看板提示）。\n\n'
+            '（仅做分析与联网核查，严禁读写文件或执行终端命令），等全部汇报完毕后，输出一份统一中文结论。'
+            f'{format_rule}\n\n'
             f'【用户任务】\n{req}'
         )
     return (
@@ -237,8 +242,7 @@ def build_moa_prompt(job):
         '如果涉及时效性事实、行情或公开产品信息，请让子代理使用 `search_web` 核实。\n'
         '2. 严禁读写本地文件、执行终端命令或调用 MCP 工具。\n'
         '3. 等待全部子代理完成回报后，由你作为统一综合专家进行交叉比对、去重纠偏，'
-        '并在你的最后一轮回复中给出完整、清晰、适合聊天阅读的中文统一结论'
-        '（直接给核心结论、分点依据与可执行建议，不超过 1600 字，不要包含 file:// 链接、内部工具名或“正在等待子代理”等过程废话）。\n\n'
+        f'并在你的最后一轮回复中直接给核心结论、分点依据与可执行建议。{format_rule}\n\n'
         f'【用户任务】\n{req}'
     )
 
@@ -250,44 +254,79 @@ class MoaStreamAccumulator:
         self.stage = 'preparing'
         self.subagents_order = []
         self.subagents_by_key = {}
+        self._slot_to_key = {}
         self.agent_steps = {}
         self.result_event = None
         self.saw_delegation = False
-        self._completed_signals = 0
+        self._seen_system_steps = set()
+        self._anon_seq = 0
 
     def delegated_agents(self):
         return [dict(self.subagents_by_key[k]) for k in self.subagents_order]
 
-    def _record_subagent(self, step_index, item, state, *, is_invoke_launch=False):
+    def _record_subagent(self, step_index, item_idx, item, state, *, is_invoke_launch=False, has_index=True):
         if not isinstance(item, dict):
-            return
-        role = str(item.get('role') or item.get('type_name') or f'专家{step_index}').strip()[:80]
-        tname = str(item.get('type_name') or 'research').strip()[:40]
+            return False
+        raw_role = item.get('role')
+        raw_type = item.get('type_name')
+        raw_status = item.get('status')
+        has_role = isinstance(raw_role, str) and bool(raw_role.strip())
+        has_type = isinstance(raw_type, str) and bool(raw_type.strip())
         conv_id = str(item.get('conversation_id') or '').strip()
-        key = conv_id or f'step:{step_index}:{role}'
-        step_key = f'step:{step_index}:{role}'
-        if conv_id and step_key in self.subagents_by_key and key not in self.subagents_by_key:
-            idx = self.subagents_order.index(step_key)
-            self.subagents_order[idx] = key
-            self.subagents_by_key[key] = self.subagents_by_key.pop(step_key)
+        st = raw_status.strip().lower() if isinstance(raw_status, str) else ''
+        if not (has_role or has_type):
+            # Status-only deltas may update a known conversation but cannot invent an expert.
+            if not conv_id or conv_id not in self.subagents_by_key or st not in ('running', 'queued', 'done', 'failed', 'cancelled'):
+                return False
+        slot_key = f'step:{step_index}:{item_idx}' if has_index else f'anon:{self._anon_seq}:{item_idx}'
+        if conv_id:
+            key = conv_id
+            if slot_key in self.subagents_by_key and key not in self.subagents_by_key:
+                idx = self.subagents_order.index(slot_key)
+                self.subagents_order[idx] = key
+                self.subagents_by_key[key] = self.subagents_by_key.pop(slot_key)
+            self._slot_to_key[slot_key] = key
+        else:
+            key = self._slot_to_key.get(slot_key, slot_key)
+
         entry = self.subagents_by_key.get(key)
+        agent_idx = (self.subagents_order.index(key) + 1) if entry is not None else (len(self.subagents_order) + 1)
+        clean_role = moa_commands.normalize_agent_role(
+            raw_role if has_role else '', raw_type if has_type else '', index=agent_idx, engine='antigravity',
+        )
+        clean_type = moa_commands._safe_agent_type(raw_type)
         # For `invoke_subagent`, the tool step transitions to DONE upon launch while the
         # subagent executes asynchronously until a `system_message` wakeup arrives.
-        if is_invoke_launch:
+        if st in ('done', 'failed', 'cancelled', 'running', 'queued'):
+            status = st
+        elif str(state or '').upper() in ('FAILED', 'CANCELLED'):
+            status = str(state).lower()
+        elif is_invoke_launch:
             status = 'running'
         else:
             status = 'done' if str(state or '').upper() == 'DONE' else 'running'
+
         if entry is None:
             self.subagents_order.append(key)
-            self.subagents_by_key[key] = {'role': role, 'type_name': tname, 'status': status}
-        else:
-            entry['role'] = role or entry['role']
-            entry['type_name'] = tname or entry['type_name']
-            if entry['status'] != 'done':
-                entry['status'] = status
+            self.subagents_by_key[key] = {'role': clean_role, 'type_name': clean_type, 'status': status}
+            return True
+        prev = dict(entry)
+        if has_role:
+            entry['role'] = clean_role
+        entry['type_name'] = clean_type or entry['type_name']
+        if entry['status'] == 'queued' or (entry['status'] == 'running' and status != 'queued'):
+            entry['status'] = status
+        return entry != prev
+
+    def _all_settled(self):
+        return bool(self.subagents_by_key) and all(
+            v['status'] in ('done', 'failed', 'cancelled') for v in self.subagents_by_key.values()
+        )
 
     def feed_line(self, raw_line):
         """Process one NDJSON line. Returns True if visible progress/stage changed."""
+        if self.result_event is not None:
+            return False
         line = (raw_line or '').strip()
         if not line or not line.startswith('{'):
             return False
@@ -307,32 +346,47 @@ class MoaStreamAccumulator:
             state = str(su.get('state') or '')
             tool_name = str(su.get('tool_name') or '')
             step_idx = su.get('step_index')
-            if not isinstance(step_idx, int):
+            has_index = type(step_idx) is int and step_idx >= 0
+            if not has_index:
                 step_idx = 0
             sub_info = su.get('subagent_info')
             if stype == 'subagent' or isinstance(sub_info, dict) or tool_name in ('invoke_subagent', 'run_workflow', 'swarm'):
                 self.saw_delegation = True
-                if self.stage != 'delegating':
+                if self.stage == 'preparing':
                     self.stage = 'delegating'
                     changed = True
                 subs = sub_info.get('subagents') if isinstance(sub_info, dict) else None
                 is_invoke = (tool_name == 'invoke_subagent' or stype == 'subagent')
                 if isinstance(subs, list) and subs:
-                    for item in subs:
-                        self._record_subagent(step_idx, item, state, is_invoke_launch=is_invoke)
-                    changed = True
+                    if not has_index:
+                        self._anon_seq += 1
+                    for item_idx, item in enumerate(subs):
+                        if self._record_subagent(
+                            step_idx, item_idx, item, state,
+                            is_invoke_launch=is_invoke, has_index=has_index,
+                        ):
+                            changed = True
                 elif tool_name in ('run_workflow', 'swarm'):
+                    if not has_index:
+                        self._anon_seq += 1
                     label = '动态工作流编排' if tool_name == 'run_workflow' else '蜂群协作看板'
-                    self._record_subagent(step_idx, {'role': label, 'type_name': tool_name}, state, is_invoke_launch=False)
-                    changed = True
+                    if self._record_subagent(
+                        step_idx, 0, {'role': label, 'type_name': tool_name}, state,
+                        is_invoke_launch=False, has_index=has_index,
+                    ):
+                        changed = True
             elif stype == 'system_message' and self.saw_delegation and self.subagents_order:
-                self._completed_signals += 1
+                # Index zero is valid. Unidentified, negative, boolean, or non-DONE events
+                # do not establish that another expert finished.
+                if state.upper() != 'DONE' or not has_index or step_idx in self._seen_system_steps:
+                    return False
+                self._seen_system_steps.add(step_idx)
                 for key in self.subagents_order:
-                    if self.subagents_by_key[key]['status'] != 'done':
+                    if self.subagents_by_key[key]['status'] == 'running':
                         self.subagents_by_key[key]['status'] = 'done'
                         changed = True
                         break
-                if self._completed_signals >= len(self.subagents_order) and self.stage != 'synthesizing':
+                if self._all_settled() and self.stage != 'synthesizing':
                     self.stage = 'synthesizing'
                     changed = True
             elif stype == 'agent_response':
@@ -340,17 +394,15 @@ class MoaStreamAccumulator:
                 if isinstance(delta, str) and delta:
                     self.agent_steps.setdefault(step_idx, []).append(delta)
                 if self.saw_delegation and self.subagents_by_key:
-                    all_done = all(v.get('status') == 'done' for v in self.subagents_by_key.values())
-                    if all_done and self.stage != 'synthesizing':
+                    if self._all_settled() and self.stage != 'synthesizing':
                         self.stage = 'synthesizing'
                         changed = True
         elif etype == 'result':
             res = ev.get('result')
             if isinstance(res, dict):
+                # Parent success provides no evidence about unfinished experts; freeze further progress.
                 self.result_event = res
-                for key in self.subagents_order:
-                    self.subagents_by_key[key]['status'] = 'done'
-                changed = True
+                return False
         return changed
 
     def extract_final_answer(self):
@@ -542,20 +594,30 @@ def run_agy_moa(
         last_progress_push = 0.0
         last_pushed_stage = ''
         last_pushed_agents = None
+        last_pushed_had_agents = False
+        pending_progress = False
 
         def _maybe_push_progress(force=False):
             nonlocal last_progress_push, last_pushed_stage, last_pushed_agents
-            if on_progress is None:
+            nonlocal last_pushed_had_agents, pending_progress
+            if on_progress is None or acc.result_event is not None:
                 return
             now_m = time.monotonic()
-            agents_snap = acc.delegated_agents()
+            agents_snap = moa_commands.sanitize_delegated_agents(acc.delegated_agents(), engine='antigravity')
+            has_agents = bool(agents_snap)
             if not force and acc.stage == last_pushed_stage and agents_snap == last_pushed_agents:
+                pending_progress = False
                 return
-            if not force and (now_m - last_progress_push) < 2.0 and acc.stage == last_pushed_stage:
+            first_agents_ready = has_agents and not last_pushed_had_agents
+            stage_changed = acc.stage != last_pushed_stage
+            if not force and not stage_changed and not first_agents_ready and (now_m - last_progress_push) < 2.0:
+                pending_progress = True
                 return
             last_progress_push = now_m
             last_pushed_stage = acc.stage
             last_pushed_agents = agents_snap
+            last_pushed_had_agents = last_pushed_had_agents or has_agents
+            pending_progress = False
             try:
                 on_progress(acc.stage, agents_snap)
             except Exception:
@@ -571,6 +633,8 @@ def run_agy_moa(
                 if check_cancelled is not None and now_m >= next_cancel_check:
                     next_cancel_check = now_m + 3.0
                     check_cancelled()
+                if pending_progress and (now_m - last_progress_push) >= 2.0:
+                    _maybe_push_progress(force=True)
                 events = sel.select(timeout=0.35)
                 for key, _ in events:
                     stream = key.fileobj
@@ -616,11 +680,12 @@ def run_agy_moa(
         if not final_answer:
             raise RuntimeError('AGY 多代理未返回有效文本结论，请稍后重试')
         duration = elapsed
-        if isinstance(acc.result_event, dict) and isinstance(acc.result_event.get('duration_seconds'), (int, float)):
-            duration = round(float(acc.result_event['duration_seconds']), 2)
+        raw_dur = acc.result_event.get('duration_seconds') if isinstance(acc.result_event, dict) else None
+        if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and 0 <= raw_dur < float('inf'):
+            duration = round(float(raw_dur), 2)
         return {
             'final_reply': final_answer,
-            'delegated_agents': acc.delegated_agents(),
+            'delegated_agents': moa_commands.sanitize_delegated_agents(acc.delegated_agents(), engine='antigravity'),
             'duration_seconds': duration,
         }
     except MoaCancelledError:
@@ -815,17 +880,19 @@ def run_worker_moa(
     result = doc.get('result') if isinstance(doc, dict) else None
     if not isinstance(result, dict) or not isinstance(result.get('final_reply'), str) or not result['final_reply'].strip():
         raise RuntimeError('多代理引擎未返回有效文本结论，请稍后重试')
-    agents = result.get('delegated_agents') if isinstance(result.get('delegated_agents'), list) else []
+    raw_agents = result.get('delegated_agents') if isinstance(result.get('delegated_agents'), list) else []
+    agents = moa_commands.sanitize_delegated_agents(raw_agents, engine=engine)
     duration = result.get('duration_seconds')
-    if not isinstance(duration, (int, float)) or isinstance(duration, bool):
+    if (isinstance(duration, bool) or not isinstance(duration, (int, float))
+            or not 0 <= duration < float('inf')):
         duration = round(time.monotonic() - t0, 2)
-    if on_progress is not None and agents:
-        try:
-            on_progress('synthesizing', agents)
-        except Exception:
-            pass
+    final_clean = sanitize_final_text(result['final_reply'])
+    if not final_clean:
+        raise RuntimeError('多代理引擎未返回有效文本结论，请稍后重试')
+    # Blocking workers return after completion — do NOT emit a fake post-completion `synthesizing`
+    # progress notification; surface sanitized experts & duration directly in the final summary.
     return {
-        'final_reply': sanitize_final_text(result['final_reply']),
+        'final_reply': final_clean,
         'delegated_agents': agents,
         'duration_seconds': round(float(duration), 2),
         'native_subagent_calls': int(result.get('native_subagent_calls') or 0),
@@ -937,7 +1004,8 @@ def execute_moa_job(
             pass
 
     def _on_progress(stage, agents):
-        _update(stage=stage, delegated_agents=agents)
+        clean_agents = moa_commands.sanitize_delegated_agents(agents if isinstance(agents, list) else [], engine=engine)
+        _update(stage=stage, delegated_agents=clean_agents)
 
     def _finish(status, **fields):
         key = f'moa_terminal:{job_id}'
@@ -1002,8 +1070,14 @@ def execute_moa_job(
         final_reply = sanitize_final_text((outcome or {}).get('final_reply') or '')
         if not final_reply:
             raise RuntimeError('多代理汇总结果为空')
-        agents = (outcome or {}).get('delegated_agents') or []
-        duration = (outcome or {}).get('duration_seconds')
+        raw_agents = (outcome or {}).get('delegated_agents')
+        agents = moa_commands.sanitize_delegated_agents(raw_agents if isinstance(raw_agents, list) else [], engine=engine)
+        raw_dur = (outcome or {}).get('duration_seconds')
+        duration = (
+            round(float(raw_dur), 2)
+            if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and 0 <= raw_dur < float('inf')
+            else None
+        )
         notify_text = moa_commands.format_final_notification(
             job, final_reply, delegated_agents=agents, duration_seconds=duration,
         )
