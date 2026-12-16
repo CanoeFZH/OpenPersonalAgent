@@ -798,6 +798,40 @@ class TestHelpWeChatRecoveryIdempotencyAndZeroPollution(unittest.TestCase):
             with self.assertRaises(feature_guard.GuardViolation):
                 feature_guard.validate_changed_paths([rel])
 
+    def test_managed_billing_help_menu_and_account_command_syntax(self):
+        from server import managed_billing
+        # Host & BYOK home menus do NOT advertise /余额; managed billing menus DO.
+        host_home = help_commands.format_help_home(tenant_mode=False, has_harnesses=True, managed_billing=False)
+        byok_home = help_commands.format_help_home(tenant_mode=True, has_harnesses=False, managed_billing=False)
+        managed_home = help_commands.format_help_home(tenant_mode=True, has_harnesses=False, managed_billing=True)
+        self.assertNotIn('/余额', host_home)
+        self.assertNotIn('/余额', byok_home)
+        self.assertIn('/余额', managed_home)
+
+        # All four aliases parse cleanly; malformed delimiters/extra args fail closed.
+        for valid in ('/余额', '/balance', '/BALANCE', '/account', '/额度', '  /余额\t'):
+            self.assertEqual(managed_billing.parse_account_command(valid), 'status')
+        for bad in ('/余额 extra', '/balance\n/feature', '/account\u3000foo', '/额度\v', '/余额\x00'):
+            self.assertEqual(managed_billing.parse_account_command(bad), 'invalid_syntax')
+        for non_cmd in ('/balanced', '/余额查询', '看看 /余额', '余额'):
+            self.assertIsNone(managed_billing.parse_account_command(non_cmd))
+
+        # Host & BYOK apps do NOT intercept /余额 as managed billing (normal chat behavior preserved).
+        host_dir = self.state / 'acct-host'
+        host_dir.mkdir()
+        app = Application(host_dir, demo=True)
+        self.addCleanup(app.close)
+        model = _CountingEchoModel()
+        app.agent._request_model = model
+        app.agent.mode = 'model'
+        app.agent.base = 'https://example.invalid/v1'
+        app.agent.model = 'stub'
+        app.agent.key = 'stub'
+        res = app.agent.chat('/余额', 'acct-host-1', channel='wechat:owner', standalone_text=True)
+        self.assertEqual(res['reply'], '普通模型回复')
+        self.assertEqual(model.calls, 1)
+
+
 
 if __name__ == '__main__':
     unittest.main()

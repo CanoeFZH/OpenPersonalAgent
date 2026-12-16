@@ -91,7 +91,7 @@ PLAYBOOK_HINT_CATALOG: dict[str, dict[str, str]] = {
     },
 }
 
-# Strict allowlist of RSI L3 issue codes (must stay aligned with case_review_policy.FIXTURE_CATALOG).
+# Strict allowlist of RSI L3 issue codes (must stay aligned with privacy_policy.FIXTURE_CATALOG).
 RSI_ESCALATION_ISSUE_CODES = frozenset({
     'proactive_over_interrupt',
     'proactive_missed_cancellation',
@@ -519,7 +519,7 @@ def synthesize_policy_proposal(signals: dict, current_profile=None) -> dict:
     deliv = signals.get('deliveries') or {}
     actions = signals.get('actions_by_kind') or {}
     watch = signals.get('watch') or {}
-    reviews = signals.get('case_reviews_by_code') or {}
+    quality_signals = signals.get('quality_signals_by_code') or {}
     hour_hist = signals.get('active_hour_histogram') or {}
 
     sent_l2 = max(0, int(deliv.get('sent_l2', 0) or 0))
@@ -623,11 +623,11 @@ def synthesize_policy_proposal(signals: dict, current_profile=None) -> dict:
         hints.append('ask_before_auto_memory')
     if 'watch_alert' in new_caps or watch_neg_total >= 2:
         hints.append('avoid_noisy_watch_alerts')
-    if int(reviews.get('reply_quality_poor_clarity', 0) or 0) >= 2 or (decided_l2 >= 3 and ignored_l2 >= 2):
+    if int(quality_signals.get('reply_quality_poor_clarity', 0) or 0) >= 2 or (decided_l2 >= 3 and ignored_l2 >= 2):
         hints.append('prefer_concise_proactive_briefs')
-    if int(reviews.get('reply_quality_ungrounded', 0) or 0) >= 2:
+    if int(quality_signals.get('reply_quality_ungrounded', 0) or 0) >= 2:
         hints.append('ground_answers_with_verified_sources')
-    if int(reviews.get('reply_quality_missed_intent', 0) or 0) >= 2:
+    if int(quality_signals.get('reply_quality_missed_intent', 0) or 0) >= 2:
         hints.append('follow_explicit_constraints_closely')
 
     proposed = clamp_policy_profile({
@@ -971,7 +971,6 @@ PROACTIVE_GATE_TRIGGER_PATHS = frozenset({
 
 PROACTIVE_GATE_TRIGGER_PREFIXES = (
     'tests/proactive_eval/',
-    'regression/proactive_eval/',
 )
 
 SIM_MAX_BYTES = 256 * 1024

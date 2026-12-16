@@ -301,4 +301,40 @@ All errors return a structured JSON envelope:
 }
 ```
 
-Standard HTTP status codes: `400` (`invalid_request`), `401` (`unauthorized`), `403` (`forbidden`), `404` (`not_found`), `413` (`too_large`), `502` (`model_error`), `500` (`internal_error`).
+Standard HTTP status codes: `400` (`invalid_request`), `401` (`unauthorized`), `402` (`model_error` with `billing_code`), `403` (`forbidden`), `404` (`not_found`), `413` (`too_large`), `429` (`model_error` / rate limit), `502` (`model_error`), `503` (`model_error` with `billing_code: "billing_unavailable"`), `500` (`internal_error`).
+
+---
+
+## 5. Managed-Billing Admission & Outbox Contract
+
+When an instance runs with **managed billing** enabled (`agent.managed_billing` active), `IMGateway` and `Application.receive()` share a single admission policy (`Application.evaluate_managed_message_policy`) that runs **before** connector registration, owner binding, timestamp updates, message ingestion, or model dispatch:
+
+> **Deployment Boundary Note:** In the default multi-tenant deployment (`tenant_mode=True`), `Application.im_gateway` is disabled (`None`) and all `/api/v1/im/*` routes return `403 forbidden` before body parsing. The shared IM managed-billing guard documented below ensures defense-in-depth parity whenever managed billing is exercised across IM connectors (and is verified by `tests/test_im_managed_billing.py`), without widening default public tenant IM exposure.
+
+### 5.1 Admission & Read-Only Commands
+
+| Inbound case | Billing query | Side effects | Response |
+|---|---|---|---|
+| **Active human direct message** | `require_active=True` (before binding/ingest) | Normal bind, ingest, and model turn | `200 OK` (JSON or SSE), preserving `connector_id` |
+| **Frozen / expired / exhausted / daily-limit human message** | `require_active=True` | **Zero** connector registrations, bindings, messages, memories, items, or timestamp updates | `200 OK` with actionable Chinese guidance (expired warns that balance-only top-up cannot extend validity; frozen never suggests paying to unfreeze) |
+| **Bound owner standalone `/余额`, `/balance`, `/account`, `/额度`** | `require_active=False` (read-only) | **Zero** DB writes, **zero** model calls | `200 OK` with assistant ID, status, balance, Beijing-time expiry, daily usage (`00:00 UTC` / `08:00` Beijing reset), and renewal URL (omitted when frozen) |
+| **Bound owner standalone `/help` / `/帮助` while inactive** | `require_active=True` (catches `402`) | **Zero** DB writes, **zero** model calls | `200 OK` with static help menu including `/余额` |
+| **Media analysis, image turns, and file uploads** | `require_active=True` | Denial precedes model calls, connector updates and file writes | `402` for inactive accounts or `503` for an unavailable gateway |
+| **Unbound sender, voice, quote, or `direct_message=false` on `/余额`** | None | **Zero** binding or DB writes | `200 OK` static unauthorized prompt; never leaks account ID or renewal link |
+| **Wrong sender on an already-bound connector** | None | **Zero** DB writes | `401 unauthorized`; never reveals account status or renewal link |
+| **Malformed account command (e.g. `/余额 extra`, `/balance\n...`, `/account\u3000foo`)** | None | **Zero** model calls or DB writes | `200 OK` static syntax help |
+| **Automation connector (`grokbot` or `connector_kind=automation`)** | `require_active=True` | Never binds owner, never becomes primary routing; frozen returns generic denial with **zero** account/URL disclosure; active runs isolated `external_chat` | `200 OK`, preserving `connector_id` |
+| **Post-admission `402` from billing gateway** | Already checked | Formats via the exact same safe actionable `402` formatter (JSON & SSE) | `200 OK` (JSON or SSE), zero credential leakage |
+| **Billing gateway timeout / unavailable (`503`)** | `require_active=True` | **Zero** DB writes (retryable) | `503` with `{"error": {"code": "model_error", "billing_code": "billing_unavailable", ...}}` |
+| **Host or BYOK (`managed_billing` off)** | None | Unchanged self-hosted behavior | Normal IM Gateway behavior |
+
+### 5.2 Connector Normalization & Replay Rules
+
+- Connectors **must** preserve significant command delimiters (`\n`, `\r`, `\u3000`, `\v`, control characters) on command candidates (as implemented in `server.help_commands.normalize_chat_text`, `connectors/telegram`, `connectors/webhook`, `connectors/cli`, and `bridge/wechat_bridge`) so malformed commands are rejected rather than silently stripped into valid commands.
+- Replaying a stored `(connector_id, sender_id, message_id)` returns the original result (`"replayed": true`) before another admission check. Read-only command refusals make no database writes. The process remembers the latest 2,048 refusals to prevent retries with changed flags from gaining access. Connectors must preserve the original flags across retries and restarts.
+
+### 5.3 Outbox Revalidation & ACK Preservation
+
+- When a managed-billing account is inactive (`402` / `503`), `GET /api/v1/im/outbox` returns `{"items": [], "connector_id": ...}` without claiming or pushing new deliveries.
+- If an account freezes **between** listing and pre-send revalidation, `GET /api/v1/im/outbox/:delivery_id` returns `{"active": false, "authorized": false, "text": "", "recipient_id": "", "retryable": true}`. Defer this delivery without sending a terminal ACK.
+- `POST /api/v1/im/outbox/:delivery_id/ack` remains operational after a freeze so connectors that already transmitted a message can settle its terminal state (`sent` / `failed` / `uncertain`) cleanly without infinite retries.

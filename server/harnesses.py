@@ -667,7 +667,7 @@ def _probe_background_harness(harnesses_ref, target, *, reg, deadline, check_hea
 
 def resolve_background_target(*, entry, tenant_mode, harnesses=None, gemini_api=None,
                               pinned_target='', deadline=None, check_health=True):
-    """Shared read-only background target selector for watch (6s), proactive (14s), and case_review (12s).
+    """Shared read-only background target selector for watch (6s) and proactive (14s).
 
     Guarantees:
     - Tenant isolation checked FIRST: tenant_mode=True NEVER touches host harnesses or gemini_api.
@@ -679,52 +679,29 @@ def resolve_background_target(*, entry, tenant_mode, harnesses=None, gemini_api=
     if tenant_mode:
         return {'kind': 'tenant_default'}
 
-    pin = str(pinned_target or '').strip() if entry == 'case_review' else ''
-    if pin:
-        if pin == 'default':
-            return {'kind': 'default'}
-        if pin not in TARGETS:
-            return {'kind': 'invalid_pin', 'reason': f'无效的后台评审目标：{pin}'}
-        if harnesses is None:
-            return {'kind': 'unavailable', 'reason': '指定的后台 Harness 暂不可用'}
+    if entry not in ('watch', 'proactive'):
+        return {'kind': 'none', 'reason': 'unknown_entry'}
 
     if harnesses is None:
-        return {'kind': 'default'} if entry == 'case_review' else {'kind': 'none', 'reason': 'no_harnesses'}
+        return {'kind': 'none', 'reason': 'no_harnesses'}
 
     try:
         reg = harnesses.registry() if hasattr(harnesses, 'registry') else {}
         if not isinstance(reg, dict):
             raise ValueError('invalid registry')
     except Exception:
-        return {'kind': 'unavailable' if entry == 'case_review' else 'none', 'reason': 'registry_unavailable'}
+        return {'kind': 'none', 'reason': 'registry_unavailable'}
 
-    if pin:
-        if pin not in reg:
-            return {'kind': 'unavailable', 'reason': '指定的后台 Harness 尚未注册'}
-        return {'kind': 'harness', 'target': pin}
     active = _read_active_target(harnesses)
     if active == 'default':
-        if entry in ('watch', 'proactive'):
-            return {'kind': 'none', 'reason': 'active_default'}
-        # Case Review preserves existing `default` semantics: prefer registered DS if available,
-        # falling back to same-env background Gemini if registered DS is unready, or `default` if no DS.
-        ds_cand = next((t for t in ('deepseekharness-cloud', 'deepseekharness-local') if t in reg), None)
-        if ds_cand is None:
-            return {'kind': 'default'}
-        env = ds_cand.rsplit('-', 1)[-1]
-        if _probe_background_harness(harnesses, ds_cand, reg=reg, deadline=deadline, check_health=check_health):
-            return {'kind': 'harness', 'target': ds_cand}
-        route = _background_gemini_route(gemini_api, env=env, deadline=deadline, check_health=check_health)
-        if route:
-            return route
-        return {'kind': 'unavailable', 'reason': '后台评分目标暂不可用'}
+        return {'kind': 'none', 'reason': 'active_default'}
 
     if active not in TARGETS:
-        return {'kind': 'unavailable' if entry == 'case_review' else 'none', 'reason': 'unknown_target'}
+        return {'kind': 'none', 'reason': 'unknown_target'}
 
     active_kind, env = TARGETS[active]
     ds_target = f'deepseekharness-{env}'
-    if entry in ('watch', 'proactive') and active_kind != 'antigravity' and active not in reg:
+    if active_kind != 'antigravity' and active not in reg:
         return {'kind': 'none', 'reason': 'unregistered_target'}
 
     if entry == 'watch':
@@ -735,28 +712,11 @@ def resolve_background_target(*, entry, tenant_mode, harnesses=None, gemini_api=
             return {'kind': 'none', 'reason': 'no_fast_background_target'}
         return {'kind': 'harness', 'target': active}
 
-    if entry == 'proactive':
-        if active_kind == 'antigravity':
-            route = _background_gemini_route(gemini_api, env=env, deadline=deadline, check_health=check_health)
-            if route:
-                return route
-            if _probe_background_harness(harnesses, ds_target, reg=reg, deadline=deadline, check_health=check_health):
-                return {'kind': 'harness', 'target': ds_target}
-            return {'kind': 'none', 'reason': 'no_background_target'}
-        return {'kind': 'harness', 'target': active}
-
-    if entry == 'case_review':
-        if ds_target in reg and _probe_background_harness(
-            harnesses, ds_target, reg=reg, deadline=deadline, check_health=check_health,
-        ):
-            return {'kind': 'harness', 'target': ds_target}
+    if active_kind == 'antigravity':
         route = _background_gemini_route(gemini_api, env=env, deadline=deadline, check_health=check_health)
         if route:
             return route
-        if active_kind not in ('antigravity', 'deepseekharness') and active in reg and _probe_background_harness(
-            harnesses, active, reg=reg, deadline=deadline, check_health=check_health,
-        ):
-            return {'kind': 'harness', 'target': active}
-        return {'kind': 'unavailable', 'reason': '后台评分目标暂不可用'}
-
-    return {'kind': 'none', 'reason': 'unknown_entry'}
+        if _probe_background_harness(harnesses, ds_target, reg=reg, deadline=deadline, check_health=check_health):
+            return {'kind': 'harness', 'target': ds_target}
+        return {'kind': 'none', 'reason': 'no_background_target'}
+    return {'kind': 'harness', 'target': active}

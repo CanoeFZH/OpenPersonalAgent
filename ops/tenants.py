@@ -44,12 +44,14 @@ from urllib.parse import urlsplit
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TENANTS_ROOT = Path.home() / 'personal-agent-tenants'
 DEFAULT_HTTPS_DATA_DIR = Path.home() / 'personal-agent-state'
-DEFAULT_OWNER_PROJECT = 'personal-agent'
-DEFAULT_OWNER_NETWORK = 'personal-agent_default'
+DEFAULT_OWNER_PROJECT = 'open-personal-agent'
+DEFAULT_OWNER_NETWORK = 'open-personal-agent_default'
 DEFAULT_HTTPS_PROJECT = 'personal-agent-https'
 DEFAULT_TENANTS_PROJECT = 'personal-agent-tenants'
 DEFAULT_CADDY_IMAGE = 'caddy:2.9-alpine'
-DEFAULT_BACKEND_IMAGE = 'personal-agent:local'
+DEFAULT_BACKEND_IMAGE = 'open-personal-agent:local'
+ALLOWED_OWNER_PROJECTS = frozenset({'open-personal-agent', 'personal-agent'})
+DEFAULT_OWNER_BACKEND_CONTAINERS = ('open-personal-agent-backend-1', 'personal-agent-backend-1')
 
 OWNER_RESERVE_RAM_MIB = 512
 OWNER_RESERVE_DISK_BYTES = 2 * 1024 * 1024 * 1024
@@ -81,6 +83,8 @@ WECHAT_HOST_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9]
 
 BILLING_SERVICE_NAME = 'billing-gateway'
 BILLING_CONTAINER_NAME = 'pa-billing-gateway'
+PAY_PORTAL_SERVICE_NAME = 'pay-portal'
+PAY_PORTAL_CONTAINER_NAME = 'pa-pay-portal'
 BILLING_EGRESS_NETWORK_NAME = 'pa-billing-egress'
 BILLING_INGRESS_NETWORK_NAME = 'pa-billing-ingress'
 BILLING_PAY_ALIAS = 'pa-billing-pay'
@@ -88,10 +92,25 @@ BILLING_PAY_PORT = 8791
 DEFAULT_BILLING_INGRESS_SUBNET = '172.29.250.0/24'
 DEFAULT_PAY_MAX_ACTIVE_TENANTS = 10
 BILLING_GATEWAY_URL = 'http://pa-billing-gateway:8790/v1'
+BILLING_UPSTREAM_MOUNT = '/run/billing-upstream'
+TENANT_CONFIG_MOUNT = '/run/personal-agent'
+TENANT_CONFIG_CONTROL_FILES = (
+    'admin.token',
+    'mcp.token',
+    'mcp_policy.json',
+    'billing.key',
+    'bridge.token',
+    'wechat_bind.token',
+)
+TENANT_CONFIG_MIGRATION_STATE_NAME = '.config-migration.json'
 BILLING_MEM_MB = 128
 BILLING_MEMSWAP_MB = 192
 BILLING_CPUS = '0.25'
 BILLING_PIDS_LIMIT = 64
+PAY_PORTAL_MEM_MB = 128
+PAY_PORTAL_MEMSWAP_MB = 192
+PAY_PORTAL_CPUS = '0.25'
+PAY_PORTAL_PIDS_LIMIT = 64
 PAY_ORDER_ID_RE = re.compile(r'^[A-Za-z0-9_-]{8,64}$')
 VALID_PAY_MODES = frozenset({'alipay_prod', 'alipay_sandbox', 'manual_qr'})
 
@@ -153,6 +172,7 @@ TENANT_BLOCKED_PATHS = (
     '/api/feedback', '/api/feedback/*',
     '/api/messages', '/api/wechat', '/api/wechat/*',
     '/api/outbox', '/api/outbox/*',
+    '/api/downloads', '/api/downloads/*',
     '/api/v1/im', '/api/v1/im/*',
     '/api/admin', '/api/admin/*',
 )
@@ -344,12 +364,13 @@ def _fsync_dir(path: Path) -> None:
 
 
 def _check_no_symlink_components(path: Path, label: str) -> None:
+    is_macos_host = sys.platform == 'darwin' or (hasattr(os, 'uname') and os.uname().sysname == 'Darwin')
     cur = Path(path.anchor) if path.is_absolute() else Path('.')
     parts = path.parts[1:] if path.is_absolute() else path.parts
     for part in parts:
         cur = cur / part
         if os.path.lexists(cur) and cur.is_symlink():
-            if sys.platform == 'darwin' and str(cur) in ('/var', '/tmp', '/etc') and os.lstat(cur).st_uid == 0:
+            if is_macos_host and str(cur) in ('/var', '/tmp', '/etc') and os.lstat(cur).st_uid == 0:
                 continue
             raise TenantError(f'{label}路径不能包含符号链接：{cur}')
 
@@ -662,22 +683,54 @@ def _read_db_device_hashes(db_path: Path) -> set[str]:
         raise TenantError(f'读取设备令牌哈希失败（{db_path}）：{exc}') from exc
 
 
+def _tenant_control_read_path(directory: Path, name: str) -> Path:
+    """A v1 registry may outlive partial removal of runtime files after config publication."""
+    path = directory / name
+    if (directory.name == 'runtime' and not os.path.lexists(path)
+            and os.path.lexists(directory.parent / TENANT_CONFIG_MIGRATION_STATE_NAME)):
+        path = directory.parent / 'config' / name
+        _check_no_symlink_components(path, '租户迁移凭据')
+    return path
+
+
 def _collect_state_dir_credentials(
-    runtime_dir: Path, *, tenant: bool, peer_hashes: set[str] | None = None,
+    runtime_dir: Path,
+    *,
+    tenant: bool,
+    config_dir: Path | None = None,
+    peer_hashes: set[str] | None = None,
 ) -> tuple[set[str], set[str]]:
     """Collect every configured role and device credential before issuing a new token."""
     tokens: set[str] = set()
     hashes: set[str] = set()
     if runtime_dir.is_symlink() or not runtime_dir.is_dir():
         raise TenantError(f'状态目录无效或为符号链接：{runtime_dir}')
+    cred_dir = runtime_dir
+    if tenant and config_dir is not None:
+        if config_dir.is_symlink() or not config_dir.is_dir():
+            raise TenantError(f'租户只读配置目录无效或为符号链接：{config_dir}')
+        if _paths_overlap(runtime_dir, config_dir):
+            raise TenantError('租户配置目录不得与运行目录重叠')
+        # Fail closed if any control-plane shadow file lingers in RW runtime/.
+        for shadow in TENANT_CONFIG_CONTROL_FILES:
+            if os.path.lexists(runtime_dir / shadow):
+                raise TenantError(f'租户可写运行目录残留控制面影子文件：{shadow}')
+        cred_dir = config_dir
     if tenant:
-        for name in ('harnesses.json', 'gemini_api.json', 'search_provider.json', 'runner.token', 'metrics.token'):
-            if os.path.lexists(runtime_dir / name):
-                raise TenantError(f'租户运行目录含有主实例配置：{name}')
-    for fname in ('admin.token', 'mcp.token', 'bridge.token', 'billing.key', 'runner.token', 'metrics.token'):
-        fpath = runtime_dir / fname
+        check_dirs = (runtime_dir, config_dir) if config_dir is not None else (runtime_dir,)
+        for d in check_dirs:
+            for name in ('harnesses.json', 'gemini_api.json', 'search_provider.json', 'runner.token', 'metrics.token'):
+                if os.path.lexists(d / name):
+                    raise TenantError(f'租户目录含有主实例配置：{name}')
+    token_files = (
+        ('admin.token', 'mcp.token', 'bridge.token', 'billing.key', 'wechat_bind.token')
+        if tenant
+        else ('admin.token', 'mcp.token', 'bridge.token', 'billing.key', 'wechat_bind.token', 'runner.token', 'metrics.token')
+    )
+    for fname in token_files:
+        fpath = _tenant_control_read_path(cred_dir, fname) if tenant else cred_dir / fname
         try:
-            tok = read_strict_token_file(fpath, f'{runtime_dir.name}/{fname}', mode=0o600 if tenant else None)
+            tok = read_strict_token_file(fpath, f'{cred_dir.name}/{fname}', mode=0o600 if tenant else None)
         except FileNotFoundError:
             if tenant and fname in ('admin.token', 'mcp.token'):
                 raise TenantError(f'租户缺少凭据文件：{fpath}') from None
@@ -723,7 +776,7 @@ def _collect_state_dir_credentials(
                 raise TenantError('search_provider.json 的 provider 不受支持')
             prohibited_search_names = {
                 'admin.token', 'metrics.token', 'runner.token', 'mcp.token', 'bridge.token',
-                'billing.key', 'backup.key', 'claim_seal.key',
+                'wechat_bind.token', 'billing.key', 'backup.key', 'claim_seal.key',
                 'mcp_policy.json', 'model.json', 'harnesses.json', 'gemini_api.json', 'search_provider.json',
                 'upstream.json', 'alipay.json', 'plans.json', 'capacity.json', 'registry.json', 'applied.json',
                 'state.sqlite3', 'state.sqlite3-wal', 'state.sqlite3-shm',
@@ -1046,6 +1099,23 @@ def _validate_registry_doc(doc: Any) -> dict[str, Any]:
         provision_order_id = str(entry.get('provision_order_id') or '').strip()
         if provision_order_id and not PAY_ORDER_ID_RE.fullmatch(provision_order_id):
             raise TenantError(f'租户 {tid} provision_order_id 格式无效')
+        config_layout_version = entry.get('config_layout_version', 1)
+        if type(config_layout_version) is not int or config_layout_version not in (1, 2):
+            raise TenantError(f'租户 {tid} config_layout_version 无效')
+        keep_legacy_config_layout = entry.get('keep_legacy_config_layout', False)
+        if type(keep_legacy_config_layout) is not bool:
+            raise TenantError(f'租户 {tid} keep_legacy_config_layout 必须为布尔值')
+        legacy_mcp_bind_allowed = entry.get('legacy_mcp_bind_allowed')
+        if legacy_mcp_bind_allowed is None:
+            legacy_mcp_bind_allowed = (config_layout_version == 1)
+        elif type(legacy_mcp_bind_allowed) is not bool:
+            raise TenantError(f'租户 {tid} legacy_mcp_bind_allowed 必须为布尔值')
+        bridge_token_revision = entry.get('bridge_token_revision', 0)
+        if type(bridge_token_revision) is not int or bridge_token_revision < 0:
+            raise TenantError(f'租户 {tid} bridge_token_revision 无效')
+        wechat_bind_token_revision = entry.get('wechat_bind_token_revision', 0)
+        if type(wechat_bind_token_revision) is not int or wechat_bind_token_revision < 0:
+            raise TenantError(f'租户 {tid} wechat_bind_token_revision 无效')
         validated[tid] = {
             'id': tid,
             'instance_id': instance_id,
@@ -1063,6 +1133,11 @@ def _validate_registry_doc(doc: Any) -> dict[str, Any]:
             'pids_limit': pids_limit,
             'proactive_scheduler': sched,
             'model_revision': model_revision,
+            'config_layout_version': config_layout_version,
+            'keep_legacy_config_layout': keep_legacy_config_layout,
+            'legacy_mcp_bind_allowed': legacy_mcp_bind_allowed,
+            'bridge_token_revision': bridge_token_revision,
+            'wechat_bind_token_revision': wechat_bind_token_revision,
             'wechat_enabled': wechat_enabled,
             'wechat_disabled_by_admin': wechat_disabled_by_admin,
             'wechat_revision': wechat_revision,
@@ -1088,6 +1163,21 @@ def _validate_registry_doc(doc: Any) -> dict[str, Any]:
             if type(b_enabled) is not bool:
                 raise TenantError('registry.json billing.enabled 必须为布尔值')
             b_image = validate_image_ref(billing_raw.get('image', '')) if billing_raw.get('image') else ''
+            b_prev_image = billing_raw.get('previous_image', '')
+            if not isinstance(b_prev_image, str):
+                raise TenantError('registry.json billing.previous_image 无效')
+            if b_prev_image:
+                b_prev_image = validate_image_ref(b_prev_image)
+            p_image = billing_raw.get('portal_image', '')
+            if not isinstance(p_image, str):
+                raise TenantError('registry.json billing.portal_image 无效')
+            if p_image:
+                p_image = validate_image_ref(p_image)
+            p_prev_image = billing_raw.get('portal_previous_image', '')
+            if not isinstance(p_prev_image, str):
+                raise TenantError('registry.json billing.portal_previous_image 无效')
+            if p_prev_image:
+                p_prev_image = validate_image_ref(p_prev_image)
             b_uid = billing_raw.get('uid')
             b_gid = billing_raw.get('gid')
             if b_enabled:
@@ -1122,12 +1212,18 @@ def _validate_registry_doc(doc: Any) -> dict[str, Any]:
             pay_rev = billing_raw.get('pay_revision', 0)
             if type(pay_rev) is not int or pay_rev < 0:
                 raise TenantError('registry.json billing.pay_revision 无效')
+            pay_wap_enabled = billing_raw.get('pay_wap_enabled', False)
+            if type(pay_wap_enabled) is not bool:
+                raise TenantError('registry.json billing.pay_wap_enabled 必须为布尔值')
             auth_sync_seq = billing_raw.get('auth_sync_seq', 0)
             if type(auth_sync_seq) is not int or auth_sync_seq < 0:
                 raise TenantError('registry.json billing.auth_sync_seq 无效')
             billing_val = {
                 'enabled': b_enabled,
                 'image': b_image,
+                'previous_image': b_prev_image,
+                'portal_image': p_image,
+                'portal_previous_image': p_prev_image,
                 'uid': b_uid if isinstance(b_uid, int) else 0,
                 'gid': b_gid if isinstance(b_gid, int) else 0,
                 'model': b_model,
@@ -1139,6 +1235,7 @@ def _validate_registry_doc(doc: Any) -> dict[str, Any]:
                 'pay_max_active_tenants': pay_max,
                 'pay_ingress_subnet': pay_subnet,
                 'pay_revision': pay_rev,
+                'pay_wap_enabled': pay_wap_enabled,
                 'auth_sync_seq': auth_sync_seq,
             }
     out_doc: dict[str, Any] = {'version': 1, 'tenants': validated, 'retired_token_hashes': retired}
@@ -1196,6 +1293,34 @@ def tenant_runtime_dir(tenants_root: Path, tenant_id: str) -> Path:
     return path
 
 
+def tenant_config_dir(tenants_root: Path, tenant_id: str) -> Path:
+    tid = validate_tenant_id(tenant_id)
+    path = tenants_root / 'tenants' / tid / 'config'
+    _check_no_symlink_components(path, '租户只读配置目录')
+    return path
+
+
+def _tenant_uses_split_config(
+    tenants_root: Path,
+    tid: str,
+    entry: dict[str, Any] | None = None,
+) -> bool:
+    if entry is not None:
+        return int(entry.get('config_layout_version') or 1) >= 2
+    cdir = tenant_config_dir(tenants_root, tid)
+    return os.path.lexists(cdir) and cdir.is_dir()
+
+
+def _tenant_control_dir(
+    tenants_root: Path,
+    tid: str,
+    entry: dict[str, Any] | None = None,
+) -> Path:
+    if _tenant_uses_split_config(tenants_root, tid, entry):
+        return tenant_config_dir(tenants_root, tid)
+    return tenant_runtime_dir(tenants_root, tid)
+
+
 def tenant_wechat_dir(tenants_root: Path, tenant_id: str) -> Path:
     tid = validate_tenant_id(tenant_id)
     path = tenants_root / 'tenants' / tid / 'wechat'
@@ -1207,6 +1332,16 @@ def billing_state_dir(tenants_root: Path) -> Path:
     path = tenants_root / 'billing'
     _check_no_symlink_components(path, '计费网关状态目录')
     return path
+
+
+def billing_private_dir(tenants_root: Path) -> Path:
+    path = tenants_root / 'billing-private'
+    _check_no_symlink_components(path, '计费网关私有上游目录')
+    return path
+
+
+def _effective_portal_image(bcfg: dict[str, Any]) -> str:
+    return str(bcfg.get('portal_image') or bcfg.get('image') or '').strip()
 
 
 def tenant_container_name(tenant_id: str) -> str:
@@ -1254,6 +1389,12 @@ def _pay_ingress_ip_from_subnet(subnet_cidr: str) -> str:
     return str(net.network_address + 10)
 
 
+def _pay_portal_ingress_ip_from_subnet(subnet_cidr: str) -> str:
+    """Dedicated static ingress IP (.11) for standalone pa-pay-portal so legacy .10 gateway cutover never collides."""
+    net = ipaddress.ip_network(_validate_pay_ingress_subnet(subnet_cidr), strict=True)
+    return str(net.network_address + 11)
+
+
 def _allocate_subnet_index(reg: dict[str, Any], applied: dict[str, Any]) -> int:
     used = {int(t['subnet_index']) for t in reg['tenants'].values()}
     used.update(applied.get('managed_subnets', {}).values())
@@ -1269,6 +1410,7 @@ def _collect_all_forbidden_credentials(
     *,
     target_tenant: str | None = None,
     replacing_file: str | None = None,
+    exclude_target_credentials: bool = False,
     owner_state_dir: Path | None = None,
 ) -> tuple[set[str], set[str], bool]:
     """Collect credentials across peers + owner for collision checks."""
@@ -1280,10 +1422,16 @@ def _collect_all_forbidden_credentials(
     retained_hashes = set()
     for tid in peer_ids:
         rdir = tenant_runtime_dir(tenants_root, tid)
-        ptoks, phashes = _collect_state_dir_credentials(rdir, tenant=True)
-        if tid == target_tenant and replacing_file and os.path.lexists(rdir / replacing_file):
+        peer_entry = reg['tenants'].get(tid)
+        if tid == target_tenant and exclude_target_credentials:
+            hashes.update((peer_entry or {}).get('revoked_token_hashes', ()))
+            continue
+        cdir = tenant_config_dir(tenants_root, tid) if _tenant_uses_split_config(tenants_root, tid, peer_entry) else None
+        ptoks, phashes = _collect_state_dir_credentials(rdir, tenant=True, config_dir=cdir)
+        ctrl_dir = cdir if cdir is not None else rdir
+        if tid == target_tenant and replacing_file and os.path.lexists(ctrl_dir / replacing_file):
             # The collector already rejected duplicate roles and paired devices in this tenant.
-            replaced = read_strict_token_file(rdir / replacing_file, replacing_file, mode=0o600)
+            replaced = read_strict_token_file(ctrl_dir / replacing_file, replacing_file, mode=0o600)
             phashes = phashes - {sha256_text(replaced)}
             ptoks = ptoks - {replaced}
         retained_hashes.update(phashes)
@@ -1429,28 +1577,43 @@ def _registry_policy(entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _verify_activation(runtime: Path, entry: dict[str, Any]) -> set[str]:
+def _verify_activation(
+    runtime: Path,
+    entry: dict[str, Any],
+    *,
+    config_dir: Path | None = None,
+) -> set[str]:
     tid = entry['id']
     verify_sqlite_tenant_marker(runtime / 'state.sqlite3', tid)
+    use_split = int(entry.get('config_layout_version') or 1) >= 2
+    if use_split and config_dir is None:
+        config_dir = runtime.parent / 'config'
+    ctrl_dir = config_dir if use_split else runtime
+    assert ctrl_dir is not None
     try:
-        _, hashes = _collect_state_dir_credentials(runtime, tenant=True)
-        raw = read_regular_file_bounded(runtime / 'mcp_policy.json', max_bytes=32768, label='mcp_policy.json', mode=0o600)
+        _, hashes = _collect_state_dir_credentials(runtime, tenant=True, config_dir=config_dir if use_split else None)
+        raw = read_regular_file_bounded(_tenant_control_read_path(ctrl_dir, 'mcp_policy.json'), max_bytes=32768, label='mcp_policy.json', mode=0o600)
     except FileNotFoundError as exc:
         raise TenantError(f'租户 {tid} 缺少 MCP 凭据或策略') from exc
     if entry.get('wechat_enabled'):
-        bridge_path = runtime / 'bridge.token'
+        bridge_path = _tenant_control_read_path(ctrl_dir, 'bridge.token')
         if not os.path.lexists(bridge_path):
             raise TenantError(f'租户 {tid} 已启用微信但缺少 bridge.token，请重新完成微信绑定或轮换桥接令牌')
         btok = read_strict_token_file(bridge_path, f'{tid}/bridge.token', mode=0o600)
         if sha256_text(btok) in entry['revoked_token_hashes']:
             raise TenantError(f'租户 {tid} 的微信桥接令牌已吊销，请先轮换 bridge.token')
     if entry.get('billing_mode') == 'managed':
-        bkey_path = runtime / 'billing.key'
+        bkey_path = _tenant_control_read_path(ctrl_dir, 'billing.key')
         if not os.path.lexists(bkey_path):
             raise TenantError(f'租户 {tid} 已启用托管计费但缺少 billing.key，请重新执行 billing enable 或 rotate-key')
         bkey = read_strict_token_file(bkey_path, f'{tid}/billing.key', mode=0o600)
         if sha256_text(bkey) in entry['revoked_token_hashes']:
             raise TenantError(f'租户 {tid} 的托管计费虚拟密钥已吊销，请先轮换 billing.key')
+    wb_path = _tenant_control_read_path(ctrl_dir, 'wechat_bind.token')
+    if os.path.lexists(wb_path):
+        wbtok = read_strict_token_file(wb_path, f'{tid}/wechat_bind.token', mode=0o600)
+        if sha256_text(wbtok) in entry['revoked_token_hashes']:
+            raise TenantError(f'租户 {tid} 的微信重连凭据已吊销，请先轮换 wechat_bind.token')
     if hashes.intersection(entry['revoked_token_hashes']):
         raise TenantError(f'租户 {tid} 的凭据已吊销，请先轮换令牌')
     policy = parse_strict_json(raw, 'mcp_policy.json')
@@ -1509,33 +1672,63 @@ def _write_policy_file(
     return doc
 
 
-def _bootstrap_offline(runtime: Path, tid: str, grants: list[str], uid: int, gid: int) -> None:
-    def initialize(path: Path, **identity: Any) -> None:
+def _bootstrap_offline(
+    runtime: Path,
+    tid: str,
+    grants: list[str],
+    uid: int,
+    gid: int,
+    *,
+    config_dir: Path | None = None,
+) -> None:
+    def initialize(rt_path: Path, cfg_path: Path | None, **identity: Any) -> None:
+        cmd = [
+            sys.executable, '-I', str(REPO_ROOT / 'ops' / 'cloud_entry.py'), 'init-tenant',
+            '--state-dir', str(rt_path), '--tenant-id', tid, '--grants', ','.join(grants),
+        ]
+        if cfg_path is not None:
+            cmd.extend(['--config-dir', str(cfg_path)])
         proc = subprocess.run(
-            [sys.executable, '-I', str(REPO_ROOT / 'ops' / 'cloud_entry.py'), 'init-tenant',
-             '--state-dir', str(path), '--tenant-id', tid, '--grants', ','.join(grants)],
-            cwd=str(REPO_ROOT), env={'PATH': os.defpath, 'PYTHONIOENCODING': 'utf-8'},
+            cmd,
+            cwd=str(REPO_ROOT), env={'PATH': os.defpath, 'PYTHONIOENCODING': 'utf-8',
+                                    'PA_TENANT_MODE': '1', 'PA_TENANT_ID': tid},
             capture_output=True, text=True, timeout=60.0, **identity,
         )
         if proc.returncode:
             raise TenantError(f'离线初始化租户失败：{(proc.stderr or proc.stdout).strip()[:400]}')
 
     if os.geteuid() != 0:
-        initialize(runtime)
+        initialize(runtime, config_dir)
         return
     # The private control-plane ancestors may belong to root. Give the child its
     # own traversable directory and run repository code with the container IDs.
     with tempfile.TemporaryDirectory(prefix='pa-init-', dir='/tmp') as tmp:
         parent = Path(tmp)
         parent.chmod(0o711)
-        scratch = parent / 'runtime'
-        scratch.mkdir(mode=0o700)
-        os.chown(scratch, uid, gid)
-        initialize(scratch, user=uid, group=gid, extra_groups=[])
-        if (scratch / 'state.sqlite3-wal').is_file() and (scratch / 'state.sqlite3-wal').stat().st_size:
+        scratch_rt = parent / 'runtime'
+        scratch_rt.mkdir(mode=0o700)
+        os.chown(scratch_rt, uid, gid)
+        scratch_cfg: Path | None = None
+        if config_dir is not None:
+            scratch_cfg = parent / 'config'
+            scratch_cfg.mkdir(mode=0o700)
+            os.chown(scratch_cfg, uid, gid)
+        initialize(scratch_rt, scratch_cfg, user=uid, group=gid, extra_groups=[])
+        if (scratch_rt / 'state.sqlite3-wal').is_file() and (scratch_rt / 'state.sqlite3-wal').stat().st_size:
             raise TenantError('离线初始化的数据库尚未完成 WAL checkpoint')
-        for name, limit in (('state.sqlite3', 64 * 1024 * 1024), ('admin.token', 4096), ('mcp.token', 4096)):
-            atomic_write_private(runtime / name, read_regular_file_bounded(scratch / name, max_bytes=limit, label=name))
+        atomic_write_private(
+            runtime / 'state.sqlite3',
+            read_regular_file_bounded(scratch_rt / 'state.sqlite3', max_bytes=64 * 1024 * 1024, label='state.sqlite3'),
+        )
+        os.chown(runtime / 'state.sqlite3', uid, gid)
+        src_ctrl = scratch_cfg if scratch_cfg is not None else scratch_rt
+        dst_ctrl = config_dir if config_dir is not None else runtime
+        for name in ('admin.token', 'mcp.token'):
+            atomic_write_private(
+                dst_ctrl / name,
+                read_regular_file_bounded(src_ctrl / name, max_bytes=4096, label=name),
+            )
+            os.chown(dst_ctrl / name, uid, gid)
         inbox = runtime / 'inbox-files'
         inbox.mkdir(mode=0o700)
         os.chown(inbox, uid, gid)
@@ -1614,12 +1807,15 @@ def create_tenant(
         # Stage in a fresh isolated directory; publish atomically only after full verification!
         stage_parent = Path(tempfile.mkdtemp(prefix=f'.stage-{tid}-', dir=str(tenants_dir)))
         stage_rt = stage_parent / 'runtime'
+        stage_cfg = stage_parent / 'config'
         stage_rt.mkdir(mode=0o700)
+        stage_cfg.mkdir(mode=0o700)
         try:
             if os.geteuid() == 0 or eff_gid != stage_rt.stat().st_gid:
                 os.chown(stage_rt, eff_uid, eff_gid)
+                os.chown(stage_cfg, eff_uid, eff_gid)
             if offline_bootstrap:
-                _bootstrap_offline(stage_rt, tid, grants_clean, eff_uid, eff_gid)
+                _bootstrap_offline(stage_rt, tid, grants_clean, eff_uid, eff_gid, config_dir=stage_cfg)
             else:
                 _run_cmd(
                     _docker_cmd(docker_bin) + [
@@ -1630,19 +1826,22 @@ def create_tenant(
                         '--cap-drop=ALL',
                         '--security-opt', 'no-new-privileges:true',
                         '--user', f'{eff_uid}:{eff_gid}',
+                        '-e', 'PA_TENANT_MODE=1', '-e', f'PA_TENANT_ID={tid}',
                         '-v', f'{stage_rt}:/data/runtime',
+                        '-v', f'{stage_cfg}:{TENANT_CONFIG_MOUNT}',
                         pinned_image,
                         'python', '-m', 'ops.cloud_entry', 'init-tenant',
                         '--state-dir', '/data/runtime',
+                        '--config-dir', TENANT_CONFIG_MOUNT,
                         '--tenant-id', tid,
                         '--grants', ','.join(grants_clean),
                     ],
                     timeout=90.0,
                 )
 
-            # Enforce requested policy (origins, allow_admin_access, max_concurrency) and verify DB marker!
+            # Enforce requested policy (origins, allow_admin_access, max_concurrency) in RO config/ and verify DB marker!
             _write_policy_file(
-                stage_rt,
+                stage_cfg,
                 grants=grants_clean,
                 allowed_origins=origins_clean,
                 allow_admin_access=allow_admin_access,
@@ -1650,24 +1849,33 @@ def create_tenant(
             )
             db_info = verify_sqlite_tenant_marker(stage_rt / 'state.sqlite3', tid)
 
-            # Guarantee brand-new admin.token & mcp.token have zero collisions with peers or owner.
-            admin_tok = read_strict_token_file(stage_rt / 'admin.token', 'admin.token')
+            # Guarantee brand-new admin.token, mcp.token & wechat_bind.token have zero collisions with peers or owner.
+            admin_tok = read_strict_token_file(stage_cfg / 'admin.token', 'admin.token')
             if admin_tok in forbidden_tokens or sha256_text(admin_tok) in forbidden_hashes:
                 admin_tok = _generate_unique_token(forbidden_tokens, forbidden_hashes)
-                atomic_write_private(stage_rt / 'admin.token', admin_tok + '\n', mode=0o600)
+                atomic_write_private(stage_cfg / 'admin.token', admin_tok + '\n', mode=0o600)
             forbidden_tokens.add(admin_tok)
             forbidden_hashes.add(sha256_text(admin_tok))
 
-            mcp_tok = read_strict_token_file(stage_rt / 'mcp.token', 'mcp.token')
+            mcp_tok = read_strict_token_file(stage_cfg / 'mcp.token', 'mcp.token')
             if mcp_tok in forbidden_tokens or sha256_text(mcp_tok) in forbidden_hashes:
                 mcp_tok = _generate_unique_token(forbidden_tokens, forbidden_hashes)
-                atomic_write_private(stage_rt / 'mcp.token', mcp_tok + '\n', mode=0o600)
+                atomic_write_private(stage_cfg / 'mcp.token', mcp_tok + '\n', mode=0o600)
+            forbidden_tokens.add(mcp_tok)
+            forbidden_hashes.add(sha256_text(mcp_tok))
 
-            for fname in ('admin.token', 'mcp.token', 'mcp_policy.json', 'state.sqlite3'):
-                fpath = stage_rt / fname
+            wb_tok = _generate_unique_token(forbidden_tokens, forbidden_hashes, prefix='pa-wb-')
+            atomic_write_private(stage_cfg / 'wechat_bind.token', wb_tok + '\n', mode=0o600)
+
+            for fname in ('admin.token', 'mcp.token', 'mcp_policy.json', 'wechat_bind.token'):
+                fpath = stage_cfg / fname
                 os.chmod(fpath, 0o600)
                 if os.geteuid() == 0 or fpath.stat().st_gid != eff_gid:
                     os.chown(fpath, eff_uid, eff_gid)
+            db_fpath = stage_rt / 'state.sqlite3'
+            os.chmod(db_fpath, 0o600)
+            if os.geteuid() == 0 or db_fpath.stat().st_gid != eff_gid:
+                os.chown(db_fpath, eff_uid, eff_gid)
 
             # Atomic publish of staged tenant directory
             if os.geteuid() == 0:
@@ -1697,6 +1905,11 @@ def create_tenant(
             'cpus': cpus_clean,
             'pids_limit': pids_limit,
             'proactive_scheduler': bool(proactive_scheduler),
+            'config_layout_version': 2,
+            'keep_legacy_config_layout': False,
+            'legacy_mcp_bind_allowed': False,
+            'bridge_token_revision': 0,
+            'wechat_bind_token_revision': 1,
             'wechat_enabled': False,
             'wechat_revision': 0,
             'wechat_owner_id_hash': '',
@@ -1724,14 +1937,320 @@ def create_tenant(
             'tenant_id': tid,
             'instance_id': eff_iid,
             'status': initial_status,
+            'config_layout_version': 2,
+            'config_dir': str(final_tenant_dir / 'config'),
             'runtime_dir': str(final_tenant_dir / 'runtime'),
             'subnet': tenant_subnet(subnet_idx),
             'image': pinned_image,
             'grants': grants_clean,
             'db_verified': db_info,
             'owner_collision_checked': owner_checked,
-            'admin_token_path': str(final_tenant_dir / 'runtime' / 'admin.token'),
-            'mcp_token_path': str(final_tenant_dir / 'runtime' / 'mcp.token'),
+            'admin_token_path': str(final_tenant_dir / 'config' / 'admin.token'),
+            'mcp_token_path': str(final_tenant_dir / 'config' / 'mcp.token'),
+            'wechat_bind_token_path': str(final_tenant_dir / 'config' / 'wechat_bind.token'),
+        }
+
+
+def _config_migration_journal_path(tenants_root: Path, tid: str) -> Path:
+    path = tenants_root / 'tenants' / validate_tenant_id(tid) / TENANT_CONFIG_MIGRATION_STATE_NAME
+    _check_no_symlink_components(path, '租户配置迁移记录')
+    return path
+
+
+def _read_migration_controls(
+    root: Path, entry: dict[str, Any],
+) -> tuple[dict[str, bytes], set[str]]:
+    """Validate the complete source set before any tenant is migrated, including interrupted copies."""
+    tid = entry['id']
+    rdir = tenant_runtime_dir(root, tid)
+    cdir = tenant_config_dir(root, tid)
+    if os.path.lexists(cdir) and (cdir.is_symlink() or not cdir.is_dir()):
+        raise TenantError(f'租户 {tid} config 路径不是普通目录：{cdir}')
+
+    # Validate runtime source files (and check byte-equality if config/ already exists from an interrupted migration).
+    control_present: dict[str, bytes] = {}
+    for fname in TENANT_CONFIG_CONTROL_FILES:
+        rt_f = rdir / fname
+        cfg_f = cdir / fname
+        rt_exists = os.path.lexists(rt_f)
+        cfg_exists = os.path.lexists(cfg_f)
+        max_b = 32768 if fname == 'mcp_policy.json' else 4096
+        if rt_exists and cfg_exists:
+            rt_raw = read_regular_file_bounded(rt_f, max_bytes=max_b, label=f'runtime/{fname}', mode=0o600)
+            cfg_raw = read_regular_file_bounded(cfg_f, max_bytes=max_b, label=f'config/{fname}', mode=0o600)
+            if rt_raw != cfg_raw:
+                raise TenantError(
+                    f'租户 {tid} 的 runtime/{fname} 与 config/{fname} 内容不一致，拒绝自动选择（请人工核对）'
+                )
+            control_present[fname] = cfg_raw
+        elif cfg_exists:
+            control_present[fname] = read_regular_file_bounded(cfg_f, max_bytes=max_b, label=f'config/{fname}', mode=0o600)
+        elif rt_exists:
+            control_present[fname] = read_regular_file_bounded(rt_f, max_bytes=max_b, label=f'runtime/{fname}', mode=0o600)
+
+    for req_name in ('admin.token', 'mcp.token', 'mcp_policy.json'):
+        if req_name not in control_present:
+            raise TenantError(f'租户 {tid} 迁移前缺少必要控制面文件：{req_name}')
+    if entry.get('billing_mode') == 'managed' and 'billing.key' not in control_present:
+        raise TenantError(f'租户 {tid} 已启用托管计费但缺少 billing.key')
+    if entry.get('wechat_enabled') and 'bridge.token' not in control_present:
+        raise TenantError(f'租户 {tid} 已启用微信但缺少 bridge.token')
+
+    # Verify policy matches registry and tokens pass strict format & revocation/collision checks.
+    pol_doc = parse_strict_json(control_present['mcp_policy.json'], 'mcp_policy.json')
+    if (not isinstance(pol_doc, dict) or type(pol_doc.get('allow_admin_access')) is not bool
+            or type(pol_doc.get('max_concurrency')) is not int or pol_doc != _registry_policy(entry)):
+        raise TenantError(f'租户 {tid} 的 mcp_policy.json 与注册表不一致，拒绝迁移')
+    revoked = set(entry.get('revoked_token_hashes') or ())
+    seen_toks: set[str] = set()
+    for tname in ('admin.token', 'mcp.token', 'billing.key', 'bridge.token', 'wechat_bind.token'):
+        if tname not in control_present:
+            continue
+        try:
+            tok = control_present[tname].decode('utf-8').strip()
+        except UnicodeDecodeError as exc:
+            raise TenantError(f'租户 {tid} 控制面令牌 {tname} 编码无效') from exc
+        if len(tok) < 32 or not tok.isascii() or not tok.isprintable() or any(ch.isspace() for ch in tok):
+            raise TenantError(f'租户 {tid} 控制面令牌 {tname} 格式无效')
+        if tok in seen_toks:
+            raise TenantError(f'租户 {tid} 角色凭据重复：{tname}')
+        if sha256_text(tok) in revoked:
+            raise TenantError(f'租户 {tid} 凭据 {tname} 已吊销，请先轮换再迁移')
+        seen_toks.add(tok)
+
+    return control_present, seen_toks
+
+
+def _migrate_tenant_config_locked(
+    root: Path,
+    reg: dict[str, Any],
+    tid: str,
+    *,
+    owner_state_dir: Path | None = None,
+    ensure_wechat_bind_token: bool = True,
+) -> dict[str, Any]:
+    """Idempotently and crash-safely migrate a legacy v1 tenant's control-plane files from runtime/ into RO config/.
+
+    Preserves exact original admin.token, mcp.token, mcp_policy.json, billing.key, bridge.token (ZERO credential
+    churn), rejects any inconsistent duplicate shadow files fail-closed, honors container UID/GID under sudo, and
+    preserves the registered legacy MCP reconnect policy.
+    """
+    if tid not in reg['tenants']:
+        raise TenantError(f'租户 {tid} 不存在')
+    entry = reg['tenants'][tid]
+    rdir = tenant_runtime_dir(root, tid)
+    cdir = tenant_config_dir(root, tid)
+    tdir = rdir.parent
+    jpath = _config_migration_journal_path(root, tid)
+    backup_dir = tdir / '.config-legacy-backup'
+    verify_sqlite_tenant_marker(rdir / 'state.sqlite3', tid)
+
+    # Check if already cleanly on v2 with no in-flight migration journal.
+    if int(entry.get('config_layout_version') or 1) >= 2 and not os.path.lexists(jpath):
+        if not cdir.is_dir() or cdir.is_symlink():
+            raise TenantError(f'租户 {tid} 已标记为 v2 只读配置布局但 config 目录缺失：{cdir}')
+        for shadow in TENANT_CONFIG_CONTROL_FILES:
+            if os.path.lexists(rdir / shadow):
+                raise TenantError(f'租户 {tid} 运行目录存在禁止的控制面影子文件：{shadow}')
+        if ensure_wechat_bind_token and not os.path.lexists(cdir / 'wechat_bind.token'):
+            _ensure_wechat_bind_token_locked(root, reg, tid, owner_state_dir=owner_state_dir, force_rotate=False)
+            save_registry(root, reg)
+        return {'ok': True, 'tenant_id': tid, 'migrated': False, 'config_layout_version': 2}
+
+    uid, gid = int(entry['uid']), int(entry['gid'])
+    control_present, seen_toks = _read_migration_controls(root, entry)
+    # Check collisions with peers & owner before publishing config/.
+    forbidden_tokens, forbidden_hashes, _ = _collect_all_forbidden_credentials(
+        root, reg, target_tenant=tid, exclude_target_credentials=True, owner_state_dir=owner_state_dir,
+    )
+    own_hashes = {sha256_text(t) for t in seen_toks}
+    forbidden_hashes.update(_read_db_device_hashes(rdir / 'state.sqlite3'))
+    if own_hashes & forbidden_hashes:
+        raise TenantError(f'租户 {tid} 角色凭据与主实例、其他租户、吊销记录或已配对设备令牌冲突')
+    if ensure_wechat_bind_token and 'wechat_bind.token' not in control_present:
+        wb_tok = _generate_unique_token(forbidden_tokens | seen_toks, forbidden_hashes | own_hashes, prefix='pa-wb-')
+        control_present['wechat_bind.token'] = (wb_tok + '\n').encode('utf-8')
+        entry['wechat_bind_token_revision'] = max(1, int(entry.get('wechat_bind_token_revision') or 0) + 1)
+    elif 'wechat_bind.token' in control_present and not entry.get('wechat_bind_token_revision'):
+        # Crash after publishing config/ but before saving the initial revision.
+        entry['wechat_bind_token_revision'] = 1
+
+    manifest = {fname: hashlib.sha256(raw).hexdigest() for fname, raw in sorted(control_present.items())}
+    journal_doc = {
+        'version': 1,
+        'tenant_id': tid,
+        'instance_id': entry.get('instance_id', ''),
+        'stage': 'prepared',
+        'files': manifest,
+        'updated_at': utc_now_iso(),
+    }
+    atomic_write_private(jpath, json.dumps(journal_doc, ensure_ascii=False, indent=2) + '\n', mode=0o600)
+
+    # Publish private legacy backup outside runtime/ before removing legacy copies from runtime/.
+    if not os.path.lexists(backup_dir):
+        backup_stage = Path(tempfile.mkdtemp(prefix='.config-legacy-bk-', dir=str(tdir)))
+        os.chmod(backup_stage, 0o700)
+        try:
+            for fname, raw in sorted(control_present.items()):
+                if os.path.lexists(rdir / fname):
+                    atomic_write_private(backup_stage / fname, raw, mode=0o600)
+            os.rename(backup_stage, backup_dir)
+            _fsync_dir(tdir)
+        except BaseException:
+            shutil.rmtree(backup_stage, ignore_errors=True)
+            raise
+
+    # Atomically stage & publish config/ (or top-up missing files if resuming config_published).
+    if not os.path.lexists(cdir):
+        cfg_stage = Path(tempfile.mkdtemp(prefix='.config-stage-', dir=str(tdir)))
+        os.chmod(cfg_stage, 0o700)
+        try:
+            if os.geteuid() == 0:
+                os.chown(cfg_stage, uid, gid)
+            for fname, raw in sorted(control_present.items()):
+                fpath = cfg_stage / fname
+                atomic_write_private(fpath, raw, mode=0o600)
+                if os.geteuid() == 0 or fpath.stat().st_gid != gid:
+                    os.chown(fpath, uid, gid)
+            os.rename(cfg_stage, cdir)
+            _fsync_dir(tdir)
+        except BaseException:
+            shutil.rmtree(cfg_stage, ignore_errors=True)
+            raise
+    else:
+        os.chmod(cdir, 0o700)
+        if os.geteuid() == 0:
+            os.chown(cdir, uid, gid)
+        for fname, raw in sorted(control_present.items()):
+            fpath = cdir / fname
+            if not os.path.lexists(fpath):
+                atomic_write_private(fpath, raw, mode=0o600)
+            os.chmod(fpath, 0o600)
+            if os.geteuid() == 0 or fpath.stat().st_gid != gid:
+                os.chown(fpath, uid, gid)
+        _fsync_dir(cdir)
+
+    journal_doc['stage'] = 'config_published'
+    journal_doc['updated_at'] = utc_now_iso()
+    atomic_write_private(jpath, json.dumps(journal_doc, ensure_ascii=False, indent=2) + '\n', mode=0o600)
+
+    # Verify config/ byte-for-byte before removing legacy runtime copies.
+    for fname, expected_sha in manifest.items():
+        actual = read_regular_file_bounded(
+            cdir / fname, max_bytes=32768 if fname == 'mcp_policy.json' else 4096, label=f'config/{fname}', mode=0o600,
+        )
+        if hashlib.sha256(actual).hexdigest() != expected_sha:
+            raise TenantError(f'租户 {tid} 迁移校验失败：config/{fname} 摘要不匹配')
+
+    # Remove legacy control files from RW runtime/ so v2 backend anti-shadow check passes.
+    for fname in TENANT_CONFIG_CONTROL_FILES:
+        legacy_f = rdir / fname
+        if os.path.lexists(legacy_f):
+            current = read_regular_file_bounded(
+                legacy_f, max_bytes=32768 if fname == 'mcp_policy.json' else 4096, label=f'runtime/{fname}', mode=0o600,
+            )
+            if current != control_present.get(fname):
+                raise TenantError(f'租户迁移期间 runtime/{fname} 已改变，拒绝删除')
+            legacy_f.unlink()
+    _fsync_dir(rdir)
+
+    journal_doc['stage'] = 'legacy_removed'
+    journal_doc['updated_at'] = utc_now_iso()
+    atomic_write_private(jpath, json.dumps(journal_doc, ensure_ascii=False, indent=2) + '\n', mode=0o600)
+
+    # load_registry defaults historical v1 entries to legacy access. An explicit
+    # opt-out must survive migration, including rollback followed by re-upgrade.
+    entry['config_layout_version'] = 2
+    entry['keep_legacy_config_layout'] = False
+    entry['updated_at'] = utc_now_iso()
+    save_registry(root, reg)
+
+    # Clean up host-side legacy backup & migration journal once registry points to v2.
+    if os.path.lexists(backup_dir) and not backup_dir.is_symlink():
+        shutil.rmtree(backup_dir, ignore_errors=True)
+    jpath.unlink(missing_ok=True)
+    _fsync_dir(tdir)
+    return {
+        'ok': True,
+        'tenant_id': tid,
+        'migrated': True,
+        'config_layout_version': 2,
+        'legacy_mcp_bind_allowed': bool(entry['legacy_mcp_bind_allowed']),
+        'files': sorted(manifest),
+    }
+
+
+def migrate_tenant_config(
+    tenants_root: Path,
+    tenant_id: str,
+    *,
+    owner_state_dir: Path | None = None,
+) -> dict[str, Any]:
+    tid = validate_tenant_id(tenant_id)
+    with tenants_lock(tenants_root) as root:
+        reg = load_registry(root)
+        return _migrate_tenant_config_locked(root, reg, tid, owner_state_dir=owner_state_dir)
+
+
+def rollback_tenant_config_layout(tenants_root: Path, tenant_id: str) -> dict[str, Any]:
+    """Reconstruct v1 runtime/ layout from CURRENT authoritative config/ for rolling back to an old pre-v2 image.
+
+    Preserves all post-migration token rotations, revocations, SQLite data, and WeChat state.
+    """
+    tid = validate_tenant_id(tenant_id)
+    with tenants_lock(tenants_root) as root:
+        reg = load_registry(root)
+        if tid not in reg['tenants']:
+            raise TenantError(f'租户 {tid} 不存在')
+        entry = reg['tenants'][tid]
+        rdir = tenant_runtime_dir(root, tid)
+        cdir = tenant_config_dir(root, tid)
+        verify_sqlite_tenant_marker(rdir / 'state.sqlite3', tid)
+        if os.path.lexists(_config_migration_journal_path(root, tid)):
+            raise TenantError('租户配置迁移尚未完成，请先重试 migrate-config 再回滚')
+        already_v1 = int(entry.get('config_layout_version') or 1) < 2
+        if already_v1 and (not entry.get('keep_legacy_config_layout') or not os.path.lexists(cdir)):
+            return {'ok': True, 'tenant_id': tid, 'rolled_back': False, 'config_layout_version': 1}
+        if not cdir.is_dir() or cdir.is_symlink():
+            raise TenantError(f'租户 {tid} 缺少当前受信 config 目录，无法回滚布局')
+        # Validate every source before publishing any credential. A previous
+        # interrupted rollback may have left byte-identical runtime copies.
+        controls, _ = _read_migration_controls(root, entry)
+        remaining = {f.name for f in cdir.iterdir()}
+        if already_v1:
+            # A crash after publishing v1 may leave some config/ duplicates.
+            # The reader checked equality for every pair. Never discard a sole copy.
+            if not remaining.issubset(controls) or any(not (rdir / name).is_file() for name in remaining):
+                raise TenantError(f'租户 {tid} 回滚清理时发现未知配置文件或缺少运行目录副本')
+        elif set(controls) != remaining:
+            raise TenantError(f'租户 {tid} 存在未知配置文件或运行目录影子文件，拒绝回滚')
+        copied: list[str] = []
+        if not already_v1:
+            uid, gid = int(entry['uid']), int(entry['gid'])
+            for fname, raw in controls.items():
+                dst = rdir / fname
+                atomic_write_private(dst, raw, mode=0o600)
+                if os.geteuid() == 0 or dst.stat().st_gid != gid:
+                    os.chown(dst, uid, gid)
+                copied.append(fname)
+            _fsync_dir(rdir)
+            entry['config_layout_version'] = 1
+            entry['keep_legacy_config_layout'] = True
+            entry['updated_at'] = utc_now_iso()
+            save_registry(root, reg)
+        # Retire the old copies only after v1 is authoritative. Future v1
+        # rotations must not collide with stale config files on re-migration.
+        for fname in sorted(remaining):
+            (cdir / fname).unlink()
+        cdir.rmdir()
+        _fsync_dir(rdir.parent)
+        return {
+            'ok': True,
+            'tenant_id': tid,
+            'rolled_back': not already_v1,
+            'config_layout_version': 1,
+            'copied_files': copied,
+            'apply_required': True,
         }
 
 
@@ -1831,8 +2350,11 @@ def set_tenant_policy(
                      max_concurrency=new_conc)
         entry['updated_at'] = utc_now_iso()
         save_registry(root, reg)
-        doc = _write_policy_file(rdir, grants=new_grants, allowed_origins=new_origins,
+        ctrl_dir = _tenant_control_dir(root, tid, entry)
+        doc = _write_policy_file(ctrl_dir, grants=new_grants, allowed_origins=new_origins,
                                  allow_admin_access=new_admin, max_concurrency=new_conc)
+        if os.geteuid() == 0:
+            os.chown(ctrl_dir / 'mcp_policy.json', entry['uid'], entry['gid'])
 
         if container_id:
             _restart_tenant(container_id, docker_bin=docker_bin)
@@ -1914,6 +2436,8 @@ def _verify_live_isolation(
     gateway_name: str,
     docker_bin: str,
     require_cid: bool = False,
+    config_dir: Path | None = None,
+    expected_network_id: str | None = None,
 ) -> str:
     tid = entry['id']
     name, network = tenant_container_name(tid), tenant_network_name(tid)
@@ -1925,19 +2449,31 @@ def _verify_live_isolation(
     nets = (info.get('NetworkSettings') or {}).get('Networks') or {}
     cid = str(info.get('Id') or '')
     managed_billing = entry.get('billing_mode') == 'managed'
+    use_split = int(entry.get('config_layout_version') or 1) >= 2
     by_dest = {m.get('Destination'): m for m in mounts}
     rt_mount = by_dest.get('/data/runtime') or {}
-    expected_mounts_ok = (
-        len(mounts) == (2 if managed_billing else 1)
-        and rt_mount.get('Type') == 'bind' and rt_mount.get('RW') is True
-        and rt_mount.get('Source') == str(runtime.resolve())
-    )
-    if managed_billing:
-        bk_mount = by_dest.get('/run/personal-agent/billing.key') or {}
-        expected_mounts_ok = expected_mounts_ok and (
-            bk_mount.get('Type') == 'bind' and bk_mount.get('RW') is False
-            and bk_mount.get('Source') == str((runtime / 'billing.key').resolve())
+    if use_split:
+        eff_cfg = (config_dir or (runtime.parent / 'config')).resolve()
+        cfg_mount = by_dest.get(TENANT_CONFIG_MOUNT) or {}
+        expected_mounts_ok = (
+            len(mounts) == 2
+            and rt_mount.get('Type') == 'bind' and rt_mount.get('RW') is True
+            and rt_mount.get('Source') == str(runtime.resolve())
+            and cfg_mount.get('Type') == 'bind' and cfg_mount.get('RW') is False
+            and cfg_mount.get('Source') == str(eff_cfg)
         )
+    else:
+        expected_mounts_ok = (
+            len(mounts) == (2 if managed_billing else 1)
+            and rt_mount.get('Type') == 'bind' and rt_mount.get('RW') is True
+            and rt_mount.get('Source') == str(runtime.resolve())
+        )
+        if managed_billing:
+            bk_mount = by_dest.get('/run/personal-agent/billing.key') or {}
+            expected_mounts_ok = expected_mounts_ok and (
+                bk_mount.get('Type') == 'bind' and bk_mount.get('RW') is False
+                and bk_mount.get('Source') == str((runtime / 'billing.key').resolve())
+            )
     if not (
         (info.get('State') or {}).get('Running') is True
         and labels.get('pa.managed_by') == 'pa-tenants' and labels.get('pa.tenant_id') == tid
@@ -1957,14 +2493,14 @@ def _verify_live_isolation(
         raise TenantError(f'运行中的租户容器缺少有效的不可变容器 ID：{name}')
 
     bridge = _inspect_resource('network', network, docker_bin=docker_bin) or {}
-    labels = bridge.get('Labels') or {}
-    subnets = [item.get('Subnet') for item in (bridge.get('IPAM') or {}).get('Config') or ()]
-    members = {c.get('Name') for c in (bridge.get('Containers') or {}).values()}
     allowed_members = {name, gateway_name, BILLING_CONTAINER_NAME} if managed_billing else {name, gateway_name}
-    if not (bridge.get('Driver') == 'bridge' and not bridge.get('EnableIPv6')
-            and labels.get('pa.managed_by') == 'pa-tenants' and labels.get('pa.tenant_id') == tid
-            and labels.get('pa.tenant_network') == 'true' and subnets == [tenant_subnet(entry['subnet_index'])]
-            and name in members and members <= allowed_members):
+    members = _verify_managed_network(
+        bridge, network_name=network, logical_key='net_' + tid.replace('-', '_'),
+        expected_labels={'pa.managed_by': 'pa-tenants', 'pa.tenant_network': 'true', 'pa.tenant_id': tid},
+        expected_subnet=tenant_subnet(entry['subnet_index']), allowed_members=allowed_members,
+        expected_id=expected_network_id,
+    )
+    if name not in members or nets[network].get('NetworkID') != bridge['Id']:
         raise TenantError(f'运行中的租户网桥与登记的隔离配置不符：{network}')
     return cid if HEX64_RE.fullmatch(cid) else name
 
@@ -1972,22 +2508,44 @@ def _verify_live_isolation(
 BILLING_HEALTH_PROBE = '/app/ops/billing_health.sh'
 
 
-def _billing_health_cmd(pay_host: str | None = None) -> list[str]:
-    """Build shared lightweight curl+jq probe command for both Compose healthcheck and Phase 0."""
-    if pay_host:
-        return [BILLING_HEALTH_PROBE, str(pay_host), str(BILLING_PAY_PORT)]
-    return [BILLING_HEALTH_PROBE]
+def _billing_health_cmd(pay_host: str | None = None, *, role: str = 'billing') -> list[str]:
+    """Build shared lightweight curl+jq probe command for standalone billing-gateway or pay-portal."""
+    if role == 'portal':
+        return [BILLING_HEALTH_PROBE, '--role', 'portal', str(pay_host or '127.0.0.1'), str(BILLING_PAY_PORT)]
+    if role == 'legacy':
+        if pay_host:
+            return [BILLING_HEALTH_PROBE, str(pay_host), str(BILLING_PAY_PORT)]
+        return [BILLING_HEALTH_PROBE]
+    return [BILLING_HEALTH_PROBE, '--role', 'billing', '8790']
 
 
-def _billing_healthcheck(pay_host: str | None) -> dict[str, Any]:
+def _pay_portal_health_cmd(pay_host: str) -> list[str]:
+    return _billing_health_cmd(pay_host, role='portal')
+
+
+def _billing_healthcheck(pay_host: str | None = None) -> dict[str, Any]:
     return {
-        'test': ['CMD', *_billing_health_cmd(pay_host)], 'interval': '30s',
+        'test': ['CMD', *_billing_health_cmd(None, role='billing')], 'interval': '30s',
         'timeout': '10s', 'start_period': '20s', 'retries': 3,
     }
 
 
-def _verify_billing_image_has_health_probe(image: str, *, user: str, docker_bin: str = 'docker') -> None:
-    """Pre-check that the selected billing image includes the lightweight probe + curl + jq BEFORE replacing container."""
+def _pay_portal_healthcheck(pay_host: str) -> dict[str, Any]:
+    return {
+        'test': ['CMD', *_pay_portal_health_cmd(pay_host)], 'interval': '30s',
+        'timeout': '10s', 'start_period': '20s', 'retries': 3,
+    }
+
+
+def _verify_billing_image_has_health_probe(
+    image: str,
+    *,
+    user: str,
+    require_role_mode: bool = True,
+    docker_bin: str = 'docker',
+) -> None:
+    """Pre-check that the selected image includes the lightweight probe + curl + jq (+ role mode) BEFORE replacing container."""
+    role_check = f' && {BILLING_HEALTH_PROBE} --supports-role' if require_role_mode else ''
     try:
         proc = _run_cmd(
             _docker_cmd(docker_bin) + [
@@ -1996,16 +2554,17 @@ def _verify_billing_image_has_health_probe(image: str, *, user: str, docker_bin:
                 '--cap-drop=ALL', '--security-opt', 'no-new-privileges:true',
                 '--entrypoint', 'sh', image, '-c',
                 f'test -f {BILLING_HEALTH_PROBE} && test -x {BILLING_HEALTH_PROBE} && sh -n {BILLING_HEALTH_PROBE} '
-                '&& curl -q --version >/dev/null && jq -ne true >/dev/null',
+                f'&& curl -q --version >/dev/null && jq -ne true >/dev/null{role_check}',
             ],
             check=False,
             timeout=15.0,
         )
     except subprocess.TimeoutExpired:
-        raise TenantError(f'计费镜像 {image} 健康探针预检超时，未替换运行中的计费网关') from None
+        raise TenantError(f'计费/支付镜像 {image} 健康探针预检超时，未替换运行中容器') from None
     if proc.returncode != 0:
         raise TenantError(
-            f'选中的计费镜像 {image} 缺少 {BILLING_HEALTH_PROBE} 或 curl/jq 依赖；请先重建并更新镜像后再 apply（未替换当前容器）'
+            f'选中的计费/支付镜像 {image} 缺少支持分角色模式的 {BILLING_HEALTH_PROBE} 或 curl/jq 依赖；'
+            '请先重建并更新镜像后再 apply（未替换当前容器）'
         )
 
 
@@ -2017,7 +2576,7 @@ def _wait_billing_gateway_health(
     timeout_s: float = 35.0,
 ) -> None:
     deadline = time.monotonic() + timeout_s
-    probe_cmd = _billing_health_cmd(pay_host)
+    probe_cmd = _billing_health_cmd(None, role='billing')
     while (remaining := deadline - time.monotonic()) > 0:
         try:
             proc = _run_cmd(
@@ -2033,25 +2592,120 @@ def _wait_billing_gateway_health(
     raise TenantError(f'计费限额网关 {container_ref} 在 {timeout_s:.0f}s 内未通过 /health 就绪检查')
 
 
-def _billing_serve_command(pay_subnet: str | None) -> list[str]:
-    cmd = ['python', '-m', 'server.billing_gateway', '--billing-dir', '/data/billing',
-           'serve', '--host', '0.0.0.0', '--port', '8790']
-    if pay_subnet:
-        cmd.extend(['--pay-host', _pay_ingress_ip_from_subnet(pay_subnet),
-                    '--pay-port', str(BILLING_PAY_PORT), '--pay-trusted-cidr', pay_subnet])
-    return cmd
+def _wait_pay_portal_health(
+    container_ref: str,
+    *,
+    pay_host: str,
+    docker_bin: str = 'docker',
+    timeout_s: float = 35.0,
+) -> None:
+    deadline = time.monotonic() + timeout_s
+    probe_cmd = _pay_portal_health_cmd(pay_host)
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            proc = _run_cmd(
+                _docker_cmd(docker_bin) + ['exec', container_ref, *probe_cmd],
+                check=False,
+                timeout=min(10.0, remaining),
+            )
+            if proc.returncode == 0:
+                return
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(max(0.0, min(0.5, deadline - time.monotonic())))
+    raise TenantError(f'公网支付门户 {container_ref} 在 {timeout_s:.0f}s 内未通过 /health 就绪检查')
 
 
-def _verify_pay_ingress_bridge(bridge, subnet, gateway_name):
-    labels = bridge.get('Labels') or {}
-    subnets = [item.get('Subnet') for item in (bridge.get('IPAM') or {}).get('Config') or ()]
-    endpoints = (bridge.get('Containers') or {}).values()
-    if (bridge.get('Driver') != 'bridge' or bridge.get('EnableIPv6') is not False
-            or subnets != [subnet] or labels.get('pa.managed_by') != 'pa-tenants'
-            or labels.get('pa.tenant_role') != 'billing-ingress' or labels.get('pa.tenant_network') != 'true'
-            or any(e.get('Name') not in (BILLING_CONTAINER_NAME, gateway_name) or e.get('IPv6Address')
-                   for e in endpoints)):
-        raise TenantError('运行中的支付入口网桥与登记的 IPv4 隔离配置不符')
+def _billing_serve_command(pay_subnet: str | None = None) -> list[str]:
+    """Internal-only billing gateway command (:8790, isolated RO upstream dir, NEVER exposes /pay)."""
+    return [
+        'python', '-m', 'server.billing_gateway',
+        '--billing-dir', '/data/billing',
+        '--upstream-dir', BILLING_UPSTREAM_MOUNT,
+        'serve', '--host', '0.0.0.0', '--port', '8790',
+    ]
+
+
+def _pay_portal_serve_command(pay_subnet: str) -> list[str]:
+    """Public self-service payment portal command (:8791 only, ZERO upstream master key access)."""
+    return [
+        'python', '-m', 'server.billing_gateway',
+        '--billing-dir', '/data/billing',
+        'serve-pay-portal',
+        '--host', _pay_portal_ingress_ip_from_subnet(pay_subnet),
+        '--port', str(BILLING_PAY_PORT),
+        '--trusted-cidr', _validate_pay_ingress_subnet(pay_subnet),
+    ]
+
+
+def _verify_pay_ingress_bridge(
+    bridge: dict[str, Any],
+    subnet: str,
+    gateway_name: str,
+    *,
+    allow_legacy_billing: bool = False,
+    expected_id: str | None = None,
+) -> set[str]:
+    allowed_names = {PAY_PORTAL_CONTAINER_NAME, gateway_name}
+    if allow_legacy_billing:
+        allowed_names.add(BILLING_CONTAINER_NAME)
+    return _verify_managed_network(
+        bridge,
+        network_name=BILLING_INGRESS_NETWORK_NAME,
+        logical_key='billing_ingress',
+        expected_labels={
+            'pa.managed_by': 'pa-tenants',
+            'pa.tenant_network': 'true',
+            'pa.tenant_role': 'billing-ingress',
+        },
+        expected_subnet=subnet,
+        allowed_members=allowed_names,
+        expected_id=expected_id,
+    )
+
+
+def _billing_container_matches(
+    info: dict[str, Any], bdir: Path, upstream_dir: Path | None, *, uid: int, gid: int, image: str,
+) -> bool:
+    """Common isolation floor for both Compose reuse and CLI execution."""
+    config = info.get('Config') or {}
+    labels = config.get('Labels') or {}
+    host = info.get('HostConfig') or {}
+    mounts = [m for m in info.get('Mounts', ()) if (m.get('Type'), m.get('Destination')) != ('tmpfs', '/tmp')]
+    nets = (info.get('NetworkSettings') or {}).get('Networks') or {}
+    cid = str(info.get('Id') or '')
+    eff_up_dir = (upstream_dir or (bdir.parent / 'billing-private')).resolve()
+    by_dest = {m.get('Destination'): m for m in mounts}
+    b_mount = by_dest.get('/data/billing') or {}
+    u_mount = by_dest.get(BILLING_UPSTREAM_MOUNT) or {}
+    mounts_ok = (
+        len(mounts) == 2
+        and b_mount.get('Type') == 'bind' and b_mount.get('RW') is True
+        and b_mount.get('Source') == str(bdir.resolve())
+        and u_mount.get('Type') == 'bind' and u_mount.get('RW') is False
+        and u_mount.get('Source') == str(eff_up_dir)
+    )
+    return (
+        HEX64_RE.fullmatch(cid)
+        and (info.get('State') or {}).get('Running') is True
+        and labels.get('pa.managed_by') == 'pa-tenants'
+        and labels.get('pa.tenant_role') == 'billing'
+        and labels.get('com.docker.compose.project') == DEFAULT_TENANTS_PROJECT
+        and config.get('User') == f'{uid}:{gid}'
+        and config.get('Image') == image
+        and host.get('ReadonlyRootfs') is True and host.get('Privileged') is False
+        and 'ALL' in (host.get('CapDrop') or ()) and not host.get('CapAdd')
+        and any(opt in ('no-new-privileges', 'no-new-privileges:true', 'no-new-privileges=true')
+                for opt in (host.get('SecurityOpt') or ()))
+        and not host.get('PortBindings') and not host.get('PublishAllPorts')
+        and mounts_ok
+        and BILLING_EGRESS_NETWORK_NAME in nets
+        and all(n == BILLING_EGRESS_NETWORK_NAME or (
+            n.startswith('pa-tenant-net-') and TENANT_ID_RE.fullmatch(n.removeprefix('pa-tenant-net-'))
+            and n.removeprefix('pa-tenant-net-') not in RESERVED_TENANT_IDS
+        ) for n in nets)
+        and config.get('Cmd') == _billing_serve_command()
+    )
 
 
 def _verify_billing_gateway_isolation(
@@ -2059,48 +2713,130 @@ def _verify_billing_gateway_isolation(
     bdir: Path,
     *,
     managed_tenant_ids: list[str],
+    upstream_dir: Path | None = None,
     pay_enabled: bool = False,
     docker_bin: str,
 ) -> str:
     info = _inspect_resource('container', BILLING_CONTAINER_NAME, docker_bin=docker_bin) or {}
+    labels = (info.get('Config') or {}).get('Labels') or {}
+    nets = (info.get('NetworkSettings') or {}).get('Networks') or {}
+    expected_nets = {BILLING_EGRESS_NETWORK_NAME} | {tenant_network_name(tid) for tid in managed_tenant_ids}
+    if not (
+        _billing_container_matches(info, bdir, upstream_dir, uid=billing_cfg['uid'], gid=billing_cfg['gid'],
+                                   image=billing_cfg['image'])
+        and labels.get('pa.billing_revision') == str(billing_cfg['revision'])
+        and labels.get('pa.billing_config_digest') == _billing_config_digest(billing_cfg, managed_tenant_ids)
+        and set(nets) == expected_nets
+    ):
+        raise TenantError(f'运行中的计费限额网关与登记的隔离配置不符：{BILLING_CONTAINER_NAME}')
+    return info['Id']
+
+
+def _verify_pay_portal_isolation(
+    billing_cfg: dict[str, Any],
+    bdir: Path,
+    *,
+    docker_bin: str,
+) -> str:
+    """Verify standalone pa-pay-portal has ZERO upstream.json mount, ZERO tenant networks, and exact IPv4 ingress."""
+    info = _inspect_resource('container', PAY_PORTAL_CONTAINER_NAME, docker_bin=docker_bin) or {}
     config = info.get('Config') or {}
     labels = config.get('Labels') or {}
     host = info.get('HostConfig') or {}
     mounts = [m for m in info.get('Mounts', ()) if (m.get('Type'), m.get('Destination')) != ('tmpfs', '/tmp')]
     nets = (info.get('NetworkSettings') or {}).get('Networks') or {}
     cid = str(info.get('Id') or '')
-    expected_nets = {BILLING_EGRESS_NETWORK_NAME} | {tenant_network_name(tid) for tid in managed_tenant_ids}
-    if pay_enabled:
-        expected_nets.add(BILLING_INGRESS_NETWORK_NAME)
-    pay_ok = True
-    if pay_enabled:
-        ingress_subnet = billing_cfg.get('pay_ingress_subnet') or DEFAULT_BILLING_INGRESS_SUBNET
-        ingress_net = nets.get(BILLING_INGRESS_NETWORK_NAME) or {}
-        pay_ok = (ingress_net.get('IPAddress') == _pay_ingress_ip_from_subnet(ingress_subnet)
-                  and not ingress_net.get('GlobalIPv6Address')
-                  and BILLING_PAY_ALIAS in (ingress_net.get('Aliases') or ())
-                  and config.get('Cmd') == _billing_serve_command(ingress_subnet))
+    ingress_subnet = billing_cfg.get('pay_ingress_subnet') or DEFAULT_BILLING_INGRESS_SUBNET
+    expected_ip = _pay_portal_ingress_ip_from_subnet(ingress_subnet)
+    ingress_net = nets.get(BILLING_INGRESS_NETWORK_NAME) or {}
+    expected_nets = {BILLING_EGRESS_NETWORK_NAME, BILLING_INGRESS_NETWORK_NAME}
+    expected_image = _effective_portal_image(billing_cfg)
     if not (
         HEX64_RE.fullmatch(cid)
         and (info.get('State') or {}).get('Running') is True
         and labels.get('pa.managed_by') == 'pa-tenants'
-        and labels.get('pa.tenant_role') == 'billing'
+        and labels.get('pa.tenant_role') == 'pay-portal'
         and labels.get('com.docker.compose.project') == DEFAULT_TENANTS_PROJECT
         and config.get('User') == f"{billing_cfg['uid']}:{billing_cfg['gid']}"
-        and labels.get('pa.billing_revision') == str(billing_cfg['revision'])
-        and config.get('Image') == billing_cfg['image']
+        and labels.get('pa.pay_revision') == str(billing_cfg.get('pay_revision') or 0)
+        and labels.get('pa.pay_portal_config_digest') == _pay_portal_config_digest(billing_cfg)
+        and config.get('Image') == expected_image
         and host.get('ReadonlyRootfs') is True and host.get('Privileged') is False
         and 'ALL' in (host.get('CapDrop') or ()) and not host.get('CapAdd')
         and any(opt in ('no-new-privileges', 'no-new-privileges:true', 'no-new-privileges=true')
                 for opt in (host.get('SecurityOpt') or ()))
         and not host.get('PortBindings') and not host.get('PublishAllPorts')
-        and len(mounts) == 1 and mounts[0].get('Type') == 'bind' and mounts[0].get('RW') is True
-        and mounts[0].get('Destination') == '/data/billing' and mounts[0].get('Source') == str(bdir.resolve())
+        and len(mounts) == 1
+        and mounts[0].get('Type') == 'bind' and mounts[0].get('RW') is True
+        and mounts[0].get('Destination') == '/data/billing'
+        and mounts[0].get('Source') == str(bdir.resolve())
         and set(nets) == expected_nets
-        and pay_ok
+        and ingress_net.get('IPAddress') == expected_ip
+        and not ingress_net.get('GlobalIPv6Address')
+        and BILLING_PAY_ALIAS in (ingress_net.get('Aliases') or ())
+        and config.get('Cmd') == _pay_portal_serve_command(ingress_subnet)
     ):
-        raise TenantError(f'运行中的计费限额网关与登记的隔离配置不符：{BILLING_CONTAINER_NAME}')
+        raise TenantError(f'运行中的公网支付门户与登记的隔离配置不符：{PAY_PORTAL_CONTAINER_NAME}')
     return cid
+
+
+def _ensure_private_upstream_locked(root: Path, bcfg: dict[str, Any]) -> Path:
+    """Stage and verify the private copy without invalidating a live legacy gateway."""
+    pdir = ensure_private_dir(billing_private_dir(root), '计费网关私有上游目录', mode=0o700)
+    uid, gid = int(bcfg['uid']), int(bcfg['gid'])
+    if os.geteuid() == 0:
+        os.chown(pdir, uid, gid)
+    legacy = billing_state_dir(root) / 'upstream.json'
+    private = pdir / 'upstream.json'
+    if not os.path.lexists(private):
+        if not os.path.lexists(legacy):
+            raise TenantError(f'计费网关缺少上游配置文件：{private}（请先执行 billing init）')
+        raw = read_regular_file_bounded(legacy, max_bytes=64 * 1024, label='billing/upstream.json', mode=0o600)
+        atomic_write_private(private, raw, mode=0o600)
+    _verify_upstream_copies(legacy, private)
+    return private
+
+
+def _verify_upstream_copies(legacy: Path, private: Path) -> bytes:
+    raw = read_regular_file_bounded(private, max_bytes=64 * 1024, label='billing-private/upstream.json', mode=0o600)
+    if os.path.lexists(legacy):
+        old = read_regular_file_bounded(legacy, max_bytes=64 * 1024, label='billing/upstream.json', mode=0o600)
+        if old != raw:
+            raise TenantError('billing/upstream.json 与 billing-private/upstream.json 内容冲突，拒绝自动覆盖')
+    doc = parse_strict_json(raw, 'billing-private/upstream.json')
+    if (not isinstance(doc, dict) or doc.get('version') != 1
+            or any(not isinstance(doc.get(k), str) or not doc[k].strip() for k in ('base_url', 'model', 'api_key'))):
+        raise TenantError('billing-private/upstream.json 上游配置无效')
+    return raw
+
+
+def _retire_legacy_upstream_locked(root: Path) -> None:
+    legacy = billing_state_dir(root) / 'upstream.json'
+    _verify_upstream_copies(legacy, billing_private_dir(root) / 'upstream.json')
+    if os.path.lexists(legacy):
+        legacy.unlink()
+        _fsync_dir(legacy.parent)
+
+
+def _find_verified_billing_gateway_cid(
+    bdir: Path,
+    *,
+    upstream_dir: Path | None,
+    uid: int,
+    gid: int,
+    image: str,
+    docker_bin: str = 'docker',
+) -> str | None:
+    """Inspect pa-billing-gateway and return its full immutable CID ONLY if identity, image, user, mounts & nets match."""
+    try:
+        info = _inspect_resource('container', BILLING_CONTAINER_NAME, docker_bin=docker_bin)
+    except (TenantError, OSError, subprocess.TimeoutExpired):
+        return None
+    if upstream_dir is None or not upstream_dir.is_dir() or upstream_dir.is_symlink():
+        return None
+    if not info or not _billing_container_matches(info, bdir, upstream_dir, uid=uid, gid=gid, image=image):
+        return None
+    return info['Id']
 
 
 def _run_billing_cli(
@@ -2115,16 +2851,34 @@ def _run_billing_cli(
     docker_bin: str = 'docker',
     network: str = 'none',
     timeout: float = 45.0,
+    upstream_dir: Path | None = None,
+    upstream_rw: bool = False,
+    allow_exec: bool = True,
 ) -> dict[str, Any]:
-    """Execute `server/billing_gateway.py` without importing `server/` or creating root-owned SQLite WAL sidecars."""
+    """Execute `server/billing_gateway.py` without importing `server/` or creating root-owned SQLite WAL sidecars.
+
+    Prefers `docker exec -i <verified_CID>` against the running internal `pa-billing-gateway` container for
+    high-frequency ledger commands (eliminating idle `docker run --rm` churn), falling back to a hardened
+    ephemeral `docker run` ONLY when no verified gateway container is running or when explicit network/RW-upstream
+    mounting is needed. NEVER retries an uncertain/failed exec via `docker run` (prevents double-write races).
+    """
+    eff_upstream_dir = upstream_dir if upstream_dir is not None else (bdir.parent / 'billing-private')
+    has_upstream_dir = eff_upstream_dir.is_dir() and not eff_upstream_dir.is_symlink()
+
     if offline:
         identity: dict[str, Any] = {}
         if os.geteuid() == 0:
             identity = {'user': uid, 'group': gid, 'extra_groups': []}
+        cmd_off = [
+            sys.executable, '-I', str(REPO_ROOT / 'server' / 'billing_gateway.py'),
+            '--billing-dir', str(bdir.resolve()),
+        ]
+        if has_upstream_dir or upstream_rw:
+            cmd_off.extend(['--upstream-dir', str(eff_upstream_dir.resolve())])
+        cmd_off.extend(cli_args)
         try:
             proc = subprocess.run(
-                [sys.executable, '-I', str(REPO_ROOT / 'server' / 'billing_gateway.py'),
-                 '--billing-dir', str(bdir.resolve()), *cli_args],
+                cmd_off,
                 cwd=str(REPO_ROOT),
                 env={'PATH': os.defpath, 'PYTHONIOENCODING': 'utf-8'},
                 input=input_text,
@@ -2140,20 +2894,65 @@ def _run_billing_cli(
             raise TenantError(f'计费命令执行失败（exit={proc.returncode}）：{safe_detail}')
         return parse_strict_json(proc.stdout.encode('utf-8'), 'billing_gateway 输出')
 
-    cmd = _docker_cmd(docker_bin) + [
-            'run', '--rm', '-i', '--pull=never',
-            f'--network={network}',
-            '--read-only',
-            '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777',
-            '--cap-drop=ALL',
-            '--security-opt', 'no-new-privileges:true',
-            '--user', f'{uid}:{gid}',
-            '-v', f'{str(bdir.resolve())}:/data/billing',
-            image,
+    subcmd = cli_args[0] if cli_args else ''
+    can_exec = (
+        allow_exec
+        and network == 'none'
+        and not upstream_rw
+        and subcmd not in ('init-upstream',)
+    )
+    gateway_cid = (
+        _find_verified_billing_gateway_cid(
+            bdir,
+            upstream_dir=eff_upstream_dir if has_upstream_dir else None,
+            uid=uid,
+            gid=gid,
+            image=image,
+            docker_bin=docker_bin,
+        )
+        if can_exec
+        else None
+    )
+
+    if gateway_cid is not None:
+        exec_cmd = _docker_cmd(docker_bin) + [
+            'exec', '-i', gateway_cid,
             'python', '-m', 'server.billing_gateway',
             '--billing-dir', '/data/billing',
-            *cli_args,
         ]
+        if has_upstream_dir:
+            exec_cmd.extend(['--upstream-dir', BILLING_UPSTREAM_MOUNT])
+        exec_cmd.extend(cli_args)
+        # Once exec is dispatched, NEVER blindly replay via `docker run` on timeout/error!
+        try:
+            proc = _run_cmd(exec_cmd, check=False, input_text=input_text, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise TenantError('计费命令执行超时（exec 结果不确定，未重复提交）') from None
+        if proc.returncode != 0:
+            raise TenantError(f'计费命令执行失败（exit={proc.returncode}）')
+        return parse_strict_json(proc.stdout.encode('utf-8'), 'billing_gateway 输出')
+
+    cmd = _docker_cmd(docker_bin) + [
+        'run', '--rm', '-i', '--pull=never',
+        f'--network={network}',
+        '--read-only',
+        '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777',
+        '--cap-drop=ALL',
+        '--security-opt', 'no-new-privileges:true',
+        '--user', f'{uid}:{gid}',
+        '-v', f'{str(bdir.resolve())}:/data/billing',
+    ]
+    if has_upstream_dir or upstream_rw:
+        mount_spec = f'{str(eff_upstream_dir.resolve())}:{BILLING_UPSTREAM_MOUNT}' + ('' if upstream_rw else ':ro')
+        cmd.extend(['-v', mount_spec])
+    cmd.extend([
+        image,
+        'python', '-m', 'server.billing_gateway',
+        '--billing-dir', '/data/billing',
+    ])
+    if has_upstream_dir or upstream_rw:
+        cmd.extend(['--upstream-dir', BILLING_UPSTREAM_MOUNT])
+    cmd.extend(cli_args)
     try:
         proc = _run_cmd(cmd, check=False, input_text=input_text, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -2180,7 +2979,7 @@ def billing_init(
     offline: bool = False,
     docker_bin: str = 'docker',
 ) -> dict[str, Any]:
-    """Initialize or update the central managed billing gateway upstream config (never puts master key in tenants)."""
+    """Initialize or update the central managed billing gateway upstream config (stored in portal-inaccessible billing-private/)."""
     validate_roots_disjoint(tenants_root, owner_state_dir=owner_state_dir, https_data_dir=DEFAULT_HTTPS_DATA_DIR)
     if from_owner_model:
         owner_rt = _resolve_owner_runtime_dir(owner_state_dir or DEFAULT_HTTPS_DATA_DIR)
@@ -2206,8 +3005,10 @@ def billing_init(
             raise TenantError('已有计费账本不允许在线更改 UID/GID，请单独安排离线迁移')
         pinned = _resolve_pinned_image(image, docker_bin=docker_bin, offline=offline)
         bdir = ensure_private_dir(billing_state_dir(root), '计费网关状态目录', mode=0o700)
+        pdir = ensure_private_dir(billing_private_dir(root), '计费网关私有上游目录', mode=0o700)
         if os.geteuid() == 0:
             os.chown(bdir, eff_uid, eff_gid)
+            os.chown(pdir, eff_uid, eff_gid)
         res = _run_billing_cli(
             bdir,
             [
@@ -2221,12 +3022,21 @@ def billing_init(
             uid=eff_uid, gid=eff_gid, image=pinned,
             input_text=eff_key + '\n',
             offline=offline, docker_bin=docker_bin,
+            upstream_dir=pdir, upstream_rw=True, allow_exec=False,
         )
+        # Remove any stale legacy upstream.json in billing/ so pa-pay-portal can never see master keys.
+        legacy_up = bdir / 'upstream.json'
+        if os.path.lexists(legacy_up) and not legacy_up.is_symlink():
+            legacy_up.unlink()
+            _fsync_dir(bdir)
         prev_rev = int((reg.get('billing') or {}).get('revision') or 0)
         reg['billing'] = {
             **previous,
             'enabled': True,
             'image': pinned,
+            'previous_image': previous.get('image', '') if previous.get('image') and previous.get('image') != pinned else previous.get('previous_image', ''),
+            'portal_image': (_effective_portal_image(previous) if previous.get('pay_enabled')
+                             else previous.get('portal_image') or pinned),
             'uid': eff_uid,
             'gid': eff_gid,
             'model': model.strip(),
@@ -2234,7 +3044,192 @@ def billing_init(
             'revision': prev_rev + 1,
         }
         save_registry(root, reg)
-        return {'ok': True, 'billing_dir': str(bdir), 'image': pinned, 'upstream': res, 'apply_required': True}
+        return {
+            'ok': True,
+            'billing_dir': str(bdir),
+            'upstream_dir': str(pdir),
+            'image': pinned,
+            'upstream': res,
+            'apply_required': True,
+        }
+
+
+def billing_upgrade(
+    tenants_root: Path,
+    *,
+    image: str = DEFAULT_BACKEND_IMAGE,
+    rollback: bool = False,
+    offline: bool = False,
+    docker_bin: str = 'docker',
+) -> dict[str, Any]:
+    """Upgrade or roll back ONLY pa-billing-gateway image without modifying upstream.json, model, prices, or portal."""
+    with tenants_lock(tenants_root) as root:
+        reg = load_registry(root)
+        bcfg = dict(_require_billing_cfg(reg))
+        current = bcfg['image']
+        if rollback:
+            target = str(bcfg.get('previous_image') or '')
+            if not target:
+                raise TenantError('计费网关没有可回滚的上一版本镜像记录')
+        else:
+            target = _resolve_pinned_image(image, docker_bin=docker_bin, offline=offline)
+        if target == current:
+            return {'ok': True, 'service': BILLING_SERVICE_NAME, 'image': current, 'changed': False, 'apply_required': False}
+        # Materialize the legacy effective portal image BEFORE changing billing image so portal upgrades & rollbacks stay independent.
+        if bcfg.get('pay_enabled') and not bcfg.get('portal_image'):
+            bcfg['portal_image'] = current
+        bcfg['previous_image'] = current
+        bcfg['image'] = target
+        reg['billing'] = bcfg
+        save_registry(root, reg)
+        return {
+            'ok': True,
+            'service': BILLING_SERVICE_NAME,
+            'previous_image': current,
+            'image': target,
+            'changed': True,
+            'rollback': rollback,
+            'apply_required': True,
+        }
+
+
+def pay_upgrade(
+    tenants_root: Path,
+    *,
+    image: str = DEFAULT_BACKEND_IMAGE,
+    rollback: bool = False,
+    offline: bool = False,
+    docker_bin: str = 'docker',
+) -> dict[str, Any]:
+    """Upgrade or roll back ONLY pa-pay-portal image independently of pa-billing-gateway."""
+    with tenants_lock(tenants_root) as root:
+        reg = load_registry(root)
+        bcfg = dict(_require_billing_cfg(reg))
+        current = _effective_portal_image(bcfg)
+        if rollback:
+            target = str(bcfg.get('portal_previous_image') or '')
+            if not target:
+                raise TenantError('支付门户没有可回滚的上一版本镜像记录')
+        else:
+            target = _resolve_pinned_image(image, docker_bin=docker_bin, offline=offline)
+        if target == current:
+            if not bcfg.get('portal_image'):
+                bcfg['portal_image'] = current
+                reg['billing'] = bcfg
+                save_registry(root, reg)
+            return {'ok': True, 'service': PAY_PORTAL_SERVICE_NAME, 'image': current, 'changed': False, 'apply_required': False}
+        bcfg['portal_previous_image'] = current
+        bcfg['portal_image'] = target
+        reg['billing'] = bcfg
+        save_registry(root, reg)
+        return {
+            'ok': True,
+            'service': PAY_PORTAL_SERVICE_NAME,
+            'previous_image': current,
+            'image': target,
+            'changed': True,
+            'rollback': rollback,
+            'apply_required': True,
+        }
+
+
+def billing_backup(
+    tenants_root: Path,
+    dest_dir: Path,
+    *,
+    offline: bool = False,
+    docker_bin: str = 'docker',
+) -> dict[str, Any]:
+    """Create a consistent SQLite online-backup snapshot of billing.sqlite3, billing configs, upstream.json, registry & applied."""
+    dest_raw = Path(dest_dir).expanduser()
+    _check_no_symlink_components(dest_raw, '计费备份目标目录')
+    if os.path.lexists(dest_raw):
+        raise TenantError(f'计费备份目标目录已存在，拒绝覆盖：{dest_raw}')
+    with tenants_lock(tenants_root) as root:
+        if _paths_overlap(root, dest_raw):
+            raise TenantError('计费备份目标目录不得与 --tenants-dir 重叠')
+        reg = load_registry(root)
+        bcfg = _require_billing_cfg(reg)
+        bdir = billing_state_dir(root)
+        db_src = bdir / 'billing.sqlite3'
+        if db_src.is_symlink() or not db_src.is_file():
+            raise TenantError(f'计费账本不存在：{db_src}')
+        stage = Path(tempfile.mkdtemp(prefix='.billing-backup-', dir=str(dest_raw.parent)))
+        os.chmod(stage, 0o700)
+        try:
+            b_dst = stage / 'billing'
+            p_dst = stage / 'billing-private'
+            b_dst.mkdir(mode=0o700)
+            p_dst.mkdir(mode=0o700)
+            # Online SQLite backup API preserves full WAL consistency without copying raw -wal/-shm.
+            db_dst = b_dst / 'billing.sqlite3'
+            with closing(sqlite3.connect(str(db_src), timeout=15.0)) as src_conn:
+                with closing(sqlite3.connect(str(db_dst))) as dst_conn:
+                    src_conn.backup(dst_conn)
+                    dst_conn.commit()
+            os.chmod(db_dst, 0o600)
+            # Verify integrity & collect non-secret accounting summary.
+            with closing(sqlite3.connect(db_dst.resolve().as_uri() + '?mode=ro', uri=True)) as vconn:
+                ic = vconn.execute('PRAGMA integrity_check').fetchone()
+                if not ic or ic[0] != 'ok':
+                    raise TenantError(f'计费账本备份完整性校验失败：{ic}')
+                acct_cnt = vconn.execute('SELECT COUNT(*) FROM billing_accounts').fetchone()[0]
+                bal_sum = vconn.execute('SELECT COALESCE(SUM(balance_microcredits), 0) FROM billing_accounts').fetchone()[0]
+                order_cnt = vconn.execute('SELECT COUNT(*) FROM payment_orders').fetchone()[0]
+                usage_cnt = vconn.execute('SELECT COUNT(*) FROM usage_events').fetchone()[0]
+
+            copied: list[str] = ['billing/billing.sqlite3']
+            for fname, limit in (
+                ('alipay.json', 256 * 1024),
+                ('plans.json', 128 * 1024),
+                ('capacity.json', 64 * 1024),
+                ('claim_seal.key', 4096),
+            ):
+                src = bdir / fname
+                if bcfg.get('pay_enabled') and fname != 'capacity.json' and not os.path.lexists(src):
+                    raise TenantError(f'自助支付缺少必要备份文件：{fname}')
+                if os.path.lexists(src):
+                    raw = read_regular_file_bounded(src, max_bytes=limit, label=fname, mode=0o600)
+                    atomic_write_private(b_dst / fname, raw, mode=0o600)
+                    copied.append(f'billing/{fname}')
+
+            # Capture upstream.json from billing-private/ (or legacy billing/ if pre-migration).
+            prv_up = billing_private_dir(root) / 'upstream.json'
+            leg_up = bdir / 'upstream.json'
+            if not os.path.lexists(prv_up) and not os.path.lexists(leg_up):
+                raise TenantError('计费备份缺少 upstream.json')
+            raw_up = _verify_upstream_copies(leg_up, prv_up if os.path.lexists(prv_up) else leg_up)
+            atomic_write_private(p_dst / 'upstream.json', raw_up, mode=0o600)
+            copied.append('billing-private/upstream.json')
+
+            for meta_name in ('registry.json', 'applied.json'):
+                msrc = root / meta_name
+                if os.path.lexists(msrc):
+                    mraw = read_regular_file_bounded(msrc, max_bytes=512 * 1024, label=meta_name)
+                    atomic_write_private(stage / meta_name, mraw, mode=0o600)
+                    copied.append(meta_name)
+
+            manifest = {
+                'version': 1,
+                'created_at': utc_now_iso(),
+                'billing_image': bcfg.get('image', ''),
+                'portal_image': _effective_portal_image(bcfg),
+                'pay_mode': bcfg.get('pay_mode', ''),
+                'model': bcfg.get('model', ''),
+                'integrity_check': 'ok',
+                'accounts_count': int(acct_cnt),
+                'total_balance_microcredits': int(bal_sum),
+                'orders_count': int(order_cnt),
+                'usage_events_count': int(usage_cnt),
+                'files': sorted(copied),
+            }
+            atomic_write_private(stage / 'manifest.json', json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', mode=0o600)
+            os.rename(stage, dest_raw)
+            _fsync_dir(dest_raw.parent)
+        except BaseException:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+        return {'ok': True, 'backup_dir': str(dest_raw.resolve()), 'manifest': manifest}
 
 
 def _require_billing_cfg(reg: dict[str, Any]) -> dict[str, Any]:
@@ -2272,9 +3267,10 @@ def billing_enable(
             raise TenantError(f'租户 {tid} 不存在')
         entry = reg['tenants'][tid]
         rdir = tenant_runtime_dir(root, tid)
+        ctrl_dir = _tenant_control_dir(root, tid, entry)
         verify_sqlite_tenant_marker(rdir / 'state.sqlite3', tid)
 
-        bk_path = rdir / 'billing.key'
+        bk_path = ctrl_dir / 'billing.key'
         reuse_key = bool(keep_existing_key and os.path.lexists(bk_path))
         vkey = ''
         forbidden_tokens, forbidden_hashes, _ = _collect_all_forbidden_credentials(
@@ -2343,14 +3339,14 @@ def billing_disable(
         if tid not in reg['tenants']:
             raise TenantError(f'租户 {tid} 不存在')
         entry = reg['tenants'][tid]
-        rdir = tenant_runtime_dir(root, tid)
-        bk_path = rdir / 'billing.key'
+        ctrl_dir = _tenant_control_dir(root, tid, entry)
+        bk_path = ctrl_dir / 'billing.key'
         _billing_lifecycle(root, reg, tid, 'retire-account', offline=offline, docker_bin=docker_bin)
         if os.path.lexists(bk_path):
             old_k = read_strict_token_file(bk_path, f'{tid}/billing.key', mode=0o600)
             entry['revoked_token_hashes'] = sorted(set(entry['revoked_token_hashes']) | {sha256_text(old_k)})
             bk_path.unlink()
-            _fsync_dir(rdir)
+            _fsync_dir(ctrl_dir)
         entry['billing_mode'] = 'byok'
         entry['billing_revision'] = int(entry.get('billing_revision') or 0) + 1
         entry['updated_at'] = utc_now_iso()
@@ -2473,11 +3469,11 @@ def billing_rotate_key(
         entry = reg['tenants'][tid]
         if entry.get('billing_mode') != 'managed':
             raise TenantError(f'租户 {tid} 未启用托管计费')
-        rdir = tenant_runtime_dir(root, tid)
+        ctrl_dir = _tenant_control_dir(root, tid, entry)
         forbidden_tokens, forbidden_hashes, _ = _collect_all_forbidden_credentials(
             root, reg, target_tenant=tid, replacing_file='billing.key', owner_state_dir=owner_state_dir,
         )
-        bk_path = rdir / 'billing.key'
+        bk_path = ctrl_dir / 'billing.key'
         if os.path.lexists(bk_path):
             old_k = read_strict_token_file(bk_path, f'{tid}/billing.key', mode=0o600)
             forbidden_hashes.add(sha256_text(old_k))
@@ -2522,6 +3518,7 @@ def _verify_wechat_sidecar_isolation(
     *,
     backend_cid: str,
     docker_bin: str,
+    config_dir: Path | None = None,
 ) -> str:
     """Verify live WeChat sidecar shares ONLY the verified backend CID network, exact 2 mounts, pinned image & hardening."""
     tid = entry['id']
@@ -2534,7 +3531,8 @@ def _verify_wechat_sidecar_isolation(
     cid = str(info.get('Id') or '')
     by_dest = {m.get('Destination'): m for m in mounts}
     expected_wdir = str(wechat_dir.resolve())
-    expected_btok = str((runtime / 'bridge.token').resolve())
+    ctrl_dir = (config_dir or (runtime.parent / 'config')) if int(entry.get('config_layout_version') or 1) >= 2 else runtime
+    expected_btok = str((ctrl_dir / 'bridge.token').resolve())
     expected_net = f'container:{backend_cid}'
     w_mount = by_dest.get('/data/wechat') or {}
     t_mount = by_dest.get('/run/personal-agent/bridge.token') or {}
@@ -2638,13 +3636,13 @@ def _ensure_bridge_token_locked(
     owner_state_dir: Path | None = None,
     force_rotate: bool = False,
 ) -> tuple[str, bool, bool]:
-    """Ensure tenant has a globally unique 0600 `runtime/bridge.token`. Caller holds `tenants_lock`."""
+    """Ensure tenant has a globally unique 0600 `config/bridge.token` (or legacy `runtime/bridge.token`). Caller holds `tenants_lock`."""
     entry = reg['tenants'][tid]
-    rdir = tenant_runtime_dir(root, tid)
+    ctrl_dir = _tenant_control_dir(root, tid, entry)
     forbidden_tokens, forbidden_hashes, owner_checked = _collect_all_forbidden_credentials(
         root, reg, target_tenant=tid, replacing_file='bridge.token', owner_state_dir=owner_state_dir,
     )
-    bpath = rdir / 'bridge.token'
+    bpath = ctrl_dir / 'bridge.token'
     if os.path.lexists(bpath):
         existing_tok = read_strict_token_file(bpath, f'{tid}/bridge.token', mode=0o600)
         old_hash = sha256_text(existing_tok)
@@ -2658,7 +3656,124 @@ def _ensure_bridge_token_locked(
     atomic_write_private(bpath, new_tok + '\n', mode=0o600)
     if os.geteuid() == 0:
         os.chown(bpath, entry['uid'], entry['gid'])
+    entry['bridge_token_revision'] = int(entry.get('bridge_token_revision') or 0) + 1
     return new_tok, True, owner_checked
+
+
+def _ensure_wechat_bind_token_locked(
+    root: Path,
+    reg: dict[str, Any],
+    tid: str,
+    *,
+    owner_state_dir: Path | None = None,
+    force_rotate: bool = False,
+) -> tuple[str, bool, bool]:
+    """Ensure tenant has a dedicated globally unique 0600 `wechat_bind.token` decoupled from MCP credentials."""
+    entry = reg['tenants'][tid]
+    ctrl_dir = _tenant_control_dir(root, tid, entry)
+    forbidden_tokens, forbidden_hashes, owner_checked = _collect_all_forbidden_credentials(
+        root, reg, target_tenant=tid, replacing_file='wechat_bind.token', owner_state_dir=owner_state_dir,
+    )
+    wb_path = ctrl_dir / 'wechat_bind.token'
+    if os.path.lexists(wb_path):
+        existing_tok = read_strict_token_file(wb_path, f'{tid}/wechat_bind.token', mode=0o600)
+        old_hash = sha256_text(existing_tok)
+        if not force_rotate and old_hash not in forbidden_hashes:
+            return existing_tok, False, owner_checked
+        forbidden_tokens.add(existing_tok)
+        forbidden_hashes.add(old_hash)
+        entry['revoked_token_hashes'] = sorted(set(entry['revoked_token_hashes']) | {old_hash})
+
+    new_tok = _generate_unique_token(forbidden_tokens, forbidden_hashes, prefix='pa-wb-')
+    atomic_write_private(wb_path, new_tok + '\n', mode=0o600)
+    if os.geteuid() == 0:
+        os.chown(wb_path, entry['uid'], entry['gid'])
+    entry['wechat_bind_token_revision'] = int(entry.get('wechat_bind_token_revision') or 0) + 1
+    return new_tok, True, owner_checked
+
+
+def rotate_tenant_wechat_bind_token(
+    tenants_root: Path,
+    tenant_id: str,
+    *,
+    owner_state_dir: Path | None = None,
+    offline: bool = False,
+    docker_bin: str = 'docker',
+) -> dict[str, Any]:
+    """Rotate dedicated wechat_bind.token, revoke old hash in registry & billing DB, and sync immediately (zero container restart)."""
+    tid = validate_tenant_id(tenant_id)
+    with tenants_lock(tenants_root) as root:
+        reg = load_registry(root)
+        if tid not in reg['tenants']:
+            raise TenantError(f'租户 {tid} 不存在')
+        entry = reg['tenants'][tid]
+        verify_sqlite_tenant_marker(tenant_runtime_dir(root, tid) / 'state.sqlite3', tid)
+        if entry.get('billing_mode') == 'managed':
+            _billing_wechat_revoke(
+                root, reg, tid,
+                clear_auth=False,
+                reason='wechat_bind_token_rotated',
+                offline=offline,
+                docker_bin=docker_bin,
+            )
+        new_tok, _, owner_checked = _ensure_wechat_bind_token_locked(
+            root, reg, tid, owner_state_dir=owner_state_dir, force_rotate=True,
+        )
+        entry['updated_at'] = utc_now_iso()
+        save_registry(root, reg)
+        bcfg = reg.get('billing') or {}
+        auth_synced = False
+        if bcfg.get('enabled') and bcfg.get('pay_enabled') and entry.get('billing_mode') == 'managed' and entry.get('status') == 'active':
+            try:
+                _sync_tenant_auth_locked(root, reg, bcfg, offline=offline, docker_bin=docker_bin)
+                auth_synced = True
+            except TenantError:
+                pass
+        ctrl_dir = _tenant_control_dir(root, tid, entry)
+        return {
+            'ok': True,
+            'tenant_id': tid,
+            'wechat_bind_token_path': str(ctrl_dir / 'wechat_bind.token'),
+            'token_sha256_prefix': sha256_text(new_tok)[:12],
+            'revoked_count': len(entry['revoked_token_hashes']),
+            'owner_collision_checked': owner_checked,
+            'auth_synced': auth_synced,
+            'apply_required': False,
+        }
+
+
+def set_tenant_legacy_mcp_bind(
+    tenants_root: Path,
+    tenant_id: str,
+    *,
+    allowed: bool,
+    offline: bool = False,
+    docker_bin: str = 'docker',
+) -> dict[str, Any]:
+    """Explicitly enable/disable legacy mcp.token WeChat reconnect fallback for a migrated tenant."""
+    tid = validate_tenant_id(tenant_id)
+    with tenants_lock(tenants_root) as root:
+        reg = load_registry(root)
+        if tid not in reg['tenants']:
+            raise TenantError(f'租户 {tid} 不存在')
+        entry = reg['tenants'][tid]
+        entry['legacy_mcp_bind_allowed'] = bool(allowed)
+        entry['updated_at'] = utc_now_iso()
+        save_registry(root, reg)
+        bcfg = reg.get('billing') or {}
+        auth_synced = False
+        if bcfg.get('enabled') and bcfg.get('pay_enabled') and entry.get('billing_mode') == 'managed' and entry.get('status') == 'active':
+            try:
+                _sync_tenant_auth_locked(root, reg, bcfg, offline=offline, docker_bin=docker_bin)
+                auth_synced = True
+            except TenantError:
+                pass
+        return {
+            'ok': True,
+            'tenant_id': tid,
+            'legacy_mcp_bind_allowed': bool(allowed),
+            'auth_synced': auth_synced,
+        }
 
 
 def rotate_tenant_bridge_token(
@@ -2675,6 +3790,7 @@ def rotate_tenant_bridge_token(
             raise TenantError(f'租户 {tid} 不存在')
         entry = reg['tenants'][tid]
         rdir = tenant_runtime_dir(root, tid)
+        ctrl_dir = _tenant_control_dir(root, tid, entry)
         verify_sqlite_tenant_marker(rdir / 'state.sqlite3', tid)
         if not entry.get('wechat_enabled'):
             raise TenantError(f'租户 {tid} 未启用微信，无法轮换 bridge.token')
@@ -2687,7 +3803,7 @@ def rotate_tenant_bridge_token(
         return {
             'ok': True,
             'tenant_id': tid,
-            'bridge_token_path': str(rdir / 'bridge.token'),
+            'bridge_token_path': str(ctrl_dir / 'bridge.token'),
             'token_sha256_prefix': sha256_text(new_tok)[:12],
             'revoked_count': len(entry['revoked_token_hashes']),
             'owner_collision_checked': owner_checked,
@@ -2759,6 +3875,7 @@ def disable_tenant_wechat(
             raise TenantError(f'租户 {tid} 不存在')
         entry = reg['tenants'][tid]
         rdir = tenant_runtime_dir(root, tid)
+        ctrl_dir = _tenant_control_dir(root, tid, entry)
         verify_sqlite_tenant_marker(rdir / 'state.sqlite3', tid)
         if entry.get('billing_mode') == 'managed' or entry.get('provision_order_id'):
             _billing_wechat_revoke(
@@ -2768,13 +3885,13 @@ def disable_tenant_wechat(
                 offline=offline,
                 docker_bin=docker_bin,
             )
-        bpath = rdir / 'bridge.token'
+        bpath = ctrl_dir / 'bridge.token'
         revoked = False
         if os.path.lexists(bpath):
             tok = read_strict_token_file(bpath, f'{tid}/bridge.token', mode=0o600)
             entry['revoked_token_hashes'] = sorted(set(entry['revoked_token_hashes']) | {sha256_text(tok)})
             bpath.unlink()
-            _fsync_dir(rdir)
+            _fsync_dir(ctrl_dir)
             revoked = True
         was_enabled = bool(entry.get('wechat_enabled'))
         entry['wechat_enabled'] = False
@@ -3534,19 +4651,20 @@ def wechat_login_tenant(
         finally:
             shutil.rmtree(stage_dir, ignore_errors=True)
 
-    # Phase 4 (UNLOCKED): optionally reconcile registry & start sidecar via apply_tenants.
+    # Phase 4 (UNLOCKED): reconcile ONLY target tenant WeChat sidecar (and target backend if first enable) without touching peers/Caddy/portal.
     apply_result = None
     if apply_after:
-        apply_result = apply_tenants(
+        apply_result = apply_single_tenant_wechat(
             tenants_root,
+            tid,
+            expected_instance_id=expected_instance_id,
+            expected_wechat_revision=commit_res['new_wechat_revision'],
             https_env_file=https_env_file,
             owner_state_dir=eff_owner_state_dir,
-            base_https_compose=base_https_compose,
-            owner_network=owner_network,
             gateway_container=gateway_container,
-            caddy_image=caddy_image,
             docker_bin=docker_bin,
             skip_admission_check=skip_admission_check,
+            skip_firewall_check=skip_firewall_check,
         )
 
     return {
@@ -3582,12 +4700,13 @@ def rotate_tenant_mcp_token(
             raise TenantError(f'租户 {tid} 不存在')
         entry = reg['tenants'][tid]
         rdir = tenant_runtime_dir(root, tid)
+        ctrl_dir = _tenant_control_dir(root, tid, entry)
         verify_sqlite_tenant_marker(rdir / 'state.sqlite3', tid)
         container_id = _running_tenant_container(tid, rdir, docker_bin=docker_bin) if restart_if_running else None
         forbidden_tokens, forbidden_hashes, owner_checked = _collect_all_forbidden_credentials(
             root, reg, target_tenant=tid, replacing_file='mcp.token', owner_state_dir=owner_state_dir,
         )
-        mpath = rdir / 'mcp.token'
+        mpath = ctrl_dir / 'mcp.token'
         old_token = read_strict_token_file(mpath, 'mcp.token') if os.path.lexists(mpath) else None
         if old_token:
             old_hash = sha256_text(old_token)
@@ -3614,6 +4733,8 @@ def rotate_tenant_mcp_token(
         entry['updated_at'] = utc_now_iso()
         save_registry(root, reg)
         atomic_write_private(mpath, new_token + '\n', mode=0o600)
+        if os.geteuid() == 0:
+            os.chown(mpath, entry['uid'], entry['gid'])
 
         live_verified = False
         if container_id:
@@ -3777,8 +4898,9 @@ def purge_tenant_data(tenants_root: Path, tenant_id: str, *, confirm_tenant_id: 
             raise TenantError(f'拒绝删除符号链接：{tdir}')
         # Preserve credential revocation across an explicit purge and later ID reuse.
         runtime = tenant_runtime_dir(root, tid)
+        cdir = tenant_config_dir(root, tid) if (os.path.lexists(tenant_config_dir(root, tid)) and tenant_config_dir(root, tid).is_dir()) else None
         verify_sqlite_tenant_marker(runtime / 'state.sqlite3', tid)
-        _, hashes = _collect_state_dir_credentials(runtime, tenant=True)
+        _, hashes = _collect_state_dir_credentials(runtime, tenant=True, config_dir=cdir)
         wdir = tenant_wechat_dir(root, tid)
         if os.path.lexists(wdir):
             acct = _read_wechat_account(wdir, label=f'待清理租户 {tid}', required=False, strict_mode=True)
@@ -3807,15 +4929,19 @@ def issue_tenant_pair_code(
         reg = load_registry(root)
         if tid not in reg['tenants']:
             raise TenantError(f'租户 {tid} 不存在')
+        entry = reg['tenants'][tid]
         rdir = tenant_runtime_dir(root, tid)
         verify_sqlite_tenant_marker(rdir / 'state.sqlite3', tid)
         cname = tenant_container_name(tid)
         container_id = None if offline else _running_tenant_container(tid, rdir, docker_bin=docker_bin)
         if container_id:
+            exec_cmd = [
+                'exec', container_id, 'python', '-m', 'ops.cloud_entry', 'pair', '--state-dir', '/data/runtime',
+            ]
+            if int(entry.get('config_layout_version') or 1) >= 2:
+                exec_cmd.extend(['--config-dir', TENANT_CONFIG_MOUNT])
             proc = _run_cmd(
-                _docker_cmd(docker_bin) + [
-                    'exec', container_id, 'python', '-m', 'ops.cloud_entry', 'pair', '--state-dir', '/data/runtime',
-                ],
+                _docker_cmd(docker_bin) + exec_cmd,
                 timeout=20.0,
             )
             return proc.stdout.strip()
@@ -3831,14 +4957,19 @@ def issue_tenant_pair_code(
         }
         identity = {}
         permission_hint = '离线配对需要租户运行账户能够访问运行目录和后端程序。请在容器启动后执行 pair 并省略 --offline。'
-        entry = reg['tenants'][tid]
         if os.geteuid() == 0:
             identity = {'user': entry['uid'], 'group': entry['gid'], 'extra_groups': []}
         elif (os.geteuid(), os.getegid()) != (entry['uid'], entry['gid']):
             raise TenantError(permission_hint)
+        pair_cmd = [sys.executable, '-I', str(REPO_ROOT / 'ops' / 'cloud_entry.py'), 'pair', '--state-dir', str(rdir)]
+        if int(entry.get('config_layout_version') or 1) >= 2:
+            cdir = tenant_config_dir(root, tid)
+            pair_cmd.extend(['--config-dir', str(cdir)])
+            env['PA_TENANT_CONFIG_DIR'] = str(cdir)
+            env['OPA_TENANT_CONFIG_DIR'] = str(cdir)
         try:
             proc = subprocess.run(
-                [sys.executable, '-I', str(REPO_ROOT / 'ops' / 'cloud_entry.py'), 'pair', '--state-dir', str(rdir)],
+                pair_cmd,
                 cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, timeout=30.0, **identity,
             )
         except PermissionError as exc:
@@ -3857,6 +4988,7 @@ def render_caddyfile(
     active_tenants: list[dict[str, Any]],
     *,
     pay_enabled: bool = False,
+    pay_upstream: str = BILLING_PAY_ALIAS,
     admin_socket: str = '/tmp/caddy-admin.sock',
 ) -> str:
     """Render strict pre-normalization multi-tenant Caddyfile preserving 100% owner compatibility."""
@@ -3907,13 +5039,14 @@ def render_caddyfile(
     ]
 
     if pay_enabled:
+        eff_pay_upstream = validate_docker_name(pay_upstream, '支付门户上游别名')
         handlers.extend([
-            '\t# Public self-service Alipay payment portal & callback (strictly isolated to pa-billing-pay:8791).',
+            f'\t# Public self-service Alipay payment portal & callback (strictly isolated to {eff_pay_upstream}:8791).',
             '\t@pay_portal {',
             '\t\tpath /pay /pay/*',
             '\t}',
             '\thandle @pay_portal {',
-            f'\t\treverse_proxy {BILLING_PAY_ALIAS}:{BILLING_PAY_PORT} {{',
+            f'\t\treverse_proxy {eff_pay_upstream}:{BILLING_PAY_PORT} {{',
             '\t\t\theader_up -X-Forwarded-For',
             '\t\t\theader_up -X-Real-IP',
             '\t\t\theader_up -X-PA-Client-IP',
@@ -3951,6 +5084,10 @@ def render_caddyfile(
             '\t\t}',
             f'\t\thandle @tenant_{safe}_api {{',
             f'\t\t\treverse_proxy {svc}:8765 {{',
+            '\t\t\t\theader_up -X-Forwarded-For',
+            '\t\t\t\theader_up -X-Real-IP',
+            '\t\t\t\theader_up -X-PA-Client-IP',
+            '\t\t\t\theader_up X-PA-Client-IP {remote_host}',
             '\t\t\t\theader_up -Cookie',
             '\t\t\t\theader_down -Set-Cookie',
             '\t\t\t\theader_down -Alt-Svc',
@@ -4012,32 +5149,57 @@ def _yaml_quote(value: str) -> str:
 
 
 def _access_revision(entry: dict[str, Any], billing_cfg: dict[str, Any] | None = None) -> str:
+    """Backend startup-config digest (deliberately excludes ordinary WeChat reconnect bot_token churn)."""
     managed = entry.get('billing_mode') == 'managed'
     bcfg = billing_cfg or {}
+    pay_domain = str(bcfg.get('pay_public_domain') or '') if (managed and bcfg.get('pay_enabled')) else ''
     return sha256_text(json.dumps([
         _registry_policy(entry),
         entry['revoked_token_hashes'],
+        int(entry.get('config_layout_version') or 1),
         bool(entry.get('wechat_enabled')),
-        int(entry.get('wechat_revision') or 0),
-        str(entry.get('wechat_owner_id_hash') or ''),
-        str(entry.get('wechat_bot_id_hash') or ''),
+        int(entry.get('bridge_token_revision') or 0),
         str(entry.get('billing_mode') or 'byok'),
         int(entry.get('billing_revision') or 0),
         str(bcfg.get('model') or '') if managed else '',
         int(bcfg.get('revision') or 0) if managed else 0,
+        pay_domain,
+    ], sort_keys=True))
+
+
+def _sidecar_access_revision(entry: dict[str, Any], billing_cfg: dict[str, Any] | None = None) -> str:
+    """WeChat sidecar startup-config digest (changes on WeChat rebind, bridge token rotation, or backend revision)."""
+    return sha256_text(json.dumps([
+        bool(entry.get('wechat_enabled')),
+        int(entry.get('wechat_revision') or 0),
+        int(entry.get('bridge_token_revision') or 0),
+        int(entry.get('config_layout_version') or 1),
+        str(entry.get('wechat_owner_id_hash') or ''),
+        str(entry.get('wechat_bot_id_hash') or ''),
+        str(entry.get('wechat_bot_token_hash') or ''),
     ], sort_keys=True))
 
 
 def _billing_config_digest(billing_cfg: dict[str, Any], managed_ids: list[str]) -> str:
+    """Internal billing-gateway digest (excludes pay-portal settings so pay edits never recreate :8790)."""
     return sha256_text(json.dumps([
         int(billing_cfg.get('revision') or 0),
         str(billing_cfg.get('model') or ''),
         str(billing_cfg.get('image') or ''),
+        sorted(managed_ids),
+    ], sort_keys=True))
+
+
+def _pay_portal_config_digest(billing_cfg: dict[str, Any]) -> str:
+    """Public pay-portal digest (STRICTLY excludes tenant list & upstream billing edits so tenant add/remove never recreates /pay!)."""
+    return sha256_text(json.dumps([
         bool(billing_cfg.get('pay_enabled')),
         str(billing_cfg.get('pay_mode') or ''),
         int(billing_cfg.get('pay_revision') or 0),
+        str(billing_cfg.get('pay_public_domain') or ''),
         str(billing_cfg.get('pay_ingress_subnet') or DEFAULT_BILLING_INGRESS_SUBNET),
-        sorted(managed_ids),
+        bool(billing_cfg.get('pay_wap_enabled', False)),
+        _effective_portal_image(billing_cfg),
     ], sort_keys=True))
 
 
@@ -4046,6 +5208,7 @@ def render_tenants_compose(
     active_tenants: list[dict[str, Any]],
     *,
     billing_cfg: dict[str, Any] | None = None,
+    external_networks: frozenset[str] | set[str] = frozenset(),
 ) -> str:
     """Render standalone `compose.tenants.yaml` (JSON-subset YAML, zero third-party deps, zero secrets)."""
     services: dict[str, Any] = {}
@@ -4053,6 +5216,8 @@ def render_tenants_compose(
     seen_containers: set[str] = set()
     managed_ids: list[str] = []
     bcfg = billing_cfg or {}
+    pay_enabled = bool(bcfg.get('enabled') and bcfg.get('pay_enabled'))
+    public_pay_url = f"https://{bcfg['pay_public_domain']}/pay" if (pay_enabled and bcfg.get('pay_public_domain')) else ''
     for entry in sorted(active_tenants, key=lambda x: x['id']):
         tid = validate_tenant_id(entry['id'])
         net_key = 'net_' + tid.replace('-', '_')
@@ -4063,7 +5228,11 @@ def render_tenants_compose(
             raise TenantError(f'Compose 服务或容器名称冲突：{svc_name} / {cname}')
         seen_containers.add(cname)
 
-        rdir = str(tenant_runtime_dir(tenants_root, tid).resolve())
+        rdir_path = tenant_runtime_dir(tenants_root, tid).resolve()
+        rdir = str(rdir_path)
+        use_split = int(entry.get('config_layout_version') or 1) >= 2
+        cdir_path = tenant_config_dir(tenants_root, tid).resolve() if use_split else rdir_path
+        cdir = str(cdir_path)
         mem_mb = int(entry['mem_mb'])
         sched_flag = '1' if entry.get('proactive_scheduler') else '0'
         wechat_enabled = bool(entry.get('wechat_enabled'))
@@ -4074,6 +5243,8 @@ def render_tenants_compose(
                 raise TenantError(f'租户 {tid} 已启用托管计费，但未配置计费网关（请先执行 billing init）')
             managed_ids.append(tid)
         access_rev = _access_revision(entry, bcfg)
+        sidecar_rev = _sidecar_access_revision(entry, bcfg)
+        t_subnet = tenant_subnet(int(entry['subnet_index']))
 
         env_map: dict[str, str] = {
             'PA_TENANT_MODE': '1',
@@ -4084,6 +5255,8 @@ def render_tenants_compose(
             'OPA_PROACTIVE_SCHEDULER': sched_flag,
             'PA_TENANT_WECHAT': wechat_flag,
             'OPA_TENANT_WECHAT': wechat_flag,
+            'PA_TRUSTED_PROXY_CIDRS': t_subnet,
+            'OPA_TRUSTED_PROXY_CIDRS': t_subnet,
             'PYTHONUNBUFFERED': '1',
             'TZ': 'Asia/Shanghai',
         }
@@ -4093,23 +5266,47 @@ def render_tenants_compose(
             'target': '/data/runtime',
             'bind': {'create_host_path': False},
         }]
+        if use_split:
+            env_map['PA_TENANT_CONFIG_DIR'] = TENANT_CONFIG_MOUNT
+            env_map['OPA_TENANT_CONFIG_DIR'] = TENANT_CONFIG_MOUNT
+            vols.append({
+                'type': 'bind',
+                'source': cdir.replace('$', '$$'),
+                'target': TENANT_CONFIG_MOUNT,
+                'read_only': True,
+                'bind': {'create_host_path': False},
+            })
         if managed_billing:
-            bkey = str((tenant_runtime_dir(tenants_root, tid) / 'billing.key').resolve())
             env_map.update({
                 'PA_TENANT_BILLING_URL': BILLING_GATEWAY_URL,
                 'OPA_TENANT_BILLING_URL': BILLING_GATEWAY_URL,
                 'PA_TENANT_BILLING_MODEL': str(bcfg['model']),
                 'OPA_TENANT_BILLING_MODEL': str(bcfg['model']),
-                'PA_TENANT_BILLING_KEY_FILE': '/run/personal-agent/billing.key',
-                'OPA_TENANT_BILLING_KEY_FILE': '/run/personal-agent/billing.key',
+                'PA_TENANT_BILLING_KEY_FILE': f'{TENANT_CONFIG_MOUNT}/billing.key',
+                'OPA_TENANT_BILLING_KEY_FILE': f'{TENANT_CONFIG_MOUNT}/billing.key',
             })
-            vols.append({
-                'type': 'bind',
-                'source': bkey.replace('$', '$$'),
-                'target': '/run/personal-agent/billing.key',
-                'read_only': True,
-                'bind': {'create_host_path': False},
-            })
+            if public_pay_url:
+                env_map['PA_PUBLIC_PAY_URL'] = public_pay_url
+                env_map['OPA_PUBLIC_PAY_URL'] = public_pay_url
+            if not use_split:
+                bkey = str((rdir_path / 'billing.key').resolve())
+                vols.append({
+                    'type': 'bind',
+                    'source': bkey.replace('$', '$$'),
+                    'target': f'{TENANT_CONFIG_MOUNT}/billing.key',
+                    'read_only': True,
+                    'bind': {'create_host_path': False},
+                })
+
+        serve_cmd = [
+            'python', '-m', 'ops.cloud_entry', 'serve',
+            '--state-dir', '/data/runtime',
+            '--host', '0.0.0.0',
+            '--port', '8765',
+            '--metrics-port', '0',
+        ]
+        if use_split:
+            serve_cmd.extend(['--config-dir', TENANT_CONFIG_MOUNT])
 
         services[svc_name] = {
             'container_name': cname,
@@ -4127,13 +5324,7 @@ def render_tenants_compose(
             'cpus': str(entry['cpus']),
             'pids_limit': int(entry['pids_limit']),
             'environment': env_map,
-            'command': [
-                'python', '-m', 'ops.cloud_entry', 'serve',
-                '--state-dir', '/data/runtime',
-                '--host', '0.0.0.0',
-                '--port', '8765',
-                '--metrics-port', '0',
-            ],
+            'command': serve_cmd,
             'healthcheck': {
                 'test': [
                     'CMD', 'python', '-c',
@@ -4153,7 +5344,6 @@ def render_tenants_compose(
                 'pa.tenant_id': tid,
                 'pa.tenant_role': 'backend',
                 **({'pa.model_revision': str(entry['model_revision'])} if entry.get('model_revision') else {}),
-                # The backend loads these settings at startup. Let Compose detect deferred changes.
                 'pa.access_revision': access_rev,
             },
             'logging': {
@@ -4164,7 +5354,8 @@ def render_tenants_compose(
         networks[net_key] = {
             'name': net_name,
             'driver': 'bridge',
-            'ipam': {'config': [{'subnet': tenant_subnet(int(entry['subnet_index']))}]},
+            'enable_ipv6': False,
+            'ipam': {'config': [{'subnet': t_subnet}]},
             'labels': {
                 'pa.managed_by': 'pa-tenants',
                 'pa.tenant_network': 'true',
@@ -4179,7 +5370,7 @@ def render_tenants_compose(
                 raise TenantError(f'Compose 微信边车服务或容器名称冲突：{w_svc} / {w_cname}')
             seen_containers.add(w_cname)
             wdir = str(tenant_wechat_dir(tenants_root, tid).resolve())
-            btok = str((tenant_runtime_dir(tenants_root, tid) / 'bridge.token').resolve())
+            btok = str((cdir_path / 'bridge.token').resolve())
             services[w_svc] = {
                 'container_name': w_cname,
                 'image': entry['image'],
@@ -4230,7 +5421,7 @@ def render_tenants_compose(
                     'pa.managed_by': 'pa-tenants',
                     'pa.tenant_id': tid,
                     'pa.tenant_role': 'wechat',
-                    'pa.access_revision': access_rev,
+                    'pa.access_revision': sidecar_rev,
                 },
                 'logging': {
                     'driver': 'local',
@@ -4238,25 +5429,15 @@ def render_tenants_compose(
                 },
             }
 
-    pay_enabled = bool(bcfg.get('enabled') and bcfg.get('pay_enabled'))
     need_billing_gateway = bool(managed_ids) or pay_enabled
     if need_billing_gateway:
         if not bcfg.get('enabled'):
             raise TenantError('尚未初始化托管计费网关，无法生成计费网关服务')
         bdir = str(billing_state_dir(tenants_root).resolve())
+        pdir = str(billing_private_dir(tenants_root).resolve())
         bg_networks: dict[str, Any] = {'billing_egress': {}}
         for tid in managed_ids:
             bg_networks['net_' + tid.replace('-', '_')] = {'aliases': [BILLING_CONTAINER_NAME]}
-        ingress_subnet = _validate_pay_ingress_subnet(
-            str(bcfg.get('pay_ingress_subnet') or DEFAULT_BILLING_INGRESS_SUBNET)
-        ) if pay_enabled else None
-        bg_cmd = _billing_serve_command(ingress_subnet)
-        pay_ip = _pay_ingress_ip_from_subnet(ingress_subnet) if ingress_subnet else None
-        if pay_ip:
-            bg_networks['billing_ingress'] = {
-                'aliases': [BILLING_PAY_ALIAS],
-                'ipv4_address': pay_ip,
-            }
         services[BILLING_SERVICE_NAME] = {
             'container_name': BILLING_CONTAINER_NAME,
             'image': bcfg['image'],
@@ -4276,14 +5457,23 @@ def render_tenants_compose(
                 'PYTHONUNBUFFERED': '1',
                 'TZ': 'Asia/Shanghai',
             },
-            'command': bg_cmd,
-            'healthcheck': _billing_healthcheck(pay_ip),
-            'volumes': [{
-                'type': 'bind',
-                'source': bdir.replace('$', '$$'),
-                'target': '/data/billing',
-                'bind': {'create_host_path': False},
-            }],
+            'command': _billing_serve_command(),
+            'healthcheck': _billing_healthcheck(),
+            'volumes': [
+                {
+                    'type': 'bind',
+                    'source': bdir.replace('$', '$$'),
+                    'target': '/data/billing',
+                    'bind': {'create_host_path': False},
+                },
+                {
+                    'type': 'bind',
+                    'source': pdir.replace('$', '$$'),
+                    'target': BILLING_UPSTREAM_MOUNT,
+                    'read_only': True,
+                    'bind': {'create_host_path': False},
+                },
+            ],
             'networks': bg_networks,
             'labels': {
                 'pa.managed_by': 'pa-tenants',
@@ -4299,6 +5489,7 @@ def render_tenants_compose(
         networks['billing_egress'] = {
             'name': BILLING_EGRESS_NETWORK_NAME,
             'driver': 'bridge',
+            'enable_ipv6': False,
             'labels': {
                 'pa.managed_by': 'pa-tenants',
                 'pa.tenant_network': 'true',
@@ -4306,6 +5497,56 @@ def render_tenants_compose(
             },
         }
         if pay_enabled:
+            ingress_subnet = _validate_pay_ingress_subnet(
+                str(bcfg.get('pay_ingress_subnet') or DEFAULT_BILLING_INGRESS_SUBNET)
+            )
+            pay_ip = _pay_portal_ingress_ip_from_subnet(ingress_subnet)
+            portal_image = _effective_portal_image(bcfg)
+            services[PAY_PORTAL_SERVICE_NAME] = {
+                'container_name': PAY_PORTAL_CONTAINER_NAME,
+                'image': portal_image,
+                'pull_policy': 'never',
+                'restart': 'unless-stopped',
+                'init': True,
+                'user': f"{bcfg['uid']}:{bcfg['gid']}",
+                'read_only': True,
+                'tmpfs': ['/tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777'],
+                'cap_drop': ['ALL'],
+                'security_opt': ['no-new-privileges:true'],
+                'mem_limit': f'{PAY_PORTAL_MEM_MB}m',
+                'memswap_limit': f'{PAY_PORTAL_MEMSWAP_MB}m',
+                'cpus': PAY_PORTAL_CPUS,
+                'pids_limit': PAY_PORTAL_PIDS_LIMIT,
+                'environment': {
+                    'PYTHONUNBUFFERED': '1',
+                    'TZ': 'Asia/Shanghai',
+                },
+                'command': _pay_portal_serve_command(ingress_subnet),
+                'healthcheck': _pay_portal_healthcheck(pay_ip),
+                'volumes': [{
+                    'type': 'bind',
+                    'source': bdir.replace('$', '$$'),
+                    'target': '/data/billing',
+                    'bind': {'create_host_path': False},
+                }],
+                'networks': {
+                    'billing_egress': {},
+                    'billing_ingress': {
+                        'aliases': [PAY_PORTAL_CONTAINER_NAME, BILLING_PAY_ALIAS],
+                        'ipv4_address': pay_ip,
+                    },
+                },
+                'labels': {
+                    'pa.managed_by': 'pa-tenants',
+                    'pa.tenant_role': 'pay-portal',
+                    'pa.pay_revision': str(bcfg.get('pay_revision') or 0),
+                    'pa.pay_portal_config_digest': _pay_portal_config_digest(bcfg),
+                },
+                'logging': {
+                    'driver': 'local',
+                    'options': {'max-size': '5m', 'max-file': '2'},
+                },
+            }
             networks['billing_ingress'] = {
                 'name': BILLING_INGRESS_NETWORK_NAME,
                 'driver': 'bridge',
@@ -4317,6 +5558,18 @@ def render_tenants_compose(
                     'pa.tenant_role': 'billing-ingress',
                 },
             }
+
+    ext = frozenset(external_networks)
+    if ext:
+        known_names = {spec['name'] for spec in networks.values()}
+        if not ext <= known_names:
+            raise TenantError('存在未声明的外部租户网络')
+        for key, spec in list(networks.items()):
+            if spec['name'] in ext:
+                networks[key] = {
+                    'name': spec['name'],
+                    'external': True,
+                }
 
     doc = {
         'name': DEFAULT_TENANTS_PROJECT,
@@ -4442,29 +5695,33 @@ def check_admission_headroom(
     running_wechat_ids: set[str] = frozenset(),
     need_billing_gateway: bool = False,
     billing_gateway_running: bool = False,
+    need_pay_portal: bool = False,
+    pay_portal_running: bool = False,
     reserve_ram_mib: int = OWNER_RESERVE_RAM_MIB,
     reserve_disk_bytes: int = OWNER_RESERVE_DISK_BYTES,
 ) -> dict[str, Any]:
-    """Ensure host retains reserved RAM + disk headroom for the owner instance, new backends, sidecars & billing gateway."""
+    """Ensure host retains reserved RAM + disk headroom for owner, new backends, sidecars, billing gateway & pay portal."""
     new_tenants = [t for t in active_tenants if t['id'] not in running_tenant_ids]
     new_wechats = [t for t in active_tenants if t.get('wechat_enabled') and t['id'] not in running_wechat_ids]
     new_billing = bool(need_billing_gateway and not billing_gateway_running)
+    new_portal = bool(need_pay_portal and not pay_portal_running)
     disk_free = shutil.disk_usage(tenants_root).free
     # An existing shortfall must not prevent an operator from retiring tenants.
-    if (new_tenants or new_wechats or new_billing) and disk_free < reserve_disk_bytes:
+    if (new_tenants or new_wechats or new_billing or new_portal) and disk_free < reserve_disk_bytes:
         raise TenantError(
             f'宿主机剩余磁盘不足（可用 {disk_free // (1024 * 1024)} MiB < 主实例预留 {reserve_disk_bytes // (1024 * 1024)} MiB）'
         )
     avail_ram = _available_host_ram_mib()
-    # Account for new tenant backends, 192 MiB WeChat sidecars, and optional 128 MiB billing gateway.
+    # Account for full configured tenant backend RAM (aligned with payment_store.py), WeChat sidecars, billing gateway & portal.
     needed_ram = (
-        sum(min(int(t['mem_mb']), 128) for t in new_tenants)
+        sum(int(t['mem_mb']) for t in new_tenants)
         + len(new_wechats) * WECHAT_SIDECAR_MEM_MB
         + (BILLING_MEM_MB if new_billing else 0)
+        + (PAY_PORTAL_MEM_MB if new_portal else 0)
     )
-    if (new_tenants or new_wechats or new_billing) and avail_ram is not None and (avail_ram - needed_ram) < reserve_ram_mib:
+    if (new_tenants or new_wechats or new_billing or new_portal) and avail_ram is not None and (avail_ram - needed_ram) < reserve_ram_mib:
         raise TenantError(
-            f'宿主机可用内存不足（可用 {avail_ram} MiB，新增租户/边车/计费网关预计需 {needed_ram} MiB，需为主实例预留 {reserve_ram_mib} MiB）'
+            f'宿主机可用内存不足（可用 {avail_ram} MiB，新增租户/边车/计费/支付服务预计需 {needed_ram} MiB，需为主实例预留 {reserve_ram_mib} MiB）'
         )
     return {
         'disk_free_mib': disk_free // (1024 * 1024),
@@ -4472,14 +5729,29 @@ def check_admission_headroom(
         'new_tenant_count': len(new_tenants),
         'new_wechat_sidecar_count': len(new_wechats),
         'new_billing_gateway': new_billing,
+        'new_pay_portal': new_portal,
     }
 
 
+def _is_missing_resource_stderr(kind: str, name: str, stderr: str) -> bool:
+    # A second diagnostic, partial name, or differently cased name is not proof of absence.
+    target = re.escape(name)
+    return re.fullmatch(
+        rf'(?i:error(?: response from daemon)?: )?'
+        rf'(?:(?i:no such (?:{kind}:?|object:)) {target}|{kind} {target} not found)',
+        (stderr or '').strip(),
+    ) is not None
+
+
 def _inspect_resource(kind: str, name: str, *, docker_bin: str) -> dict[str, Any] | None:
-    proc = _run_cmd([docker_bin, kind, 'inspect', name], check=False, timeout=15.0)
+    try:
+        proc = _run_cmd([docker_bin, kind, 'inspect', name], check=False, timeout=15.0)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if kind != 'network':
+            raise
+        raise TenantError(f'无法检查 Docker {kind} {name}') from exc
     if proc.returncode:
-        message = proc.stderr.strip().lower()
-        if f'no such {kind}' in message or message.endswith(f'{kind} {name.lower()} not found'):
+        if proc.returncode == 1 and proc.stdout.strip() in ('', '[]') and _is_missing_resource_stderr(kind, name, proc.stderr):
             return None
         raise TenantError(f'无法检查 Docker {kind} {name}：{proc.stderr.strip()[:300]}')
     doc = parse_strict_json(proc.stdout.encode(), f'Docker {kind} inspect')
@@ -4488,17 +5760,258 @@ def _inspect_resource(kind: str, name: str, *, docker_bin: str) -> dict[str, Any
     return doc[0]
 
 
+def _verify_managed_network(
+    info: dict[str, Any],
+    *,
+    network_name: str,
+    logical_key: str,
+    expected_labels: dict[str, str],
+    expected_subnet: str | None,
+    allowed_members: set[str],
+    expected_id: str | None = None,
+) -> set[str]:
+    """Validate a live bridge before reuse and after startup, including its attached endpoints."""
+    if not isinstance(info, dict) or not info:
+        raise TenantError(f'现有 Docker 网络与隔离配置不符（检查结果为空）：{network_name}')
+    if info.get('Name') != network_name:
+        raise TenantError(f'现有 Docker 网络与隔离配置不符（名称期望 {network_name}，实际 {info.get("Name")!r}）')
+    nid = info.get('Id')
+    if not isinstance(nid, str) or not HEX64_RE.fullmatch(nid) or (expected_id is not None and nid != expected_id):
+        raise TenantError(f'现有 Docker 网络与隔离配置不符（网络 ID 无效或已变化）：{network_name}')
+    if info.get('Driver') != 'bridge':
+        raise TenantError(f'现有 Docker 网络与隔离配置不符（驱动期望 bridge）：{network_name}')
+    if info.get('EnableIPv6') is not False:
+        raise TenantError(f'现有 Docker 网络与隔离配置不符（EnableIPv6 必须为 false）：{network_name}')
+    if info.get('Internal') is not False:
+        raise TenantError(f'现有 Docker 网络与隔离配置不符（Internal 必须为 false）：{network_name}')
+    if 'EnableIPv4' in info and info.get('EnableIPv4') is not True:
+        raise TenantError(f'现有 Docker 网络与隔离配置不符（EnableIPv4 必须为 true）：{network_name}')
+    labels = info.get('Labels')
+    if not isinstance(labels, dict):
+        raise TenantError(f'现有 Docker 网络与隔离配置不符（缺少标签）：{network_name}')
+    if labels.get('com.docker.compose.project') != DEFAULT_TENANTS_PROJECT:
+        raise TenantError(f'现有 Docker 网络与隔离配置不符（不属于 {DEFAULT_TENANTS_PROJECT} 项目）：{network_name}')
+    if labels.get('com.docker.compose.network') != logical_key:
+        raise TenantError(f'现有 Docker 网络与隔离配置不符（逻辑名标签期望 {logical_key}）：{network_name}')
+    for lk, lv in expected_labels.items():
+        if labels.get(lk) != lv:
+            raise TenantError(f'现有 Docker 网络与隔离配置不符（隔离标签 {lk} 不匹配）：{network_name}')
+    ipam = info.get('IPAM')
+    if not isinstance(ipam, dict):
+        raise TenantError(f'现有 Docker 网络与隔离配置不符（缺少 IPAM 配置）：{network_name}')
+    configs = ipam.get('Config')
+    # Compose may normalize an external declaration to ipam: {}. A live IPv4 bridge
+    # must show an actual allocation even if Docker picked the egress subnet.
+    if not isinstance(configs, list) or not configs:
+        raise TenantError(f'现有 Docker 网络与隔离配置不符（IPAM.Config 无效）：{network_name}')
+    subnets: list[str] = []
+    for item in configs:
+        if not isinstance(item, dict) or not isinstance(item.get('Subnet'), str):
+            raise TenantError(f'现有 Docker 网络与隔离配置不符（IPAM 子网条目无效）：{network_name}')
+        subnets.append(item['Subnet'])
+    if expected_subnet is not None:
+        if subnets != [expected_subnet]:
+            raise TenantError(f'现有 Docker 网络与隔离配置不符（子网期望 {expected_subnet}，实际 {subnets!r}）：{network_name}')
+    else:
+        for s in subnets:
+            try:
+                net_obj = ipaddress.ip_network(s, strict=True)
+            except ValueError as exc:
+                raise TenantError(f'现有 Docker 网络与隔离配置不符（子网格式无效 {s!r}）：{network_name}') from exc
+            if net_obj.version != 4 or '/' not in s:
+                raise TenantError(f'现有 Docker 网络与隔离配置不符（包含非 IPv4 子网 {s!r}）：{network_name}')
+    endpoints = info.get('Containers')
+    if not isinstance(endpoints, dict):
+        raise TenantError(f'现有 Docker 网络与隔离配置不符（缺少端点信息）：{network_name}')
+    members = set()
+    for ep in endpoints.values():
+        if (not isinstance(ep, dict) or not isinstance(ep.get('Name'), str)
+                or ep['Name'] not in allowed_members or ep.get('IPv6Address')):
+            raise TenantError(f'现有 Docker 网络与隔离配置不符（端点异常）：{network_name}')
+        members.add(ep['Name'])
+    return members
+
+
+def _inspect_managed_networks(
+    network_specs: dict[str, dict[str, Any]],
+    *,
+    docker_bin: str,
+    gateway_name: str,
+    billing_tenants: set[str],
+    previous: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Capture verified bridges by physical name. Recheck the plan after Compose resolution."""
+    verified = {}
+    for logical_key, spec in network_specs.items():
+        net_name = str(spec.get('name') or '')
+        if not net_name:
+            raise TenantError(f'托管网络缺少物理名称：{logical_key}')
+        info = _inspect_resource('network', net_name, docker_bin=docker_bin)
+        if previous is not None and (info is not None) != (net_name in previous):
+            raise TenantError(f'预检期间 Docker 网络状态发生变化，请重试：{net_name}')
+        if info is None:
+            continue
+        ipam_cfg = ((spec.get('ipam') or {}).get('config') or [])
+        expected_subnet = str(ipam_cfg[0]['subnet']) if ipam_cfg else None
+        expected_labels = dict(spec.get('labels') or {})
+        if logical_key == 'billing_egress':
+            allowed = {BILLING_CONTAINER_NAME, PAY_PORTAL_CONTAINER_NAME}
+        elif logical_key == 'billing_ingress':
+            # A legacy dual listener is checked against the running gateway before cutover.
+            allowed = {BILLING_CONTAINER_NAME, PAY_PORTAL_CONTAINER_NAME, gateway_name}
+        else:
+            tid = expected_labels['pa.tenant_id']
+            allowed = {tenant_container_name(tid), gateway_name}
+            if tid in billing_tenants:
+                allowed.add(BILLING_CONTAINER_NAME)
+        _verify_managed_network(
+            info,
+            network_name=net_name,
+            logical_key=logical_key,
+            expected_labels=expected_labels,
+            expected_subnet=expected_subnet,
+            allowed_members=allowed,
+            expected_id=previous[net_name]['Id'] if previous is not None else None,
+        )
+        verified[net_name] = info
+    return verified
+
+
+def _is_empty_resolved_ipam(ipam: Any) -> bool:
+    if ipam is None:
+        return True
+    if not isinstance(ipam, dict):
+        return False
+    for k, v in ipam.items():
+        if k == 'config':
+            if v not in (None, []):
+                return False
+        elif k == 'driver':
+            if v not in (None, ''):
+                return False
+        elif k == 'options':
+            if v not in (None, {}):
+                return False
+        else:
+            return False
+    return True
+
+
+def _validate_compose_networks_block(
+    nets: dict[str, Any],
+    expected_specs: dict[str, dict[str, Any]],
+    *,
+    external_networks: frozenset[str] = frozenset(),
+) -> None:
+    if not isinstance(nets, dict) or set(nets) != set(expected_specs):
+        raise ValueError('networks mismatch')
+    for net_key, canonical in expected_specs.items():
+        actual = nets.get(net_key)
+        if not isinstance(actual, dict):
+            raise ValueError(f'network spec invalid: {net_key}')
+        net_name = canonical['name']
+        if actual.get('name') != net_name:
+            raise ValueError(f'network name mismatch: {net_key}')
+        if net_name in external_networks:
+            if actual.get('external') is not True:
+                raise ValueError(f'expected external network: {net_key}')
+            extra_keys = set(actual) - {'name', 'external', 'ipam'}
+            if extra_keys or ('ipam' in actual and not _is_empty_resolved_ipam(actual.get('ipam'))):
+                raise ValueError(f'unexpected attributes on external network: {net_key}')
+        else:
+            if actual.get('external', False) is not False:
+                raise ValueError(f'unauthorized external network: {net_key}')
+            if (actual.get('driver') != 'bridge' or actual.get('enable_ipv6') is not False
+                    or actual.get('enable_ipv4', True) is not True or actual.get('internal', False) is not False
+                    or actual.get('driver_opts')):
+                raise ValueError(f'network driver or isolation mismatch: {net_key}')
+            if actual.get('labels') != canonical.get('labels'):
+                raise ValueError(f'network labels mismatch: {net_key}')
+            ipam = actual.get('ipam')
+            if 'ipam' in canonical:
+                if not isinstance(ipam, dict) or ipam.get('config') != canonical['ipam']['config']:
+                    raise ValueError(f'network subnet mismatch: {net_key}')
+                ipam = {k: v for k, v in ipam.items() if k != 'config'}
+            if not _is_empty_resolved_ipam(ipam):
+                raise ValueError(f'network IPAM mismatch: {net_key}')
+
+
+def _service_network_keys(svc: dict[str, Any]) -> set[str]:
+    snets = svc.get('networks')
+    if isinstance(snets, dict):
+        return set(snets.keys())
+    if isinstance(snets, list):
+        return {str(k) for k in snets}
+    return set()
+
+
+def _service_is_restricted(svc: dict[str, Any]) -> bool:
+    return (
+        svc.get('read_only') is True and svc.get('cap_drop') == ['ALL']
+        and not any(svc.get(key) for key in ('cap_add', 'privileged', 'ports', 'volumes_from'))
+        and any(opt in ('no-new-privileges', 'no-new-privileges:true', 'no-new-privileges=true')
+                for opt in (svc.get('security_opt') or ()))
+    )
+
+
+def _validate_tenant_services(
+    services: dict[str, Any], tenants_root: Path, entry: dict[str, Any],
+) -> None:
+    """Apply the same resolved service and bind-mount checks to full and targeted starts."""
+    tid = entry['id']
+    svc_name = tenant_service_name(tid)
+    rdir = tenant_runtime_dir(tenants_root, tid).resolve()
+    use_split = int(entry.get('config_layout_version') or 1) >= 2
+    cdir = tenant_config_dir(tenants_root, tid).resolve() if use_split else rdir
+
+    def check_service(name: str, container: str, mounts: dict[str, tuple[Path, bool]]) -> None:
+        svc = services[name]
+        volumes = svc.get('volumes') or []
+        if (svc.get('container_name') != container
+                or svc.get('image') != entry['image']
+                or svc.get('user') != f"{entry['uid']}:{entry['gid']}"
+                or not _service_is_restricted(svc)
+                or len(volumes) != len(mounts) or {v['target'] for v in volumes} != set(mounts)):
+            raise ValueError(f'tenant service mismatch: {name}')
+        for volume in volumes:
+            source, read_only = mounts[volume['target']]
+            if (volume.get('type') != 'bind'
+                    or Path(volume['source']).resolve() != source
+                    or volume.get('read_only', False) is not read_only):
+                raise ValueError(f'tenant bind mount mismatch: {name}')
+
+    backend_mounts = {'/data/runtime': (rdir, False)}
+    if use_split:
+        backend_mounts[TENANT_CONFIG_MOUNT] = (cdir, True)
+    elif entry.get('billing_mode') == 'managed':
+        backend_mounts[f'{TENANT_CONFIG_MOUNT}/billing.key'] = ((rdir / 'billing.key').resolve(), True)
+    check_service(svc_name, tenant_container_name(tid), backend_mounts)
+    backend = services[svc_name]
+    if backend.get('network_mode') or _service_network_keys(backend) != {'net_' + tid.replace('-', '_')}:
+        raise ValueError(f'backend network mismatch: {svc_name}')
+    if entry.get('wechat_enabled'):
+        sidecar_name = tenant_wechat_service_name(tid)
+        check_service(sidecar_name, tenant_wechat_container_name(tid), {
+            '/data/wechat': (tenant_wechat_dir(tenants_root, tid).resolve(), False),
+            '/run/personal-agent/bridge.token': ((cdir / 'bridge.token').resolve(), True),
+        })
+        sidecar = services[sidecar_name]
+        if sidecar.get('networks') or sidecar.get('network_mode') != f'service:{svc_name}':
+            raise ValueError(f'sidecar network mismatch: {sidecar_name}')
+
+
 def _validate_tenants_compose_model(
     raw: str,
     *,
     tenants_root: Path,
     active_tenants: list[dict[str, Any]],
     billing_cfg: dict[str, Any] | None = None,
+    external_networks: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Validate Compose's resolved JSON for `compose.tenants.yaml` before launching any backend, sidecar or billing gateway."""
     model = parse_strict_json(raw.encode(), 'Tenants Compose')
     expected_services: set[str] = set()
-    expected_nets: dict[str, tuple[str, str | None]] = {}
+    expected_net_specs: dict[str, dict[str, Any]] = {}
     managed_ids: list[str] = []
     bcfg = billing_cfg or {}
     pay_enabled = bool(bcfg.get('enabled') and bcfg.get('pay_enabled'))
@@ -4509,88 +6022,66 @@ def _validate_tenants_compose_model(
             expected_services.add(tenant_wechat_service_name(tid))
         if entry.get('billing_mode') == 'managed':
             managed_ids.append(tid)
-        expected_nets['net_' + tid.replace('-', '_')] = (tenant_network_name(tid), tenant_subnet(entry['subnet_index']))
+        expected_net_specs['net_' + tid.replace('-', '_')] = {
+            'name': tenant_network_name(tid),
+            'driver': 'bridge',
+            'enable_ipv6': False,
+            'ipam': {'config': [{'subnet': tenant_subnet(entry['subnet_index'])}]},
+            'labels': {
+                'pa.managed_by': 'pa-tenants',
+                'pa.tenant_network': 'true',
+                'pa.tenant_id': tid,
+            },
+        }
     need_billing_gateway = bool(managed_ids) or pay_enabled
     ingress_subnet = _validate_pay_ingress_subnet(
         str(bcfg.get('pay_ingress_subnet') or DEFAULT_BILLING_INGRESS_SUBNET)
     ) if pay_enabled else ''
     if need_billing_gateway:
         expected_services.add(BILLING_SERVICE_NAME)
-        expected_nets['billing_egress'] = (BILLING_EGRESS_NETWORK_NAME, None)
+        expected_net_specs['billing_egress'] = {
+            'name': BILLING_EGRESS_NETWORK_NAME,
+            'driver': 'bridge',
+            'enable_ipv6': False,
+            'labels': {
+                'pa.managed_by': 'pa-tenants',
+                'pa.tenant_network': 'true',
+                'pa.tenant_role': 'billing',
+            },
+        }
         if pay_enabled:
-            expected_nets['billing_ingress'] = (BILLING_INGRESS_NETWORK_NAME, ingress_subnet)
+            expected_services.add(PAY_PORTAL_SERVICE_NAME)
+            expected_net_specs['billing_ingress'] = {
+                'name': BILLING_INGRESS_NETWORK_NAME,
+                'driver': 'bridge',
+                'enable_ipv6': False,
+                'ipam': {'config': [{'subnet': ingress_subnet}]},
+                'labels': {
+                    'pa.managed_by': 'pa-tenants',
+                    'pa.tenant_network': 'true',
+                    'pa.tenant_role': 'billing-ingress',
+                },
+            }
     try:
         if model['name'] != DEFAULT_TENANTS_PROJECT or set(model['services']) != expected_services:
             raise ValueError('services mismatch')
-        nets = model.get('networks') or {}
-        if set(nets) != set(expected_nets):
-            raise ValueError('networks mismatch')
-        for net_key, (net_name, subnet) in expected_nets.items():
-            if nets[net_key].get('name') != net_name or (subnet and nets[net_key].get('enable_ipv6')):
-                raise ValueError('network name mismatch')
-            if subnet is not None:
-                cfg = (nets[net_key].get('ipam') or {}).get('config') or []
-                if [c.get('subnet') for c in cfg] != [subnet]:
-                    raise ValueError('network spec mismatch')
+        _validate_compose_networks_block(
+            model.get('networks') or {},
+            expected_net_specs,
+            external_networks=frozenset(external_networks),
+        )
         for entry in active_tenants:
-            tid = entry['id']
-            svc_name = tenant_service_name(tid)
-            svc = model['services'][svc_name]
-            rdir = tenant_runtime_dir(tenants_root, tid).resolve()
-            managed_billing = entry.get('billing_mode') == 'managed'
-            vols = svc.get('volumes') or []
-            vmap = {v.get('target'): v for v in vols}
-            expected_vol_keys = {'/data/runtime', '/run/personal-agent/billing.key'} if managed_billing else {'/data/runtime'}
-            if (svc.get('container_name') != tenant_container_name(tid)
-                    or svc.get('image') != entry['image']
-                    or svc.get('user') != f"{entry['uid']}:{entry['gid']}"
-                    or svc.get('read_only') is not True
-                    or 'ALL' not in (svc.get('cap_drop') or ())
-                    or svc.get('ports')
-                    or len(vols) != len(expected_vol_keys) or set(vmap) != expected_vol_keys
-                    or vmap['/data/runtime'].get('type') != 'bind'
-                    or Path(vmap['/data/runtime']['source']).resolve() != rdir
-                    or vmap['/data/runtime'].get('read_only', False) is not False):
-                raise ValueError(f'backend service mismatch: {svc_name}')
-            if managed_billing:
-                bkv = vmap['/run/personal-agent/billing.key']
-                if (bkv.get('type') != 'bind'
-                        or Path(bkv['source']).resolve() != (rdir / 'billing.key').resolve()
-                        or bkv.get('read_only', False) is not True):
-                    raise ValueError(f'backend billing key mount mismatch: {svc_name}')
-            if entry.get('wechat_enabled'):
-                w_svc_name = tenant_wechat_service_name(tid)
-                w_svc = model['services'][w_svc_name]
-                wdir = tenant_wechat_dir(tenants_root, tid).resolve()
-                btok = (rdir / 'bridge.token').resolve()
-                wvols = w_svc.get('volumes') or []
-                wmap = {v.get('target'): v for v in wvols}
-                if (w_svc.get('container_name') != tenant_wechat_container_name(tid)
-                        or w_svc.get('image') != entry['image']
-                        or w_svc.get('user') != f"{entry['uid']}:{entry['gid']}"
-                        or w_svc.get('read_only') is not True
-                        or 'ALL' not in (w_svc.get('cap_drop') or ())
-                        or w_svc.get('ports')
-                        or w_svc.get('network_mode') != f'service:{svc_name}'
-                        or len(wvols) != 2 or set(wmap) != {'/data/wechat', '/run/personal-agent/bridge.token'}
-                        or wmap['/data/wechat'].get('type') != 'bind'
-                        or Path(wmap['/data/wechat']['source']).resolve() != wdir
-                        or wmap['/data/wechat'].get('read_only', False) is not False
-                        or wmap['/run/personal-agent/bridge.token'].get('type') != 'bind'
-                        or Path(wmap['/run/personal-agent/bridge.token']['source']).resolve() != btok
-                        or wmap['/run/personal-agent/bridge.token'].get('read_only', False) is not True):
-                    raise ValueError(f'sidecar service mismatch: {w_svc_name}')
+            _validate_tenant_services(model['services'], tenants_root, entry)
         if need_billing_gateway:
             bsvc = model['services'][BILLING_SERVICE_NAME]
             bdir = billing_state_dir(tenants_root).resolve()
+            pdir = billing_private_dir(tenants_root).resolve()
             bvols = bsvc.get('volumes') or []
+            bvmap = {v.get('target'): v for v in bvols}
             bnets = bsvc.get('networks') or {}
             expected_bnet_keys = {'billing_egress'} | {'net_' + tid.replace('-', '_') for tid in managed_ids}
-            if pay_enabled:
-                expected_bnet_keys.add('billing_ingress')
             healthcheck = bsvc.get('healthcheck') or {}
-            pay_ip = _pay_ingress_ip_from_subnet(ingress_subnet) if pay_enabled else None
-            expected_healthcheck = _billing_healthcheck(pay_ip)
+            expected_healthcheck = _billing_healthcheck()
             if healthcheck.get('disable') or any(
                 healthcheck.get(field) != value for field, value in expected_healthcheck.items()
             ):
@@ -4598,22 +6089,45 @@ def _validate_tenants_compose_model(
             if (bsvc.get('container_name') != BILLING_CONTAINER_NAME
                     or bsvc.get('image') != bcfg.get('image')
                     or bsvc.get('user') != f"{bcfg.get('uid')}:{bcfg.get('gid')}"
-                    or bsvc.get('read_only') is not True
-                    or 'ALL' not in (bsvc.get('cap_drop') or ())
-                    or bsvc.get('ports')
+                    or not _service_is_restricted(bsvc) or bsvc.get('network_mode')
                     or set(bnets) != expected_bnet_keys
-                    or len(bvols) != 1 or bvols[0].get('type') != 'bind'
-                    or bvols[0].get('target') != '/data/billing'
-                    or Path(bvols[0]['source']).resolve() != bdir
-                    or bvols[0].get('read_only', False) is not False):
+                    or any((bnets['net_' + tid.replace('-', '_')] or {}).get('aliases') != [BILLING_CONTAINER_NAME]
+                           for tid in managed_ids)
+                    or bsvc.get('command') != _billing_serve_command()
+                    or len(bvols) != 2 or set(bvmap) != {'/data/billing', BILLING_UPSTREAM_MOUNT}
+                    or bvmap['/data/billing'].get('type') != 'bind'
+                    or Path(bvmap['/data/billing']['source']).resolve() != bdir
+                    or bvmap['/data/billing'].get('read_only', False) is not False
+                    or bvmap[BILLING_UPSTREAM_MOUNT].get('type') != 'bind'
+                    or Path(bvmap[BILLING_UPSTREAM_MOUNT]['source']).resolve() != pdir
+                    or bvmap[BILLING_UPSTREAM_MOUNT].get('read_only', False) is not True):
                 raise ValueError('billing-gateway service mismatch')
             if pay_enabled:
-                bi = bnets.get('billing_ingress') or {}
-                bcmd = bsvc.get('command') or []
-                if (bi.get('ipv4_address') != pay_ip
-                        or BILLING_PAY_ALIAS not in (bi.get('aliases') or ())
-                        or bcmd != _billing_serve_command(ingress_subnet)):
-                    raise ValueError('billing-gateway pay ingress config mismatch')
+                psvc = model['services'][PAY_PORTAL_SERVICE_NAME]
+                pvols = psvc.get('volumes') or []
+                pnets = psvc.get('networks') or {}
+                pay_ip = _pay_portal_ingress_ip_from_subnet(ingress_subnet)
+                phealth = psvc.get('healthcheck') or {}
+                expected_phealth = _pay_portal_healthcheck(pay_ip)
+                if phealth.get('disable') or any(
+                    phealth.get(field) != value for field, value in expected_phealth.items()
+                ):
+                    raise ValueError('pay-portal healthcheck mismatch')
+                pi = pnets.get('billing_ingress') or {}
+                p_aliases = pi.get('aliases')
+                if (psvc.get('container_name') != PAY_PORTAL_CONTAINER_NAME
+                        or psvc.get('image') != _effective_portal_image(bcfg)
+                        or psvc.get('user') != f"{bcfg.get('uid')}:{bcfg.get('gid')}"
+                        or not _service_is_restricted(psvc) or psvc.get('network_mode')
+                        or set(pnets) != {'billing_egress', 'billing_ingress'}
+                        or len(pvols) != 1 or pvols[0].get('type') != 'bind'
+                        or pvols[0].get('target') != '/data/billing'
+                        or Path(pvols[0]['source']).resolve() != bdir
+                        or pvols[0].get('read_only', False) is not False
+                        or pi.get('ipv4_address') != pay_ip
+                        or not isinstance(p_aliases, list) or set(p_aliases) != {PAY_PORTAL_CONTAINER_NAME, BILLING_PAY_ALIAS}
+                        or psvc.get('command') != _pay_portal_serve_command(ingress_subnet)):
+                    raise ValueError('pay-portal service mismatch')
     except (KeyError, AttributeError, TypeError, ValueError) as exc:
         raise TenantError(f'解析后的租户 Compose 配置不符合隔离规范：{exc}') from exc
     return model
@@ -4745,6 +6259,8 @@ def _cleanup_owned_container(container_name: str, *, docker_bin: str = 'docker')
     role = labels.get('pa.tenant_role')
     if role == 'billing' and container_name == BILLING_CONTAINER_NAME:
         valid = True
+    elif role == 'pay-portal' and container_name == PAY_PORTAL_CONTAINER_NAME:
+        valid = True
     else:
         raw_tid = labels.get('pa.tenant_id')
         expected_backend = tenant_container_name(raw_tid)
@@ -4763,20 +6279,32 @@ def _cleanup_owned_network(network_name: str, *, docker_bin: str = 'docker') -> 
     info = _inspect_resource('network', network_name, docker_bin=docker_bin)
     if info is None:
         return
-    labels = info.get('Labels') or {}
-    valid_billing_net = (
-        (network_name == BILLING_EGRESS_NETWORK_NAME and labels.get('pa.tenant_role') == 'billing')
-        or (network_name == BILLING_INGRESS_NETWORK_NAME and labels.get('pa.tenant_role') == 'billing-ingress')
-    )
-    valid_tenant_net = (
-        not valid_billing_net
-        and labels.get('pa.tenant_id') is not None
-        and tenant_network_name(labels.get('pa.tenant_id')) == network_name
-    )
-    if (labels.get('pa.managed_by') != 'pa-tenants' or labels.get('pa.tenant_network') != 'true'
-            or not (valid_billing_net or valid_tenant_net)):
+    if info.get('Name') != network_name:
+        raise TenantError(f'拒绝移除名称不匹配的托管网络：{network_name}')
+    labels = info.get('Labels')
+    if not isinstance(labels, dict):
+        raise TenantError(f'拒绝移除缺少标签的托管网络：{network_name}')
+    if network_name == BILLING_EGRESS_NETWORK_NAME:
+        logical_key = 'billing_egress'
+        owned = labels.get('pa.tenant_role') == 'billing'
+    elif network_name == BILLING_INGRESS_NETWORK_NAME:
+        logical_key = 'billing_ingress'
+        owned = labels.get('pa.tenant_role') == 'billing-ingress'
+    else:
+        tid = validate_tenant_id(labels.get('pa.tenant_id'))
+        logical_key = 'net_' + tid.replace('-', '_')
+        owned = tenant_network_name(tid) == network_name
+    if (not owned or labels.get('pa.managed_by') != 'pa-tenants'
+            or labels.get('pa.tenant_network') != 'true'
+            or labels.get('com.docker.compose.project') != DEFAULT_TENANTS_PROJECT
+            or labels.get('com.docker.compose.network') != logical_key):
         raise TenantError(f'拒绝移除非 pa-tenants 托管的网络：{network_name}')
-    _run_cmd([docker_bin, 'network', 'rm', network_name], timeout=20.0)
+    if info.get('Containers') != {}:
+        raise TenantError(f'拒绝移除仍有活跃端点或端点状态未知的托管网络：{network_name}')
+    nid = info.get('Id')
+    if not isinstance(nid, str) or not HEX64_RE.fullmatch(nid):
+        raise TenantError(f'拒绝移除缺少有效 ID 的托管网络：{network_name}')
+    _run_cmd([docker_bin, 'network', 'rm', nid], timeout=20.0)
 
 
 def _wechat_commit_intent_path(tenants_root: Path, tenant_id: str) -> Path:
@@ -4899,7 +6427,7 @@ def _reconcile_commit_intents_before_apply_locked(
                 wdir = tenant_wechat_dir(root, tid)
                 _stop_verified_tenant_wechat_sidecar(tid, wdir=wdir, docker_bin=docker_bin)
                 wstate = wdir / 'state.json'
-                bpath = tenant_runtime_dir(root, tid) / 'bridge.token'
+                bpath = _tenant_control_dir(root, tid, entry) / 'bridge.token'
                 if cur_rev == target_rev:
                     if not intent.get('had_bridge_token') and bpath.exists():
                         btok = read_strict_token_file(bpath, f'{tid}/bridge.token', mode=0o600)
@@ -4940,7 +6468,7 @@ def _reconcile_commit_intents_before_apply_locked(
                     if intent.get('mutation_started', True) and not intent.get('had_wechat_state') and not wstate.is_symlink():
                         wstate.unlink(missing_ok=True)
                     if intent.get('had_bridge_token') is False:
-                        bridge_token = tenant_runtime_dir(root, tid) / 'bridge.token'
+                        bridge_token = _tenant_control_dir(root, tid, entry) / 'bridge.token'
                         if not bridge_token.is_symlink():
                             bridge_token.unlink(missing_ok=True)
                 error_code, error_message = 'commit_interrupted', '提交过程被中断，请重新扫码绑定'
@@ -5008,6 +6536,32 @@ def _backfill_missing_instance_ids_locked(root: Path, reg: dict[str, Any]) -> bo
     return changed
 
 
+def _verify_apply_credentials(
+    root: Path, reg: dict[str, Any], active: list[dict[str, Any]], eff_owner_state_dir: Path,
+    migration_ids: set[str],
+) -> None:
+    unavailable = {h for entry in reg['tenants'].values() for h in entry['revoked_token_hashes']}
+    unavailable.update(h for hashes in reg['retired_token_hashes'].values() for h in hashes)
+    if active:
+        owner_rt = _resolve_owner_runtime_dir(eff_owner_state_dir)
+        _, owner_hashes = _collect_state_dir_credentials(owner_rt, tenant=False)
+        unavailable.update(owner_hashes)
+    for entry in active:
+        cdir = tenant_config_dir(root, entry['id']) if int(entry.get('config_layout_version') or 1) >= 2 else None
+        credentials = _verify_activation(tenant_runtime_dir(root, entry['id']), entry, config_dir=cdir)
+        if entry['id'] in migration_ids:
+            _, tokens = _read_migration_controls(root, entry)
+            credentials.update(sha256_text(tok) for tok in tokens)
+            _, forbidden, _ = _collect_all_forbidden_credentials(
+                root, reg, target_tenant=entry['id'], exclude_target_credentials=True, owner_state_dir=eff_owner_state_dir,
+            )
+            if forbidden & credentials:
+                raise TenantError(f"租户 {entry['id']} 的迁移凭据与主实例、其他租户或吊销记录冲突")
+        if unavailable & credentials:
+            raise TenantError(f"租户 {entry['id']} 的凭据与主实例、其他租户或吊销记录冲突")
+        unavailable.update(credentials)
+
+
 def apply_tenants(
     tenants_root: Path,
     *,
@@ -5043,21 +6597,26 @@ def apply_tenants(
     with tenants_lock(tenants_root) as root:
         reg = load_registry(root)
         applied = load_applied(root)
-        # Recovery can edit an old registry or stop a sidecar. Check search-key isolation first.
+        # Check firewall unconditionally BEFORE any mutation/recovery whenever tenants, payment, or provisioning is active (I-2).
+        bcfg_initial: dict[str, Any] = reg.get('billing') or {}
+        initial_pay_enabled = bool(bcfg_initial.get('enabled') and bcfg_initial.get('pay_enabled'))
         eff_owner_state_dir = owner_state_dir or data_dir
         candidate_ids = {tid for tid, entry in reg['tenants'].items() if entry['status'] == 'active'}
         if _provision_target:
             candidate_ids.add(_provision_target[0])
+        if (candidate_ids or initial_pay_enabled or _provision_target) and not skip_firewall_check:
+            _verify_linux_tenant_firewall()
         if candidate_ids:
             owner_rt = _resolve_owner_runtime_dir(eff_owner_state_dir)
             if os.path.lexists(owner_rt / 'search_provider.json'):
                 peer_hashes = set()
                 for tid in candidate_ids:
-                    _, hashes = _collect_state_dir_credentials(tenant_runtime_dir(root, tid), tenant=True)
+                    t_entry = reg['tenants'].get(tid)
+                    t_cdir = tenant_config_dir(root, tid) if _tenant_uses_split_config(root, tid, t_entry) else None
+                    _, hashes = _collect_state_dir_credentials(tenant_runtime_dir(root, tid), tenant=True, config_dir=t_cdir)
                     peer_hashes.update(hashes)
                 _collect_state_dir_credentials(owner_rt, tenant=False, peer_hashes=peer_hashes)
         _backfill_missing_instance_ids_locked(root, reg)
-        bcfg_initial: dict[str, Any] = reg.get('billing') or {}
         pending_commit_intents = _reconcile_commit_intents_before_apply_locked(
             root, reg, bcfg_initial, offline_billing=offline_billing, docker_bin=docker_bin,
         )
@@ -5073,6 +6632,12 @@ def apply_tenants(
                 staged = entry
                 active.append(staged)
         active.sort(key=lambda entry: entry['id'])
+        migration_ids = {
+            e['id'] for e in active if not e.get('keep_legacy_config_layout') and (
+                int(e.get('config_layout_version') or 1) < 2
+                or os.path.lexists(_config_migration_journal_path(root, e['id']))
+            )
+        }
         active_ids = [t['id'] for t in active]
         wechat_active = [t for t in active if t.get('wechat_enabled')]
         wechat_active_ids = [t['id'] for t in wechat_active]
@@ -5084,33 +6649,18 @@ def apply_tenants(
         if need_billing_gateway:
             bcfg = _require_billing_cfg(reg)
             bdir = billing_state_dir(root)
-            up_path = bdir / 'upstream.json'
+            _ensure_private_upstream_locked(root, bcfg)
             db_path = bdir / 'billing.sqlite3'
-            if not up_path.is_file() or up_path.is_symlink():
-                raise TenantError(f'计费网关缺少上游配置文件：{up_path}（请先执行 billing init）')
-            read_regular_file_bounded(up_path, max_bytes=64 * 1024, label='upstream.json', mode=0o600)
             if not db_path.is_file() or db_path.is_symlink():
                 raise TenantError(f'计费网关缺少账本数据库：{db_path}（请先执行 billing init）')
             if pay_enabled:
-                for pfname, lim in (('alipay.json', 256 * 1024), ('plans.json', 128 * 1024)):
+                for pfname, lim in (('alipay.json', 256 * 1024), ('plans.json', 128 * 1024), ('claim_seal.key', 4096)):
                     pfpath = bdir / pfname
                     if not pfpath.is_file() or pfpath.is_symlink():
                         raise TenantError(f'自助支付缺少配置文件：{pfpath}（请先执行 pay init）')
                     read_regular_file_bounded(pfpath, max_bytes=lim, label=pfname, mode=0o600)
-                if not skip_firewall_check:
-                    _verify_linux_tenant_firewall()
 
-        unavailable = {h for entry in reg['tenants'].values() for h in entry['revoked_token_hashes']}
-        unavailable.update(h for hashes in reg['retired_token_hashes'].values() for h in hashes)
-        if active:
-            owner_rt = _resolve_owner_runtime_dir(eff_owner_state_dir)
-            _, owner_hashes = _collect_state_dir_credentials(owner_rt, tenant=False)
-            unavailable.update(owner_hashes)
-        for entry in active:
-            credentials = _verify_activation(tenant_runtime_dir(root, entry['id']), entry)
-            if unavailable & credentials:
-                raise TenantError(f"租户 {entry['id']} 的凭据与主实例、其他租户或吊销记录冲突")
-            unavailable.update(credentials)
+        _verify_apply_credentials(root, reg, active, eff_owner_state_dir, migration_ids)
 
         if wechat_active:
             # Verify each active WeChat tenant against host owner, non-active peers (suspended/disabled/unpurged), and each other.
@@ -5132,10 +6682,17 @@ def apply_tenants(
                 used_bot_h.add(acct['bot_id_hash'])
                 used_tok_h.add(acct['bot_token_hash'])
 
+        env_net_vals = {
+            v.strip()
+            for v in (env_vals.get('OPA_DOCKER_NETWORK'), env_vals.get('PA_DOCKER_NETWORK'))
+            if isinstance(v, str) and v.strip()
+        }
+        if len(env_net_vals) > 1:
+            raise TenantError('PA_DOCKER_NETWORK 与 OPA_DOCKER_NETWORK 不一致')
         eff_owner_net = (
             owner_network
-            or env_vals.get('PA_DOCKER_NETWORK')
-            or env_vals.get('OPA_DOCKER_NETWORK')
+            or next(iter(env_net_vals), None)
+            or applied.get('owner_network')
             or DEFAULT_OWNER_NETWORK
         )
         validate_docker_name(eff_owner_net, '主实例 Docker 网络名')
@@ -5149,6 +6706,7 @@ def apply_tenants(
             if _container_running(tenant_wechat_container_name(tid), docker_bin=docker_bin)
         }
         billing_running = bool(need_billing_gateway and _container_running(BILLING_CONTAINER_NAME, docker_bin=docker_bin))
+        portal_running = bool(pay_enabled and _container_running(PAY_PORTAL_CONTAINER_NAME, docker_bin=docker_bin))
         admission = None
         if not skip_admission_check:
             admission = check_admission_headroom(
@@ -5157,6 +6715,8 @@ def apply_tenants(
                 running_wechat_ids=running_wechat_ids,
                 need_billing_gateway=need_billing_gateway,
                 billing_gateway_running=billing_running,
+                need_pay_portal=pay_enabled,
+                pay_portal_running=portal_running,
             )
 
         # Offline bootstrap can record a local tag. Pin it before the first deployment.
@@ -5169,17 +6729,45 @@ def apply_tenants(
         if need_billing_gateway:
             pinned_b = _resolve_pinned_image(bcfg['image'], docker_bin=docker_bin)
             _verify_billing_image_has_health_probe(
-                pinned_b, user=f"{bcfg['uid']}:{bcfg['gid']}", docker_bin=docker_bin,
+                pinned_b, user=f"{bcfg['uid']}:{bcfg['gid']}", require_role_mode=True, docker_bin=docker_bin,
             )
             if pinned_b != bcfg['image']:
                 bcfg['image'] = pinned_b
                 reg['billing'] = bcfg
                 pinned_new_image = True
+            if pay_enabled:
+                raw_portal_img = _effective_portal_image(bcfg)
+                pinned_p = _resolve_pinned_image(raw_portal_img, docker_bin=docker_bin)
+                if pinned_p != pinned_b:
+                    _verify_billing_image_has_health_probe(
+                        pinned_p, user=f"{bcfg['uid']}:{bcfg['gid']}", require_role_mode=True, docker_bin=docker_bin,
+                    )
+                if pinned_p != bcfg.get('portal_image'):
+                    bcfg['portal_image'] = pinned_p
+                    reg['billing'] = bcfg
+                    pinned_new_image = True
 
         # Render candidate files into staging-validated generated directory
         gen_dir = ensure_private_dir(root / 'generated', '生成配置目录', mode=0o755)
         caddy_text = render_caddyfile(active, pay_enabled=pay_enabled)
-        tenants_compose_text = render_tenants_compose(root, active, billing_cfg=bcfg)
+        # Validate the final mount layout without publishing config/ or mutating the registry.
+        planned_active = [
+            dict(e, config_layout_version=2) if e['id'] in migration_ids else e for e in active
+        ]
+        desired_compose_text = render_tenants_compose(root, planned_active, billing_cfg=bcfg)
+        desired_doc = parse_strict_json(desired_compose_text.encode('utf-8'), 'Desired Tenants Compose')
+        # Inspect any already-existing managed bridges fail-closed; verified live bridges attach as external
+        # so Compose v2 never attempts destructive config-hash network removal across rolling upgrades.
+        # A billing gateway may still be connected while managed billing is being disabled.
+        billing_members = set(managed_active_ids) | set(applied.get('managed_billing_tenants') or ())
+        inspected = _inspect_managed_networks(
+            desired_doc['networks'], docker_bin=docker_bin, gateway_name=gateway_container,
+            billing_tenants=billing_members,
+        )
+        external_networks = frozenset(inspected)
+        tenants_compose_text = render_tenants_compose(
+            root, planned_active, billing_cfg=bcfg, external_networks=external_networks,
+        )
         https_override_text = render_https_override_compose(
             gen_dir, active, owner_network=eff_owner_net, caddy_image=caddy_image, pay_enabled=pay_enabled,
         )
@@ -5215,17 +6803,44 @@ def apply_tenants(
                     or labels.get('com.docker.compose.service') != 'https-gateway'):
                 raise TenantError('现有 HTTPS 网关容器与指定的 Compose 项目或服务不匹配')
 
-        # Validate resolved Tenants Compose model BEFORE starting any billing gateway, backend or WeChat sidecar!
+        # Validate resolved Tenants Compose model BEFORE starting any billing gateway, pay portal, backend or WeChat sidecar!
         tenants_compose_cmd = _docker_cmd(docker_bin) + [
             'compose', '-p', DEFAULT_TENANTS_PROJECT, '-f', str(gen_dir / 'compose.tenants.yaml'),
         ]
         if active or need_billing_gateway:
             tcfg = _run_cmd(tenants_compose_cmd + ['config', '--format', 'json'], timeout=30.0)
-            _validate_tenants_compose_model(tcfg.stdout, tenants_root=root, active_tenants=active, billing_cfg=bcfg)
+            _validate_tenants_compose_model(
+                tcfg.stdout,
+                tenants_root=root,
+                active_tenants=planned_active,
+                billing_cfg=bcfg,
+                external_networks=external_networks,
+            )
+            inspected = _inspect_managed_networks(
+                desired_doc['networks'], docker_bin=docker_bin, gateway_name=gateway_container,
+                billing_tenants=billing_members, previous=inspected,
+            )
+
+        if need_billing_gateway:
+            existing_billing_info = _inspect_resource('container', BILLING_CONTAINER_NAME, docker_bin=docker_bin) or {}
+            existing_billing_nets = ((existing_billing_info.get('NetworkSettings') or {}).get('Networks')) or {}
+            legacy_dual_listener = bool(
+                (existing_billing_info.get('State') or {}).get('Running') is True
+                and BILLING_INGRESS_NETWORK_NAME in existing_billing_nets
+            )
+            if pay_enabled:
+                subnet = bcfg['pay_ingress_subnet']
+                pay_ip_check = _pay_portal_ingress_ip_from_subnet(subnet)
+                bridge = inspected.get(BILLING_INGRESS_NETWORK_NAME)
+                ingress_id = bridge['Id'] if bridge else None
+                ingress_members = _verify_pay_ingress_bridge(
+                    bridge, subnet, gateway_container, allow_legacy_billing=legacy_dual_listener,
+                ) if bridge else set()
 
         if pinned_new_image:
             save_registry(root, reg)
-        inputs = [gateway, gateway_container, eff_owner_net, caddy_text, tenants_compose_text]
+        # Hash the canonical desired Compose spec so initial creation and subsequent externalized re-applies share one digest.
+        inputs = [gateway, gateway_container, eff_owner_net, caddy_text, desired_compose_text]
         digest = sha256_text(json.dumps(inputs, sort_keys=True))
         generation = int(applied.get('generation') or 0)
         next_gen = applied.get('in_progress_generation')
@@ -5240,6 +6855,7 @@ def apply_tenants(
             {tenant_container_name(tid) for tid in active_ids}
             | {tenant_wechat_container_name(tid) for tid in wechat_active_ids}
             | ({BILLING_CONTAINER_NAME} if need_billing_gateway else set())
+            | ({PAY_PORTAL_CONTAINER_NAME} if pay_enabled else set())
         )
         desired_tenant_networks = {tenant_network_name(tid) for tid in active_ids}
         desired_gateway_networks = set(desired_tenant_networks) | ({BILLING_INGRESS_NETWORK_NAME} if pay_enabled else set())
@@ -5258,6 +6874,14 @@ def apply_tenants(
         journal['managed_networks'] = sorted(prev_networks | desired_networks)
         save_applied(root, journal)
 
+        # Only now can we retire files still needed by v1 containers.
+        if migration_ids:
+            for tid in sorted(migration_ids):
+                _migrate_tenant_config_locked(root, reg, tid, owner_state_dir=eff_owner_state_dir)
+            _verify_apply_credentials(root, reg, active, eff_owner_state_dir, set())
+            if render_tenants_compose(root, active, billing_cfg=bcfg) != desired_compose_text:
+                raise TenantError('迁移后的租户 Compose 与预检布局不一致，拒绝启动')
+
         # If any active tenant is disabling WeChat, retire its sidecar FIRST before recreating its backend.
         early_retired_containers: set[str] = set()
         for tid in active_ids:
@@ -5266,31 +6890,88 @@ def apply_tenants(
                 _cleanup_owned_container(wname, docker_bin=docker_bin)
                 early_retired_containers.add(wname)
 
-        # Phase 0: Start / update central managed billing gateway BEFORE managed tenant backends & Caddy pay route,
-        # Detach obsolete tenant-bridge membership before checking remaining BYOK backends.
-        # With no backends, the old pay route needs the gateway until Phase C succeeds.
+        # Phase 0: Start / update standalone pa-pay-portal (if enabled) and internal pa-billing-gateway.
+        # Handles zero-downtime live transition when legacy single-container pa-billing-gateway still holds .10 on pa-billing-ingress!
         if need_billing_gateway:
+            _retire_legacy_upstream_locked(root)
+            egress_id = inspected.get(BILLING_EGRESS_NETWORK_NAME, {}).get('Id')
+
+            def verify_egress(*, require_billing: bool) -> str:
+                info = _inspect_resource('network', BILLING_EGRESS_NETWORK_NAME, docker_bin=docker_bin) or {}
+                members = _verify_managed_network(
+                    info, network_name=BILLING_EGRESS_NETWORK_NAME, logical_key='billing_egress',
+                    expected_labels=desired_doc['networks']['billing_egress']['labels'],
+                    expected_subnet=None, expected_id=egress_id,
+                    allowed_members={BILLING_CONTAINER_NAME, PAY_PORTAL_CONTAINER_NAME},
+                )
+                if ((require_billing and BILLING_CONTAINER_NAME not in members)
+                        or (pay_enabled and PAY_PORTAL_CONTAINER_NAME not in members)):
+                    raise TenantError('计费网关或支付门户未接入已核验的出口网桥')
+                return info['Id']
+
             if pay_enabled:
-                subnet = bcfg['pay_ingress_subnet']
-                bridge = _inspect_resource('network', BILLING_INGRESS_NETWORK_NAME, docker_bin=docker_bin)
-                if bridge is not None:
-                    _verify_pay_ingress_bridge(bridge, subnet, gateway_container)
-            _run_cmd(tenants_compose_cmd + ['up', '-d', '--no-deps', BILLING_SERVICE_NAME], timeout=120.0)
+                # Reuse already-running pa-pay-portal untouched when its verified spec matches (adding/removing tenants NEVER recreates it!).
+                portal_cid = None
+                try:
+                    existing_portal_cid = _verify_pay_portal_isolation(bcfg, billing_state_dir(root), docker_bin=docker_bin)
+                    if PAY_PORTAL_CONTAINER_NAME in ingress_members:
+                        portal_cid = existing_portal_cid
+                except TenantError:
+                    portal_cid = None
+                if portal_cid is None:
+                    _run_cmd(tenants_compose_cmd + ['up', '-d', '--no-deps', PAY_PORTAL_SERVICE_NAME], timeout=120.0)
+                    bridge = _inspect_resource('network', BILLING_INGRESS_NETWORK_NAME, docker_bin=docker_bin) or {}
+                    ingress_members = _verify_pay_ingress_bridge(
+                        bridge, subnet, gateway_container, allow_legacy_billing=legacy_dual_listener,
+                        expected_id=ingress_id,
+                    )
+                    ingress_id = bridge['Id']
+                    if PAY_PORTAL_CONTAINER_NAME not in ingress_members:
+                        raise TenantError('公网支付门户未接入已核验的入口网桥')
+                    portal_cid = _verify_pay_portal_isolation(bcfg, billing_state_dir(root), docker_bin=docker_bin)
+                _wait_pay_portal_health(portal_cid, pay_host=pay_ip_check, docker_bin=docker_bin)
+                # Zero-downtime legacy cutover: shift Caddy /pay traffic to unique pa-pay-portal alias BEFORE replacing legacy gateway!
+                if legacy_dual_listener:
+                    egress_id = verify_egress(require_billing=False)
+                    cur_gw = _inspect_resource('container', gateway_container, docker_bin=docker_bin)
+                    if _gateway_can_reload(cur_gw, gateway, owner_network=eff_owner_net,
+                                           managed_networks=prev_gateway_networks | desired_gateway_networks):
+                        cur_gw_nets = set(cur_gw['NetworkSettings']['Networks'])
+                        if BILLING_INGRESS_NETWORK_NAME not in cur_gw_nets:
+                            _run_cmd([docker_bin, 'network', 'connect', BILLING_INGRESS_NETWORK_NAME, gateway_container], timeout=20.0)
+                        # Restrict intermediate cutover routing strictly to already-live still-authorized tenants;
+                        # brand-new tenants are only routed after Phase A verifies their backend isolation & health!
+                        prev_active_ids = set(applied.get('active_tenants') or ())
+                        cutover_active = [e for e in active if e['id'] in prev_active_ids]
+                        cutover_caddy = render_caddyfile(cutover_active, pay_enabled=True, pay_upstream=PAY_PORTAL_CONTAINER_NAME)
+                        cutover_file = gen_dir / 'Caddyfile.cutover'
+                        atomic_write_private(cutover_file, cutover_caddy, mode=0o644)
+                        try:
+                            _reload_gateway(gateway_container, cutover_file.name, docker_bin=docker_bin)
+                        finally:
+                            cutover_file.unlink(missing_ok=True)
+
+            # Portal-only updates must never send an unnecessary up to the internal gateway.
+            def verified_billing_cid() -> str:
+                return _verify_billing_gateway_isolation(
+                    bcfg, billing_state_dir(root), upstream_dir=billing_private_dir(root),
+                    managed_tenant_ids=managed_active_ids, pay_enabled=pay_enabled, docker_bin=docker_bin,
+                )
+
+            try:
+                billing_cid = verified_billing_cid()
+            except TenantError:
+                _run_cmd(tenants_compose_cmd + ['up', '-d', '--no-deps', BILLING_SERVICE_NAME], timeout=120.0)
+                billing_cid = verified_billing_cid()
+            _wait_billing_gateway_health(billing_cid, docker_bin=docker_bin)
+            verify_egress(require_billing=True)
             if pay_enabled:
+                # Final strict check: legacy pa-billing-gateway MUST now be gone from pa-billing-ingress!
                 bridge = _inspect_resource('network', BILLING_INGRESS_NETWORK_NAME, docker_bin=docker_bin) or {}
-                _verify_pay_ingress_bridge(bridge, subnet, gateway_container)
-                if BILLING_CONTAINER_NAME not in {e.get('Name') for e in (bridge.get('Containers') or {}).values()}:
-                    raise TenantError('支付网关未接入已核验的入口网桥')
-            billing_cid = _verify_billing_gateway_isolation(
-                bcfg, billing_state_dir(root),
-                managed_tenant_ids=managed_active_ids,
-                pay_enabled=pay_enabled,
-                docker_bin=docker_bin,
-            )
-            pay_ip_check = _pay_ingress_ip_from_subnet(
-                str(bcfg.get('pay_ingress_subnet') or DEFAULT_BILLING_INGRESS_SUBNET)
-            ) if pay_enabled else None
-            _wait_billing_gateway_health(billing_cid, pay_host=pay_ip_check, docker_bin=docker_bin)
+                if PAY_PORTAL_CONTAINER_NAME not in _verify_pay_ingress_bridge(
+                    bridge, subnet, gateway_container, expected_id=ingress_id,
+                ):
+                    raise TenantError('公网支付门户未接入已核验的入口网桥')
         elif active and BILLING_CONTAINER_NAME in prev_containers:
             old_gateway = _inspect_resource('container', BILLING_CONTAINER_NAME, docker_bin=docker_bin) or {}
             attached = (old_gateway.get('NetworkSettings') or {}).get('Networks') or {}
@@ -5305,10 +6986,13 @@ def apply_tenants(
             _run_cmd(tenants_compose_cmd + ['up', '-d', '--no-deps', *backend_svcs], timeout=120.0)
             for entry in active:
                 tid = entry['id']
+                cdir = tenant_config_dir(root, tid) if int(entry.get('config_layout_version') or 1) >= 2 else None
                 bcid = _verify_live_isolation(
                     entry, tenant_runtime_dir(root, tid),
+                    config_dir=cdir,
                     gateway_name=gateway_container, docker_bin=docker_bin,
                     require_cid=bool(entry.get('wechat_enabled')),
+                    expected_network_id=inspected.get(tenant_network_name(tid), {}).get('Id'),
                 )
                 backend_cids[tid] = bcid
                 _wait_container_health(
@@ -5331,7 +7015,7 @@ def apply_tenants(
                     if winfo is not None:
                         net_mode = ((winfo.get('HostConfig') or {}).get('NetworkMode') or '')
                         w_rev = ((winfo.get('Config') or {}).get('Labels') or {}).get('pa.access_revision')
-                        if net_mode != f'container:{backend_cids[tid]}' or w_rev != _access_revision(entry, bcfg):
+                        if net_mode != f'container:{backend_cids[tid]}' or w_rev != _sidecar_access_revision(entry, bcfg):
                             stale_sidecars.append(wname)
                 for wname in stale_sidecars:
                     _cleanup_owned_container(wname, docker_bin=docker_bin)
@@ -5346,13 +7030,16 @@ def apply_tenants(
                 for entry in wechat_active:
                     tid = entry['id']
                     rdir = tenant_runtime_dir(root, tid)
+                    cdir = tenant_config_dir(root, tid) if int(entry.get('config_layout_version') or 1) >= 2 else None
+                    ctrl_dir = cdir if cdir is not None else rdir
                     wdir = tenant_wechat_dir(root, tid)
                     scid = _verify_wechat_sidecar_isolation(
                         entry, rdir, wdir,
+                        config_dir=cdir,
                         backend_cid=backend_cids[tid],
                         docker_bin=docker_bin,
                     )
-                    _verify_live_bridge_auth(scid, rdir / 'bridge.token', docker_bin=docker_bin)
+                    _verify_live_bridge_auth(scid, ctrl_dir / 'bridge.token', docker_bin=docker_bin)
 
             # Phase C: Switch Caddy ingress (zero-downtime live_reload or initial_handover).
             # Caddy attaches ONLY to owner_network + desired_gateway_networks (NEVER pa-billing-egress).
@@ -5389,15 +7076,16 @@ def apply_tenants(
                     pass
             raise
 
-        # Phase D: Prune retired containers (sidecars FIRST, backends SECOND, billing-gateway THIRD) & networks.
+        # Phase D: Prune retired containers (sidecars FIRST, backends SECOND, billing-gateway THIRD, pay-portal FOURTH) & networks.
         remaining_retired = (prev_containers - desired_containers) - early_retired_containers
         retired_sidecars = sorted(c for c in remaining_retired if c.startswith('pa-wechat-tenant-'))
         retired_backends = sorted(
             c for c in remaining_retired
-            if not c.startswith('pa-wechat-tenant-') and c != BILLING_CONTAINER_NAME
+            if not c.startswith('pa-wechat-tenant-') and c not in (BILLING_CONTAINER_NAME, PAY_PORTAL_CONTAINER_NAME)
         )
         retired_billing = [BILLING_CONTAINER_NAME] if BILLING_CONTAINER_NAME in remaining_retired else []
-        for old_c in retired_sidecars + retired_backends + retired_billing:
+        retired_portal = [PAY_PORTAL_CONTAINER_NAME] if PAY_PORTAL_CONTAINER_NAME in remaining_retired else []
+        for old_c in retired_sidecars + retired_backends + retired_billing + retired_portal:
             _cleanup_owned_container(old_c, docker_bin=docker_bin)
         for old_n in sorted(prev_networks - desired_networks):
             _cleanup_owned_network(old_n, docker_bin=docker_bin)
@@ -5409,7 +7097,7 @@ def apply_tenants(
             'applied_at': utc_now_iso(),
             'config_digest': digest,
             'wechat_bind_revisions': {
-                e['id']: [e['instance_id'], _access_revision(e, bcfg)] for e in wechat_active
+                e['id']: [e['instance_id'], _sidecar_access_revision(e, bcfg)] for e in wechat_active
             },
             'managed_subnets': desired_subnets,
             'domain': domain,
@@ -5448,6 +7136,236 @@ def apply_tenants(
             'retired_containers': sorted(prev_containers - desired_containers),
             'retired_networks': sorted(prev_networks - desired_networks),
             'admission': admission,
+        }
+
+
+def apply_single_tenant_wechat(
+    tenants_root: Path,
+    tenant_id: str,
+    *,
+    expected_instance_id: str | None = None,
+    expected_wechat_revision: int | None = None,
+    https_env_file: Path | None = None,
+    owner_state_dir: Path | None = None,
+    gateway_container: str = 'personal-agent-https-https-gateway-1',
+    docker_bin: str = 'docker',
+    skip_admission_check: bool = False,
+    skip_firewall_check: bool = False,
+    offline_billing: bool = False,
+) -> dict[str, Any]:
+    """Targeted single-tenant WeChat reconciliation: touches ONLY the target tenant (and ONLY its sidecar on reconnect).
+
+    Never touches other tenants (including pending un-applied registry changes for peers), Caddy,
+    pa-billing-gateway, or pa-pay-portal.
+    """
+    tid = validate_tenant_id(tenant_id)
+    validate_docker_name(gateway_container, 'HTTPS 网关容器名')
+    eff_owner_state_dir = owner_state_dir
+    if https_env_file is not None:
+        env_path = Path(https_env_file).expanduser()
+        if not env_path.is_file():
+            raise TenantError(f'缺少 HTTPS 配置文件：{env_path}')
+        env_vals = parse_env_file(env_path)
+        data_dir_raw = env_vals.get('PA_DATA_DIR', '')
+        if data_dir_raw:
+            dd = Path(data_dir_raw).expanduser()
+            if eff_owner_state_dir is None and dd.is_absolute():
+                eff_owner_state_dir = dd
+    validate_roots_disjoint(tenants_root, owner_state_dir=eff_owner_state_dir, https_data_dir=DEFAULT_HTTPS_DATA_DIR)
+
+    with tenants_lock(tenants_root) as root:
+        if not skip_firewall_check:
+            _verify_linux_tenant_firewall()
+        reg = load_registry(root)
+        applied = load_applied(root)
+        if applied.get('in_progress_generation') is not None:
+            raise TenantError('存在未完成的全量 apply 事务，请先完成全量 apply 再定向生效微信')
+        if tid not in reg['tenants']:
+            raise TenantError(f'租户 {tid} 不存在')
+        entry = reg['tenants'][tid]
+        if entry['status'] != 'active' or not entry.get('wechat_enabled'):
+            raise TenantError(f'租户 {tid} 未处于可定向启用微信的活跃状态')
+        if tid not in (applied.get('active_tenants') or ()):
+            raise TenantError(f'租户 {tid} 尚未完成全量 apply 上线，无法仅定向启动微信边车')
+        if expected_instance_id and entry.get('instance_id') != expected_instance_id:
+            raise TenantError(f'租户 {tid} 实例代次不匹配，拒绝定向生效')
+        if expected_wechat_revision is not None and int(entry.get('wechat_revision') or 0) != int(expected_wechat_revision):
+            raise TenantError(f'租户 {tid} 微信修订版本已变化，拒绝定向生效')
+
+        bcfg: dict[str, Any] = reg.get('billing') or {}
+        rdir = tenant_runtime_dir(root, tid)
+        use_split = int(entry.get('config_layout_version') or 1) >= 2
+        cdir = tenant_config_dir(root, tid) if use_split else None
+        ctrl_dir = cdir if cdir is not None else rdir
+        wdir = tenant_wechat_dir(root, tid)
+
+        # Verify target activation & cross-account WeChat uniqueness against owner + all peers.
+        target_credentials = _verify_activation(rdir, entry, config_dir=cdir)
+        _, forbidden, _ = _collect_all_forbidden_credentials(
+            root, reg, target_tenant=tid, exclude_target_credentials=True, owner_state_dir=eff_owner_state_dir,
+        )
+        if target_credentials & forbidden:
+            raise TenantError(f'租户 {tid} 的凭据与主实例、其他租户或吊销记录冲突')
+        peer_o, peer_b, peer_t, _ = _collect_all_wechat_identities(
+            root, reg, exclude_tenant=tid, owner_state_dir=eff_owner_state_dir,
+        )
+        _verify_wechat_activation(
+            root, entry,
+            used_owner_hashes=peer_o, used_bot_hashes=peer_b, used_token_hashes=peer_t,
+        )
+
+        # Verify existing target backend container & decide whether backend needs recreation (first WeChat enable or bridge token change).
+        bname = tenant_container_name(tid)
+        wname = tenant_wechat_container_name(tid)
+        binfo = _inspect_resource('container', bname, docker_bin=docker_bin) or {}
+        blabels = ((binfo.get('Config') or {}).get('Labels')) or {}
+        desired_backend_rev = _access_revision(entry, bcfg)
+        desired_sidecar_rev = _sidecar_access_revision(entry, bcfg)
+        backend_needs_update = (
+            (binfo.get('State') or {}).get('Running') is not True
+            or blabels.get('pa.access_revision') != desired_backend_rev
+            or (binfo.get('Config') or {}).get('Image') != entry['image']
+        )
+        sidecar_running = _container_running(wname, docker_bin=docker_bin)
+        if not skip_admission_check:
+            check_admission_headroom(
+                root, [entry],
+                running_tenant_ids=set() if backend_needs_update else {tid},
+                running_wechat_ids={tid} if sidecar_running else set(),
+                need_billing_gateway=False,
+                billing_gateway_running=True,
+                need_pay_portal=False,
+                pay_portal_running=True,
+            )
+
+        # Render an isolated target-only compose fragment (ZERO peer services, ZERO billing/portal, ZERO Caddy edits!).
+        gen_dir = ensure_private_dir(root / 'generated', '生成配置目录', mode=0o755)
+        full_single_json = parse_strict_json(
+            render_tenants_compose(root, [entry], billing_cfg=bcfg).encode('utf-8'),
+            'Single Tenant Compose',
+        )
+        svc_name = tenant_service_name(tid)
+        w_svc_name = tenant_wechat_service_name(tid)
+        net_key = 'net_' + tid.replace('-', '_')
+        net_spec = full_single_json['networks'][net_key]
+        net_name = net_spec['name']
+        # Fail-closed verification of ONLY this tenant's bridge before touching any sidecar or journal.
+        billing_members = {tid} if entry.get('billing_mode') == 'managed' else set()
+        inspected = _inspect_managed_networks(
+            {net_key: net_spec}, docker_bin=docker_bin, gateway_name=gateway_container,
+            billing_tenants=billing_members,
+        )
+        if net_name not in inspected:
+            raise TenantError(f'租户网络 {net_name} 不存在，请先执行完整 apply 重建网络与网关连接')
+        single_compose_doc = {
+            'name': DEFAULT_TENANTS_PROJECT,
+            'services': {
+                svc_name: full_single_json['services'][svc_name],
+                w_svc_name: full_single_json['services'][w_svc_name],
+            },
+            'networks': {
+                net_key: {'name': net_name, 'external': True},
+            },
+        }
+        single_compose_path = gen_dir / f'compose.wechat-{tid}.yaml'
+        atomic_write_private(
+            single_compose_path,
+            json.dumps(single_compose_doc, ensure_ascii=False, indent=2) + '\n',
+            mode=0o600,
+        )
+        single_cmd = _docker_cmd(docker_bin) + [
+            'compose', '-p', DEFAULT_TENANTS_PROJECT, '-f', str(single_compose_path),
+        ]
+        try:
+            scfg = _run_cmd(single_cmd + ['config', '--format', 'json'], timeout=30.0)
+            smodel = parse_strict_json(scfg.stdout.encode('utf-8'), 'Single Tenant Compose')
+            try:
+                if (smodel.get('name') != DEFAULT_TENANTS_PROJECT
+                        or set(smodel.get('services') or {}) != {svc_name, w_svc_name}):
+                    raise ValueError('single-tenant services mismatch')
+                _validate_tenant_services(smodel['services'], root, entry)
+                _validate_compose_networks_block(
+                    smodel.get('networks') or {}, {net_key: net_spec}, external_networks=frozenset(inspected),
+                )
+            except (KeyError, AttributeError, TypeError, ValueError) as exc:
+                raise TenantError(f'解析后的单租户微信 Compose 配置不符合隔离规范：{exc}') from exc
+            def verify_backend() -> str:
+                return _verify_live_isolation(
+                    entry, rdir, config_dir=cdir, gateway_name=gateway_container,
+                    docker_bin=docker_bin, require_cid=True, expected_network_id=inspected[net_name]['Id'],
+                )
+
+            if backend_needs_update:
+                _inspect_managed_networks(
+                    {net_key: net_spec}, docker_bin=docker_bin, gateway_name=gateway_container,
+                    billing_tenants=billing_members, previous=inspected,
+                )
+            else:
+                # Reject a stale attachment on a reused backend before removing a working poller.
+                backend_cid = verify_backend()
+
+            # Record ownership before Compose can start a poller, including when
+            # its reply is lost. Removing an old sidecar invalidates its live proof.
+            pending = dict(applied)
+            pending['managed_containers'] = sorted(set(applied.get('managed_containers') or ()) | {wname})
+            pending['active_wechat_tenants'] = sorted(set(applied.get('active_wechat_tenants') or ()) - {tid})
+            pending['wechat_bind_revisions'] = dict(applied.get('wechat_bind_revisions') or {})
+            pending['wechat_bind_revisions'].pop(tid, None)
+            _cleanup_owned_container(wname, docker_bin=docker_bin)
+            save_applied(root, pending)
+            try:
+                if backend_needs_update:
+                    _run_cmd(single_cmd + ['up', '-d', '--no-deps', svc_name], timeout=120.0)
+                    backend_cid = verify_backend()
+                _wait_container_health(
+                    backend_cid, require_tenant_wechat=True,
+                    require_managed_billing=(entry.get('billing_mode') == 'managed'),
+                    docker_bin=docker_bin,
+                )
+                _run_cmd(single_cmd + ['up', '-d', '--no-deps', w_svc_name], timeout=120.0)
+                scid = _verify_wechat_sidecar_isolation(
+                    entry, rdir, wdir, config_dir=cdir, backend_cid=backend_cid, docker_bin=docker_bin,
+                )
+                _verify_live_bridge_auth(scid, ctrl_dir / 'bridge.token', docker_bin=docker_bin)
+            except BaseException:
+                try:
+                    _cleanup_owned_container(wname, docker_bin=docker_bin)
+                except (TenantError, OSError, subprocess.TimeoutExpired):
+                    pass  # Uncertain cleanup: retain ownership for full apply.
+                else:
+                    pending['managed_containers'].remove(wname)
+                    save_applied(root, pending)
+                raise
+        finally:
+            single_compose_path.unlink(missing_ok=True)
+
+        # Publish only after both the backend health and sidecar auth checks.
+        updated_applied = dict(pending)
+        updated_applied['active_wechat_tenants'] = sorted(set(pending['active_wechat_tenants']) | {tid})
+        wb_revs = dict(updated_applied.get('wechat_bind_revisions') or {})
+        wb_revs[tid] = [entry['instance_id'], desired_sidecar_rev]
+        updated_applied['wechat_bind_revisions'] = wb_revs
+        save_applied(root, updated_applied)
+
+        # Finalize ONLY this tenant's commit intent (if present).
+        ipath = _wechat_commit_intent_path(root, tid)
+        intent = _read_wechat_commit_intent(ipath)
+        if intent is not None and intent.get('tenant_id') == tid and intent.get('instance_id') == entry['instance_id']:
+            _finalize_commit_intents_after_apply_locked(
+                root, bcfg, [(ipath, intent)],
+                active_wechat_ids=[tid],
+                offline_billing=offline_billing,
+                docker_bin=docker_bin,
+            )
+
+        return {
+            'ok': True,
+            'tenant_id': tid,
+            'targeted': True,
+            'backend_recreated': backend_needs_update,
+            'backend_cid': backend_cid,
+            'sidecar_cid': scid,
+            'active_wechat_tenants': updated_applied['active_wechat_tenants'],
         }
 
 
@@ -5502,9 +7420,18 @@ def _read_optional_secret_file(path: Path | None, *, max_bytes: int = 16384, lab
     return raw.decode('utf-8').strip()
 
 
-def _verify_tenant_mcp_ready(tid: str, rdir: Path, *, docker_bin: str = 'docker') -> None:
+def _verify_tenant_mcp_ready(
+    tid: str,
+    rdir: Path,
+    *,
+    config_dir: Path | None = None,
+    docker_bin: str = 'docker',
+) -> None:
     """Verify tenant container's live `/api/v1/mcp` accepts JSON-RPC `initialize` with its own mcp.token."""
-    mcp_tok = read_strict_token_file(rdir / 'mcp.token', f'{tid}/mcp.token', mode=0o600)
+    ctrl_dir = config_dir if config_dir is not None else (
+        rdir.parent / 'config' if (rdir.parent / 'config' / 'mcp.token').is_file() else rdir
+    )
+    mcp_tok = read_strict_token_file(ctrl_dir / 'mcp.token', f'{tid}/mcp.token', mode=0o600)
     probe_py = (
         'import json, sys, urllib.request; '
         'tok = sys.stdin.read().strip(); '
@@ -5540,6 +7467,7 @@ def pay_init(
     manual_notice: str = '',
     max_active_tenants: int = DEFAULT_PAY_MAX_ACTIVE_TENANTS,
     ingress_subnet: str = DEFAULT_BILLING_INGRESS_SUBNET,
+    wap_enabled: bool = False,
     offline: bool = False,
     docker_bin: str = 'docker',
 ) -> dict[str, Any]:
@@ -5570,6 +7498,8 @@ def pay_init(
             '--manual-payee-name', str(manual_payee_name or '').strip(),
             '--manual-notice', str(manual_notice or '').strip(),
         ]
+        if wap_enabled:
+            cli_args.append('--wap-enabled')
         res = _run_billing_cli(
             bdir, cli_args,
             uid=bcfg['uid'], gid=bcfg['gid'], image=bcfg['image'],
@@ -5582,6 +7512,8 @@ def pay_init(
         bcfg['pay_public_domain'] = domain
         bcfg['pay_max_active_tenants'] = max_active_tenants
         bcfg['pay_ingress_subnet'] = subnet_clean
+        bcfg['pay_wap_enabled'] = bool(wap_enabled)
+        bcfg['portal_image'] = bcfg.get('portal_image') or bcfg['image']
         bcfg['pay_revision'] = int(bcfg.get('pay_revision') or 0) + 1
         reg['billing'] = bcfg
         save_registry(root, reg)
@@ -5715,6 +7647,33 @@ def pay_approve(
         )
 
 
+def pay_fulfill_late(
+    tenants_root: Path,
+    order_id: str,
+    *,
+    receipt_ref: str,
+    amount_cny: str,
+    note: str = '',
+    offline: bool = False,
+    docker_bin: str = 'docker',
+) -> dict[str, Any]:
+    """Explicit admin-only late fulfillment for an expired or paid_late_review order after verifying receipt & capacity."""
+    with tenants_lock(tenants_root) as root:
+        reg = load_registry(root)
+        bcfg = _require_billing_cfg(reg)
+        args = [
+            'pay-fulfill-late', order_id,
+            '--receipt-ref', receipt_ref,
+            '--amount-cny', str(amount_cny),
+            '--note', note,
+        ]
+        return _run_billing_cli(
+            billing_state_dir(root), args,
+            uid=bcfg['uid'], gid=bcfg['gid'], image=bcfg['image'],
+            offline=offline, docker_bin=docker_bin,
+        )
+
+
 def pay_cancel(
     tenants_root: Path,
     order_id: str,
@@ -5779,7 +7738,8 @@ def _sync_tenant_auth_locked(
             continue
         try:
             rdir = tenant_runtime_dir(root, tid)
-            mcp_tok = read_strict_token_file(rdir / 'mcp.token', f'{tid}/mcp.token', mode=0o600)
+            ctrl_dir = _tenant_control_dir(root, tid, entry)
+            mcp_tok = read_strict_token_file(ctrl_dir / 'mcp.token', f'{tid}/mcp.token', mode=0o600)
             token_hash = sha256_text(mcp_tok)
             if token_hash in entry['revoked_token_hashes']:
                 raise TenantError('租户令牌已吊销')
@@ -5791,6 +7751,14 @@ def _sync_tenant_auth_locked(
                     raise TenantError('租户后端尚未启动')
                 _verify_live_mcp_rotation(cid, old_token=None, new_token=mcp_tok, docker_bin=docker_bin)
                 entry['unverified_mcp_hash'] = ''
+            wb_hash = ''
+            wb_path = ctrl_dir / 'wechat_bind.token'
+            if os.path.lexists(wb_path):
+                wb_tok = read_strict_token_file(wb_path, f'{tid}/wechat_bind.token', mode=0o600)
+                cand_wb_hash = sha256_text(wb_tok)
+                if cand_wb_hash in entry['revoked_token_hashes']:
+                    raise TenantError('租户微信重连凭据已吊销')
+                wb_hash = cand_wb_hash
         except (TenantError, OSError, subprocess.TimeoutExpired) as exc:
             # Isolate per-tenant token read errors (e.g. explicit different UID) so other tenants & heartbeats continue.
             read_errors.append(f'{tid}: {type(exc).__name__}')
@@ -5808,6 +7776,8 @@ def _sync_tenant_auth_locked(
             'tenant_id': tid,
             'instance_id': iid,
             'mcp_token_hash': token_hash,
+            'wechat_bind_token_hash': wb_hash,
+            'legacy_mcp_bind_allowed': bool(entry.get('legacy_mcp_bind_allowed', False)),
             'applied': tid in applied_active,
             'managed_billing': True,
             'wechat_enabled': wechat_enabled,
@@ -5879,7 +7849,7 @@ def pay_sync_capacity(
         disk_free = shutil.disk_usage(root).free
         avail_ram = _available_host_ram_mib()
         headroom_ok = disk_free >= OWNER_RESERVE_DISK_BYTES and (
-            avail_ram is None or (avail_ram - 128) >= OWNER_RESERVE_RAM_MIB
+            avail_ram is None or (avail_ram - DEFAULT_MEM_MB) >= OWNER_RESERVE_RAM_MIB
         )
         now_s = utc_now_iso()
         payload = {
@@ -5926,6 +7896,7 @@ def provision_one_pending_order(
     skip_firewall_check: bool = False,
     wechat_worker_enabled: bool = False,
     sync_auth: bool = True,
+    sync_capacity_on_idle: bool = True,
     offline: bool = False,
     docker_bin: str = 'docker',
     post_stage_hook: Any = None,
@@ -5958,14 +7929,15 @@ def provision_one_pending_order(
         offline=offline, docker_bin=docker_bin,
     )
     if not claim_res.get('claimed'):
-        pay_sync_capacity(
-            tenants_root,
-            provisioner_enabled=True,
-            wechat_worker_enabled=wechat_worker_enabled,
-            sync_auth=sync_auth,
-            offline=offline,
-            docker_bin=docker_bin,
-        )
+        if sync_capacity_on_idle:
+            pay_sync_capacity(
+                tenants_root,
+                provisioner_enabled=True,
+                wechat_worker_enabled=wechat_worker_enabled,
+                sync_auth=sync_auth,
+                offline=offline,
+                docker_bin=docker_bin,
+            )
         return {'ok': True, 'provisioned': False, 'worker_id': wid}
 
     order = claim_res['order']
@@ -6093,14 +8065,16 @@ def provision_one_pending_order(
         _save_stage('applied')
 
         # Stage 5: Verify target tenant MCP route/endpoint readiness BEFORE sealing one-time claim!
-        rdir = tenant_runtime_dir(Path(tenants_root).expanduser().resolve(), tid)
+        root_res = Path(tenants_root).expanduser().resolve()
+        rdir = tenant_runtime_dir(root_res, tid)
+        cdir = tenant_config_dir(root_res, tid) if (tenant_config_dir(root_res, tid) / 'mcp.token').is_file() else None
         if callable(verify_mcp_fn):
             verify_mcp_fn(tid, rdir)
         elif not offline:
-            _verify_tenant_mcp_ready(tid, rdir, docker_bin=docker_bin)
+            _verify_tenant_mcp_ready(tid, rdir, config_dir=cdir, docker_bin=docker_bin)
         _save_stage('verified')
 
-        # Stage 6: Re-verify host ownership, read mcp.token, and seal one-time activation via stdin!
+        # Stage 6: Re-verify host ownership, read mcp.token & dedicated wechat_bind.token, and seal one-time activation via stdin!
         with tenants_lock(tenants_root) as root:
             reg = load_registry(root)
             entry = reg['tenants'].get(tid)
@@ -6111,7 +8085,15 @@ def provision_one_pending_order(
                 or entry.get('provision_order_id') != oid
             ):
                 raise _PermanentProvisionError(f'密封领取件前租户 {tid} 归属校验失败')
-            mcp_tok = read_strict_token_file(tenant_runtime_dir(root, tid) / 'mcp.token', f'{tid}/mcp.token', mode=0o600)
+            ctrl_dir = _tenant_control_dir(root, tid, entry)
+            mcp_tok = read_strict_token_file(ctrl_dir / 'mcp.token', f'{tid}/mcp.token', mode=0o600)
+            wb_path = ctrl_dir / 'wechat_bind.token'
+            wb_tok = read_strict_token_file(wb_path, f'{tid}/wechat_bind.token', mode=0o600) if os.path.lexists(wb_path) else ''
+            seal_stdin = (
+                json.dumps({'mcp_token': mcp_tok, 'wechat_bind_token': wb_tok}, ensure_ascii=False) + '\n'
+                if wb_tok
+                else (mcp_tok + '\n')
+            )
 
             mcp_url = f'https://{pay_domain}/t/{tid}/api/v1/mcp'
             comp_res = _run_billing_cli(
@@ -6125,7 +8107,7 @@ def provision_one_pending_order(
                     '--mcp-url', mcp_url,
                 ],
                 uid=bcfg['uid'], gid=bcfg['gid'], image=bcfg['image'],
-                input_text=mcp_tok + '\n',
+                input_text=seal_stdin,
                 offline=offline, docker_bin=docker_bin,
             )
         pay_sync_capacity(
@@ -6170,7 +8152,7 @@ def _resolve_verified_owner_backend_cid(
     owner_state_dir: Path,
     *,
     docker_bin: str = 'docker',
-    container_name: str = 'personal-agent-backend-1',
+    container_name: str | None = None,
 ) -> str:
     """Resolve and strictly verify the running owner backend container before in-namespace loopback IPC."""
     owner_rt = _resolve_owner_runtime_dir(owner_state_dir)
@@ -6178,37 +8160,50 @@ def _resolve_verified_owner_backend_cid(
         raise TenantError('主实例 runtime 状态目录不存在，无法发送微信核款提醒')
     # Verify host admin.token file exists and is private 0600 (read inside container at runtime, never argv).
     read_regular_file_bounded(owner_rt / 'admin.token', max_bytes=4096, label='主实例 admin.token', mode=0o600)
-    proc = _run_cmd(
-        _docker_cmd(docker_bin) + ['inspect', '--type', 'container', container_name],
-        check=False,
-        timeout=15.0,
-    )
-    if proc.returncode != 0:
-        raise TenantError(f'无法定位主实例后端容器：{container_name}')
-    try:
-        items = json.loads(proc.stdout)
-    except ValueError as exc:
-        raise TenantError('主实例后端容器 inspect 输出无效') from exc
-    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
-        raise TenantError('主实例后端容器 inspect 结果异常')
-    info = items[0]
-    cid = str(info.get('Id') or '')
-    labels = ((info.get('Config') or {}).get('Labels')) or {}
-    mounts = info.get('Mounts') or []
-    rt_mount = next((m for m in mounts if isinstance(m, dict) and m.get('Destination') == '/data/runtime'), None)
     expected_src = str(owner_rt.resolve())
-    if not (
-        HEX64_RE.fullmatch(cid)
-        and (info.get('State') or {}).get('Running') is True
-        and labels.get('com.docker.compose.project') == 'personal-agent'
-        and labels.get('com.docker.compose.service') == 'backend'
-        and isinstance(rt_mount, dict)
-        and rt_mount.get('Type') == 'bind'
-        and rt_mount.get('RW') is True
-        and str(rt_mount.get('Source') or '') == expected_src
-    ):
+    candidates = (container_name,) if container_name else DEFAULT_OWNER_BACKEND_CONTAINERS
+    matched_cids: list[str] = []
+    saw_any_candidate = False
+    for cand in candidates:
+        proc = _run_cmd(
+            _docker_cmd(docker_bin) + ['inspect', '--type', 'container', cand],
+            check=False,
+            timeout=15.0,
+        )
+        if proc.returncode != 0:
+            continue
+        saw_any_candidate = True
+        try:
+            items = json.loads(proc.stdout)
+        except ValueError as exc:
+            raise TenantError('主实例后端容器 inspect 输出无效') from exc
+        if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+            raise TenantError('主实例后端容器 inspect 结果异常')
+        info = items[0]
+        cid = str(info.get('Id') or '')
+        labels = ((info.get('Config') or {}).get('Labels')) or {}
+        mounts = info.get('Mounts') or []
+        rt_mount = next((m for m in mounts if isinstance(m, dict) and m.get('Destination') == '/data/runtime'), None)
+        if (
+            HEX64_RE.fullmatch(cid)
+            and (info.get('State') or {}).get('Running') is True
+            and labels.get('com.docker.compose.project') in ALLOWED_OWNER_PROJECTS
+            and (container_name is not None or cand == f"{labels.get('com.docker.compose.project')}-backend-1")
+            and labels.get('com.docker.compose.service') == 'backend'
+            and isinstance(rt_mount, dict)
+            and rt_mount.get('Type') == 'bind'
+            and rt_mount.get('RW') is True
+            and str(rt_mount.get('Source') or '') == expected_src
+        ):
+            if cid not in matched_cids:
+                matched_cids.append(cid)
+    if not saw_any_candidate:
+        raise TenantError(f'无法定位主实例后端容器：{", ".join(candidates)}')
+    if len(matched_cids) > 1:
+        raise TenantError('检测到多个同时运行的主实例后端容器，拒绝发送通知，请显式指定容器名')
+    if not matched_cids:
         raise TenantError('运行中的主实例后端容器与预期 Compose 身份或 runtime 挂载不符，拒绝发送通知')
-    return cid
+    return matched_cids[0]
 
 
 # Executed inside the verified owner container. HTTPConnection connects directly to
@@ -6325,16 +8320,21 @@ def _format_manual_review_wechat_text(notif: dict[str, Any], *, canonical_domain
     if any(not (c.isalnum() or c in ' -_（）()') for c in plan_name):
         plan_name = '请在核实页查看'
     price_cny = str(notif.get('price_cny') or '').strip()
-    exp_raw = str(notif.get('expires_at') or '').strip()
-    exp_display = exp_raw
-    try:
-        dt = datetime.fromisoformat(exp_raw.replace('Z', '+00:00'))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        bj = dt.astimezone(timezone(timedelta(hours=8)))
-        exp_display = bj.strftime('%Y-%m-%d %H:%M:%S') + '（北京时间）'
-    except ValueError:
-        pass
+    def _fmt_bj(raw_ts: Any) -> str:
+        s = str(raw_ts or '').strip()
+        if not s:
+            return ''
+        try:
+            dt = datetime.fromisoformat(s.replace('Z', '+00:00'))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            bj = dt.astimezone(timezone(timedelta(hours=8)))
+            return bj.strftime('%Y-%m-%d %H:%M:%S') + '（北京时间）'
+        except ValueError:
+            return s
+
+    pay_exp_display = _fmt_bj(notif.get('payment_expires_at'))
+    rev_exp_display = _fmt_bj(notif.get('review_expires_at') or notif.get('expires_at'))
     lines = [
         '个人支付宝收款待核实',
         f'订单号：{oid}',
@@ -6344,8 +8344,12 @@ def _format_manual_review_wechat_text(notif: dict[str, Any], *, canonical_domain
     ]
     if notif.get('has_buyer_note'):
         lines.append('买家备注：已填写（请在核实页查看纯文本说明）')
+    if pay_exp_display and pay_exp_display != rev_exp_display:
+        lines.append(f'原付款截止：{pay_exp_display}')
+        lines.append(f'核款截止：{rev_exp_display}')
+    else:
+        lines.append(f'截止时间：{rev_exp_display}')
     lines.extend([
-        f'截止时间：{exp_display}',
         '',
         '请先在支付宝核对到账金额与备注订单号，再点此一键确认：',
         f'https://{dom}/pay/review/{token}',
@@ -6507,6 +8511,8 @@ def recover_wechat_commit_intents(
             root, reg, bcfg, offline_billing=offline, docker_bin=docker_bin,
         )
         applied_wechat = set(applied.get('active_wechat_tenants') or ())
+        applied_active = set(applied.get('active_tenants') or ())
+        targeted_tids: list[tuple[str, str, int]] = []
         for ipath, intent in pending:
             tid = str(intent.get('tenant_id') or '')
             entry = reg['tenants'].get(tid)
@@ -6514,24 +8520,29 @@ def recover_wechat_commit_intents(
             proof = (applied.get('wechat_bind_revisions') or {}).get(tid)
             if (entry is not None and tid in applied_wechat and not intent.get('restore_previous')
                     and applied.get('in_progress_generation') is None
-                    and proof == [entry['instance_id'], _access_revision(entry, bcfg)]):
+                    and proof == [entry['instance_id'], _sidecar_access_revision(entry, bcfg)]):
                 if offline:
                     already_live = True
                 else:
                     try:
                         runtime = tenant_runtime_dir(root, tid)
-                        backend_cid = _verify_live_isolation(entry, runtime, gateway_name=gateway_container,
-                                                             docker_bin=docker_bin, require_cid=True)
+                        cdir = tenant_config_dir(root, tid) if int(entry.get('config_layout_version') or 1) >= 2 else None
+                        ctrl_dir = cdir if cdir is not None else runtime
+                        backend_cid = _verify_live_isolation(
+                            entry, runtime, config_dir=cdir, gateway_name=gateway_container,
+                            docker_bin=docker_bin, require_cid=True,
+                        )
                         scid = _verify_wechat_sidecar_isolation(
-                            entry, runtime, tenant_wechat_dir(root, tid), backend_cid=backend_cid, docker_bin=docker_bin,
+                            entry, runtime, tenant_wechat_dir(root, tid), config_dir=cdir,
+                            backend_cid=backend_cid, docker_bin=docker_bin,
                         )
                         winfo = _inspect_resource('container', scid, docker_bin=docker_bin) or {}
                         labels = (winfo.get('Config') or {}).get('Labels') or {}
                         if labels.get('pa.access_revision') == proof[1]:
-                            _verify_live_bridge_auth(scid, runtime / 'bridge.token', docker_bin=docker_bin)
+                            _verify_live_bridge_auth(scid, ctrl_dir / 'bridge.token', docker_bin=docker_bin)
                             already_live = True
                     except TenantError:
-                        pass  # Normal apply will verify and reconcile runtime drift.
+                        pass  # Targeted or full apply will verify and reconcile runtime drift.
             if already_live:
                 ok = _finish_wechat_bind_session_best_effort(
                     root, bcfg,
@@ -6548,10 +8559,32 @@ def recover_wechat_commit_intents(
                     _fsync_dir(ipath.parent)
                     completed_directly += 1
             else:
-                need_apply = True
+                if (entry is not None and tid in applied_active
+                        and entry.get('status') == 'active' and entry.get('wechat_enabled')
+                        and applied.get('in_progress_generation') is None):
+                    targeted_tids.append((tid, entry['instance_id'], int(entry.get('wechat_revision') or 0)))
+                else:
+                    need_apply = True
                 applied_intents += 1
 
-    if need_apply:
+    applied_any = False
+    if targeted_tids and not need_apply:
+        for tid, iid, wrev in targeted_tids:
+            apply_single_tenant_wechat(
+                tenants_root,
+                tid,
+                expected_instance_id=iid,
+                expected_wechat_revision=wrev,
+                https_env_file=https_env_file,
+                owner_state_dir=owner_state_dir,
+                gateway_container=gateway_container,
+                docker_bin=docker_bin,
+                skip_admission_check=skip_admission_check,
+                skip_firewall_check=skip_firewall_check,
+                offline_billing=offline,
+            )
+            applied_any = True
+    elif need_apply:
         apply_tenants(
             tenants_root,
             https_env_file=https_env_file,
@@ -6565,11 +8598,12 @@ def recover_wechat_commit_intents(
             skip_firewall_check=skip_firewall_check,
             offline_billing=offline,
         )
+        applied_any = True
     return {
         'ok': True,
         'recovered': completed_directly + applied_intents,
         'completed_directly': completed_directly,
-        'applied': need_apply,
+        'applied': applied_any,
     }
 
 
@@ -6989,7 +9023,7 @@ def process_wechat_bind_session(
                     'prev_wechat_bot_id_hash': prev_bot_h,
                     'prev_wechat_bot_token_hash': prev_tok_h,
                     'target_bot_token_hash': acct_obj['bot_token_hash'],
-                    'had_bridge_token': (tenant_runtime_dir(root, tid) / 'bridge.token').exists(),
+                    'had_bridge_token': (_tenant_control_dir(root, tid, entry_obj) / 'bridge.token').exists(),
                     'had_wechat_state': (tenant_wechat_dir(root, tid) / 'state.json').exists(),
                     'mutation_started': False,
                     'created_at': utc_now_iso(),
@@ -7034,16 +9068,16 @@ def process_wechat_bind_session(
         if callable(hooks.get('after_registry_save')):
             hooks['after_registry_save'](sid, tid, intent_path)
 
-        # Phase 4 (UNLOCKED): apply_tenants reconciles sidecar, verifies isolation + loopback auth & finalizes commit intent!
+        # Phase 4 (UNLOCKED): targeted single-tenant WeChat apply reconciles ONLY target tenant & finalizes commit intent!
         try:
-            apply_res = apply_tenants(
+            apply_res = apply_single_tenant_wechat(
                 tenants_root,
+                tid,
+                expected_instance_id=iid,
+                expected_wechat_revision=expected_wechat_revision + 1,
                 https_env_file=https_env_file,
                 owner_state_dir=eff_owner_state_dir,
-                base_https_compose=base_https_compose,
-                owner_network=owner_network,
                 gateway_container=gateway_container,
-                caddy_image=caddy_image,
                 docker_bin=docker_bin,
                 skip_admission_check=skip_admission_check,
                 skip_firewall_check=skip_firewall_check,
@@ -7209,14 +9243,18 @@ class _WeChatBindWorkerPool:
 def provision_loop(
     tenants_root: Path,
     *,
-    interval_seconds: float = 5.0,
+    interval_seconds: float = 2.0,
+    capacity_sync_interval: float = 30.0,
+    auth_sync_interval: float = 45.0,
     max_iterations: int | None = None,
     stop_event: threading.Event | None = None,
     enable_wechat_bind_worker: bool = True,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Host-side provisioning daemon loop: keeps heartbeats fresh, dispatches review alerts, provisions orders & binds WeChat."""
+    """Host-side provisioning daemon loop with split fast (1-2s queues) & slow (30-45s capacity/auth/recovery) cadences."""
     interval = max(1.0, min(60.0, float(interval_seconds)))
+    cap_interval = max(5.0, min(120.0, float(capacity_sync_interval)))
+    auth_interval = max(10.0, min(120.0, float(auth_sync_interval)))
     iterations = 0
     provisioned_count = 0
     dispatched_reviews = 0
@@ -7233,6 +9271,7 @@ def provision_loop(
     prov_kwargs = {k: v for k, v in kwargs.items() if k != 'offline_sender'}
     prov_kwargs.setdefault('worker_id', wid)
     prov_kwargs['wechat_worker_enabled'] = bool(enable_wechat_bind_worker)
+    prov_kwargs['sync_capacity_on_idle'] = False
     wx_kwargs = {
         k: kwargs[k]
         for k in (
@@ -7242,17 +9281,25 @@ def provision_loop(
         )
         if k in kwargs
     }
+    cap_kwargs = {
+        k: kwargs[k]
+        for k in ('offline', 'docker_bin')
+        if k in kwargs
+    }
     wechat_pool = _WeChatBindWorkerPool(max_workers=WECHAT_BIND_MAX_WORKERS, stop_event=loop_stop)
 
     next_recovery = 0.0
+    next_capacity_sync = 0.0
+    next_auth_sync = 0.0
 
     try:
         while max_iterations is None or iterations < max_iterations:
             if loop_stop.is_set():
                 break
             iterations += 1
-            if enable_wechat_bind_worker and time.monotonic() >= next_recovery:
-                next_recovery = time.monotonic() + 30.0
+            now_mono = time.monotonic()
+            if enable_wechat_bind_worker and now_mono >= next_recovery:
+                next_recovery = now_mono + 30.0
                 try:
                     with tenants_lock(tenants_root) as root:
                         for tid in load_registry(root)['tenants']:
@@ -7268,8 +9315,28 @@ def provision_loop(
                 if res.get('provisioned'):
                     provisioned_count += 1
                     did_provision = True
+                    # Provisioning already pushed a fresh capacity + auth snapshot.
+                    now_done = time.monotonic()
+                    next_capacity_sync = now_done + cap_interval
+                    next_auth_sync = now_done + auth_interval
             except (TenantError, OSError) as exc:
                 print(f'自动开通巡检异常：{_redact_review_tokens(exc)}', file=sys.stderr, flush=True)
+            if not did_provision and time.monotonic() >= next_capacity_sync:
+                due_auth = time.monotonic() >= next_auth_sync
+                try:
+                    pay_sync_capacity(
+                        tenants_root,
+                        provisioner_enabled=True,
+                        wechat_worker_enabled=bool(enable_wechat_bind_worker),
+                        sync_auth=due_auth,
+                        **cap_kwargs,
+                    )
+                    now_synced = time.monotonic()
+                    next_capacity_sync = now_synced + cap_interval
+                    if due_auth:
+                        next_auth_sync = now_synced + auth_interval
+                except (TenantError, OSError) as exc:
+                    print(f'宿主机容量心跳同步异常：{_redact_review_tokens(exc)}', file=sys.stderr, flush=True)
             try:
                 rev_res = dispatch_pending_review_notifications(tenants_root, **review_kwargs)
                 dispatched_reviews += int(rev_res.get('dispatched') or 0)
@@ -7329,6 +9396,8 @@ def list_tenants_summary(tenants_root: Path) -> dict[str, Any]:
             'proactive_scheduler': t['proactive_scheduler'],
             'wechat_enabled': bool(t.get('wechat_enabled')),
             'wechat_applied': tid in wechat_applied,
+            'config_layout_version': int(t.get('config_layout_version') or 1),
+            'legacy_mcp_bind_allowed': bool(t.get('legacy_mcp_bind_allowed', False)),
             'mem_mb': t['mem_mb'],
             'cpus': t['cpus'],
             'image': t['image'],
@@ -7341,9 +9410,13 @@ def list_tenants_summary(tenants_root: Path) -> dict[str, Any]:
             'model': bcfg.get('model', ''),
             'currency': bcfg.get('currency', ''),
             'image': bcfg.get('image', ''),
+            'previous_image': bcfg.get('previous_image', ''),
+            'portal_image': _effective_portal_image(bcfg),
+            'portal_previous_image': bcfg.get('portal_previous_image', ''),
             'revision': int(bcfg.get('revision') or 0),
             'pay_enabled': bool(bcfg.get('pay_enabled')),
             'pay_mode': bcfg.get('pay_mode', ''),
+            'pay_wap_enabled': bool(bcfg.get('pay_wap_enabled', False)),
             'pay_public_domain': bcfg.get('pay_public_domain', ''),
             'pay_max_active_tenants': int(bcfg.get('pay_max_active_tenants') or DEFAULT_PAY_MAX_ACTIVE_TENANTS),
             'pay_revision': int(bcfg.get('pay_revision') or 0),
@@ -7414,6 +9487,19 @@ def main(argv: list[str] | None = None) -> int:
 
     p_rb = sub.add_parser('rotate-bridge-token', help='轮换租户微信边车专用 bridge.token（需 apply 重建刷新挂载）')
     p_rb.add_argument('tenant_id')
+
+    p_rwb = sub.add_parser('rotate-wechat-bind-token', help='轮换租户独立微信重连凭据 wechat_bind.token（立即生效，无需重启容器）')
+    p_rwb.add_argument('tenant_id')
+    p_rwb.add_argument('--offline', action='store_true')
+
+    p_slmb = sub.add_parser('set-legacy-mcp-bind', help='显式开关存量迁移租户的旧版 mcp.token 微信重连兼容入口')
+    p_slmb.add_argument('tenant_id')
+    p_slmb.add_argument('--allow', choices=('true', 'false'), required=True)
+    p_slmb.add_argument('--offline', action='store_true')
+
+    p_mc = sub.add_parser('migrate-config', help='将存量租户控制面文件无损迁移至只读 config/ 目录（或回滚为旧布局）')
+    p_mc.add_argument('tenant_id')
+    p_mc.add_argument('--rollback', action='store_true', help='基于当前有效凭据重构旧布局以回退至旧镜像')
 
     p_up = sub.add_parser('upgrade', help='为单个租户显式升级或回滚固定镜像摘要（需 apply 生效）')
     p_up.add_argument('tenant_id')
@@ -7548,6 +9634,15 @@ def main(argv: list[str] | None = None) -> int:
     p_bg.add_argument('tenant_id', nargs='?', default=None)
     p_bg.add_argument('--offline', action='store_true')
 
+    p_bup = bl_sub.add_parser('upgrade', help='单独升级或回滚 pa-billing-gateway 镜像（不改动上游模型、密钥与单价）')
+    p_bup.add_argument('--image', default=DEFAULT_BACKEND_IMAGE)
+    p_bup.add_argument('--rollback', action='store_true')
+    p_bup.add_argument('--offline', action='store_true')
+
+    p_bbk = bl_sub.add_parser('backup', help='使用 SQLite 在线备份 API 创建一致的计费账本与私有配置快照')
+    p_bbk.add_argument('dest_dir', type=Path, help='全新的私有目标目录（禁止与 --tenants-dir 重叠）')
+    p_bbk.add_argument('--offline', action='store_true')
+
     p_py = sub.add_parser('pay', help='管理支付宝当面付 / 个人收款码自助开通与续费')
     py_sub = p_py.add_subparsers(dest='pay_command', required=True)
 
@@ -7564,9 +9659,15 @@ def main(argv: list[str] | None = None) -> int:
     p_pi.add_argument('--manual-notice', default='', help='个人收款核款提示文案（可选）')
     p_pi.add_argument('--max-active-tenants', type=int, default=DEFAULT_PAY_MAX_ACTIVE_TENANTS)
     p_pi.add_argument('--ingress-subnet', default=DEFAULT_BILLING_INGRESS_SUBNET)
+    p_pi.add_argument('--wap-enabled', action='store_true', help='仅限已签约支付宝手机网站支付（alipay.trade.wap.pay）的商户显式开启')
     p_pi.add_argument('--offline', action='store_true')
 
     py_sub.add_parser('disable', help='关闭公网自助支付入口（保留已有托管 /v1 计费）')
+
+    p_pup = py_sub.add_parser('upgrade', help='单独升级或回滚公网 pa-pay-portal 镜像（不影响内网计费网关）')
+    p_pup.add_argument('--image', default=DEFAULT_BACKEND_IMAGE)
+    p_pup.add_argument('--rollback', action='store_true')
+    p_pup.add_argument('--offline', action='store_true')
 
     p_psp = py_sub.add_parser('set-plan', help='创建或修改自助购买/续费套餐')
     p_psp.add_argument('plan_id')
@@ -7599,6 +9700,13 @@ def main(argv: list[str] | None = None) -> int:
     p_pa.add_argument('--amount-cny', required=True, help='实收人民币金额（十进制字符串，如 19.90）')
     p_pa.add_argument('--note', default='')
     p_pa.add_argument('--offline', action='store_true')
+
+    p_pfl = py_sub.add_parser('fulfill-late', help='管理员核验真实流水与容量后为过期或迟付订单显式补开通/补续费')
+    p_pfl.add_argument('order_id')
+    p_pfl.add_argument('--receipt-ref', required=True, help='唯一银行/支付宝收款流水号（已有迟付流水须传原流水）')
+    p_pfl.add_argument('--amount-cny', required=True, help='实收人民币金额（十进制字符串，如 14.90）')
+    p_pfl.add_argument('--note', default='')
+    p_pfl.add_argument('--offline', action='store_true')
 
     p_pc = py_sub.add_parser('cancel', help='取消待支付订单并释放容量槽位')
     p_pc.add_argument('order_id')
@@ -7635,7 +9743,7 @@ def main(argv: list[str] | None = None) -> int:
         p_pv.add_argument('--skip-firewall-check', action='store_true')
         p_pv.add_argument('--offline', action='store_true')
         if p_name == 'provision-loop':
-            p_pv.add_argument('--interval', type=float, default=5.0)
+            p_pv.add_argument('--interval', type=float, default=2.0)
             p_pv.add_argument('--max-iterations', type=int, default=None)
 
     args = parser.parse_args(argv)
@@ -7694,6 +9802,28 @@ def main(argv: list[str] | None = None) -> int:
             args.tenants_dir, args.tenant_id,
             owner_state_dir=args.owner_state_dir,
         )
+    elif args.command == 'rotate-wechat-bind-token':
+        res = rotate_tenant_wechat_bind_token(
+            args.tenants_dir, args.tenant_id,
+            owner_state_dir=args.owner_state_dir,
+            offline=args.offline,
+            docker_bin=args.docker_bin,
+        )
+    elif args.command == 'set-legacy-mcp-bind':
+        res = set_tenant_legacy_mcp_bind(
+            args.tenants_dir, args.tenant_id,
+            allowed=(args.allow == 'true'),
+            offline=args.offline,
+            docker_bin=args.docker_bin,
+        )
+    elif args.command == 'migrate-config':
+        if args.rollback:
+            res = rollback_tenant_config_layout(args.tenants_dir, args.tenant_id)
+        else:
+            res = migrate_tenant_config(
+                args.tenants_dir, args.tenant_id,
+                owner_state_dir=args.owner_state_dir,
+            )
     elif args.command == 'upgrade':
         res = upgrade_tenant(
             args.tenants_dir, args.tenant_id,
@@ -7877,6 +10007,21 @@ def main(argv: list[str] | None = None) -> int:
                 offline=args.offline,
                 docker_bin=args.docker_bin,
             )
+        elif bc == 'upgrade':
+            res = billing_upgrade(
+                args.tenants_dir,
+                image=args.image,
+                rollback=args.rollback,
+                offline=args.offline,
+                docker_bin=args.docker_bin,
+            )
+        elif bc == 'backup':
+            res = billing_backup(
+                args.tenants_dir,
+                args.dest_dir,
+                offline=args.offline,
+                docker_bin=args.docker_bin,
+            )
         else:
             parser.error('未知计费命令')
     elif args.command == 'pay':
@@ -7904,11 +10049,20 @@ def main(argv: list[str] | None = None) -> int:
                 manual_notice=args.manual_notice,
                 max_active_tenants=args.max_active_tenants,
                 ingress_subnet=args.ingress_subnet,
+                wap_enabled=args.wap_enabled,
                 offline=args.offline,
                 docker_bin=args.docker_bin,
             )
         elif pc == 'disable':
             res = pay_disable(args.tenants_dir)
+        elif pc == 'upgrade':
+            res = pay_upgrade(
+                args.tenants_dir,
+                image=args.image,
+                rollback=args.rollback,
+                offline=args.offline,
+                docker_bin=args.docker_bin,
+            )
         elif pc == 'set-plan':
             res = pay_set_plan(
                 args.tenants_dir,
@@ -7941,6 +10095,16 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif pc == 'approve':
             res = pay_approve(
+                args.tenants_dir,
+                args.order_id,
+                receipt_ref=args.receipt_ref,
+                amount_cny=args.amount_cny,
+                note=args.note,
+                offline=args.offline,
+                docker_bin=args.docker_bin,
+            )
+        elif pc == 'fulfill-late':
+            res = pay_fulfill_late(
                 args.tenants_dir,
                 args.order_id,
                 receipt_ref=args.receipt_ref,

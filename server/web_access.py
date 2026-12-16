@@ -2914,8 +2914,8 @@ class WebAccess:
         """Stream a public URL directly to disk with per-hop SSRF validation and RFC 9110 Range resume."""
         part_p = Path(part_path)
         meta_p = Path(meta_path) if meta_path is not None else Path(str(part_p) + '.meta.json')
-        max_b = max(1024, int(max_bytes))
-        non_pdf_b = max(1024, min(int(non_pdf_max_bytes), max_b))
+        max_b = max(1, int(max_bytes))
+        non_pdf_b = max(1, min(int(non_pdf_max_bytes), max_b))
         slice_s = max(0.2, float(slice_timeout))
         conn_s = max(0.2, float(connect_timeout))
         read_s = max(0.2, float(read_timeout))

@@ -6,7 +6,7 @@ data + license files into a temporary staging directory, verifies exact byte len
 BEFORE publishing into gitignored `external/raw/<id>/`, and builds deterministic normalized JSONL
 subsets into `external/normalized/<id>.jsonl` with `external/manifest.json`.
 
-Never runs during offline regression tests (`regression/run.py`).
+Never runs during offline unit tests.
 """
 from __future__ import annotations
 

@@ -1,14 +1,17 @@
 #!/bin/sh
-# Shared lightweight health probe for pa-billing-gateway (Compose healthcheck + Phase 0 readiness).
+# Shared lightweight health probe for pa-billing-gateway and pa-pay-portal.
 # Uses curl + jq (~4 MiB RSS, ~15ms) instead of spawning a Python interpreter inside a 128 MiB / 0.25 CPU container.
 # Zero temp files (compatible with strict read-only rootfs), strict IPv4/port validation without globbing,
 # HTTP 200 + JSON `.ok == true` + exact `.service`, zero proxies, zero redirects, hard byte cap even on chunked bodies.
+#
+# Usage:
+#   billing_health.sh --supports-role
+#   billing_health.sh --role billing [BILLING_PORT]
+#   billing_health.sh --role portal [PAY_IP] [PAY_PORT]
+#   billing_health.sh [PAY_IP [PAY_PORT [BILLING_PORT]]]   # legacy combined mode
 set -eu
 
 MAX_BODY_BYTES=16384
-BILLING_PORT="${3:-8790}"
-PAY_IP="${1:-}"
-PAY_PORT="${2:-8791}"
 
 validate_port() {
     case "$1" in
@@ -55,6 +58,43 @@ probe_one() {
         (.[0:-4] | fromjson | type == "object" and .ok == true and .service == $svc)
     ' >/dev/null 2>&1
 }
+
+case "${1:-}" in
+    --supports-role)
+        [ "$#" -eq 1 ] || exit 1
+        exit 0
+        ;;
+    --role)
+        ROLE="${2:-}"
+        case "$ROLE" in
+            billing)
+                [ "$#" -le 3 ] || exit 1
+                BILLING_PORT="${3:-8790}"
+                validate_port "$BILLING_PORT" || exit 1
+                probe_one "http://127.0.0.1:${BILLING_PORT}/health" "billing-gateway" || exit 1
+                exit 0
+                ;;
+            portal)
+                [ "$#" -le 4 ] || exit 1
+                PAY_IP="${3:-127.0.0.1}"
+                PAY_PORT="${4:-8791}"
+                validate_ipv4 "$PAY_IP" && validate_port "$PAY_PORT" || exit 1
+                probe_one "http://${PAY_IP}:${PAY_PORT}/health" "billing-pay-portal" || exit 1
+                exit 0
+                ;;
+            *)
+                exit 1
+                ;;
+        esac
+        ;;
+    --*)
+        exit 1
+        ;;
+esac
+
+BILLING_PORT="${3:-8790}"
+PAY_IP="${1:-}"
+PAY_PORT="${2:-8791}"
 
 validate_port "$BILLING_PORT" || exit 1
 if [ -n "$PAY_IP" ]; then

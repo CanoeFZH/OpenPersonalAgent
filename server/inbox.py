@@ -33,6 +33,9 @@ PDF_TIMEOUT = 25
 PDF_MEMORY = 512 * 1024 * 1024
 TENANT_PDF_MEMORY = 96 * 1024 * 1024
 TENANT_MAX_INBOX_BYTES = 64 * 1024 * 1024
+TENANT_MAX_ASYNC_DOWNLOAD_BYTES = 32 * 1024 * 1024
+# Room for both bounded resume metadata and its atomic replacement.
+_DOWNLOAD_METADATA_RESERVE = 2 * 4096
 TENANT_MAX_INBOX_FILES = 200
 PDF_CONTENT = 16 * 1024 * 1024
 PDF_TOTAL_CONTENT = 48 * 1024 * 1024
@@ -290,8 +293,12 @@ def extract_file(path, filename, *, pdf_memory_limit=PDF_MEMORY, tenant_mode=Fal
         except UnicodeDecodeError:
             return parse_failure('error', '文本不是有效的 UTF-8 编码；原文件已保存，请转为 UTF-8 后重试。')
     if suffix in AUDIO_SUFFIXES:
+        if tenant_mode:
+            return parse_failure('unsupported', '已保留音频原件；当前隔离租户暂不支持音频识别或分析。')
         return parse_failure('unsupported', '已保留音频原件，可直接让我听写或总结语音内容。')
     if suffix in VIDEO_SUFFIXES:
+        if tenant_mode:
+            return parse_failure('unsupported', '已保留视频原件；当前隔离租户暂不支持视频画面或音频分析。')
         return parse_failure('unsupported', '已保留视频原件，可直接让我解析视频画面与语音内容。')
     return parse_failure('unsupported', '此格式暂不支持提取正文；原文件已保存。图片和扫描件暂不提供 OCR。')
 
@@ -696,16 +703,48 @@ class Inbox:
                 self._run_quick_summary_bounded(entry_id, bridge_ctx['wait_summary_seconds'])
         return {'entry': self.get(entry_id), 'replayed': replayed}
 
-    def _check_tenant_quota(self, incoming_bytes):
-        # An interrupted upload can leave the original or staging file on disk
-        # before SQLite commits its receipt. Charge it until it is recovered.
+    def _scan_tenant_async_download_bytes(self, *, exclude_path=None):
+        dl_dir = self.files.parent / 'async-downloads'
+        if dl_dir.is_symlink():
+            raise ValueError('async-downloads 不能是符号链接')
+        if not dl_dir.exists():
+            return 0
+        if not dl_dir.is_dir():
+            raise ValueError('async-downloads 必须是目录')
+        excl_name = None
+        if exclude_path is not None:
+            try:
+                ep = Path(exclude_path)
+                if ep.parent.resolve() == dl_dir.resolve():
+                    excl_name = ep.name
+            except OSError:
+                excl_name = None
+        # A worker publishes 'downloading' before admission and keeps that
+        # state during network I/O. Reserve its full possible growth, even
+        # before the first byte lands, without counting the same part twice.
+        with self.store.read_connection() as conn:
+            active = conn.execute(
+                "SELECT part_relpath, max_bytes FROM download_jobs WHERE status='downloading'"
+            ).fetchall()
+        reserved = {row['part_relpath']: row['max_bytes'] for row in active if row['part_relpath'] != excl_name}
+        dl_total = len(reserved) * _DOWNLOAD_METADATA_RESERVE
+        with os.scandir(dl_dir) as entries:
+            for item in entries:
+                if not item.is_file(follow_symlinks=False):
+                    raise ValueError('租户异步下载目录包含非普通文件')
+                if excl_name is not None and item.name == excl_name:
+                    continue
+                dl_total += max(item.stat(follow_symlinks=False).st_size, reserved.pop(item.name, 0))
+        return dl_total + sum(reserved.values())
+
+    def _compute_tenant_inbox_usage(self):
         with self.store.read_connection() as conn:
             entries = conn.execute(
                 'SELECT private_file, size FROM inbox_entries LIMIT ?', (TENANT_MAX_INBOX_FILES,),
             ).fetchall()
         recorded = {row['private_file']: row['size'] for row in entries}
         count = len(entries)
-        total = incoming_bytes + sum(row['size'] for row in entries)
+        total = sum(row['size'] for row in entries)
         with os.scandir(self.files) as files:
             for item in files:
                 if count >= TENANT_MAX_INBOX_FILES or total > TENANT_MAX_INBOX_BYTES:
@@ -716,8 +755,40 @@ class Inbox:
                 if item.name not in recorded:
                     count += 1
                 total += max(0, size - recorded.get(item.name, 0))
+        return count, total
+
+    def _check_tenant_quota(self, incoming_bytes, *, exclude_download_path=None):
+        # Charge committed inbox entries, orphan staging files, AND async-downloads temp files
+        # against the single 64 MiB / 200 file tenant ceiling.
+        count, inbox_total = self._compute_tenant_inbox_usage()
+        dl_total = self._scan_tenant_async_download_bytes(exclude_path=exclude_download_path)
+        total = incoming_bytes + inbox_total + dl_total
         if count >= TENANT_MAX_INBOX_FILES or total > TENANT_MAX_INBOX_BYTES:
             raise OverflowError('租户收件箱存储配额已满（最多 200 份文件或 64 MiB）')
+
+    def check_tenant_download_quota(self, *, current_part_path=None, min_needed_bytes=1):
+        """Return remaining max bytes allowed for a tenant async download under cross-process quota lock."""
+        with self.store.acquire_dispatch_lock('inbox_upload', 'tenant-quota'):
+            with self.upload_lock:
+                count, inbox_total = self._compute_tenant_inbox_usage()
+                if count >= TENANT_MAX_INBOX_FILES:
+                    raise OverflowError('租户收件箱存储配额已满（最多 200 份文件或 64 MiB）')
+                dl_other = self._scan_tenant_async_download_bytes(exclude_path=current_part_path)
+                cur_part_sz = 0
+                if current_part_path is not None:
+                    try:
+                        st = os.lstat(current_part_path)
+                        if stat.S_ISREG(st.st_mode):
+                            cur_part_sz = st.st_size
+                    except FileNotFoundError:
+                        cur_part_sz = 0
+                rem_total = TENANT_MAX_INBOX_BYTES - inbox_total - dl_other
+                rem_async = TENANT_MAX_ASYNC_DOWNLOAD_BYTES - dl_other
+                allowed = min(rem_total, rem_async) - _DOWNLOAD_METADATA_RESERVE
+                min_req = max(cur_part_sz, int(min_needed_bytes))
+                if allowed <= 0 or allowed < min_req:
+                    raise OverflowError('租户收件箱存储配额已满（最多 200 份文件或 64 MiB，临时下载上限 32 MiB）')
+                return allowed
 
     def _archive_upload(self, request_id, fingerprint, title, source, filename, content_type,
                         data, text, bridge_ctx, *, trusted_im_ctx=None):
@@ -1037,7 +1108,7 @@ class Inbox:
                             raise ValueError('相同 request_id 不能用于不同资料')
                         return _replay_result(old['id'])
                     if tenant_mode:
-                        self._check_tenant_quota(size)
+                        self._check_tenant_quota(size, exclude_download_path=src_path)
 
                     new_entry_id = uid()
                     target = self.files / (new_entry_id + '.bin')

@@ -236,9 +236,10 @@ class TelegramConnector(IMConnector):
                 return True
 
         # 4. Plain text messages -> /api/v1/im/messages
-        text = str(msg.get('text') or '').strip()
-        if not text:
+        raw_text = str(msg.get('text') or '')
+        if not raw_text.strip():
             return False
+        text = raw_text.strip(' \t') if raw_text.strip() != raw_text.strip(' \t') else raw_text.strip()
         inbound = InboundMessage(
             connector_id=self.connector_id,
             platform=self.platform,

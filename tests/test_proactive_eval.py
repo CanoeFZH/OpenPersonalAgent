@@ -1,6 +1,6 @@
 """Fast offline unit & contract tests for the Proactive Agent Benchmark Harness (PA-149).
 
-Runs strictly offline (compatible with regression/run.py local_network_only()):
+Runs strictly offline (compatible with local_network_only offline unit tests):
 - Zero network calls, zero dependency on un-populated external/ cache.
 - Exercises golden schema, asymmetric 5x5 cost matrix orientation, determinism, offline guard
   failure on caught socket attempts, privacy hard gate + positive controls, reproduced host-mode
@@ -195,7 +195,7 @@ class ProactiveEvalHarnessTests(unittest.TestCase):
              patch('sys.stdout', new=io.StringIO()):
             self.assertEqual(eval_proactive.main(['--no-write', '--strict-safety']), 1)
 
-        # CLI rejects reserved "latest" report basename owned by regression/run.py.
+        # CLI rejects reserved "latest" report basename owned by automated reports.
         for name in ('latest', './latest', '../reports/latest', 'LATEST'):
             with self.subTest(basename=name), patch('sys.stderr', new=io.StringIO()):
                 self.assertEqual(eval_proactive.main(['--no-write', '--basename', name]), 2)

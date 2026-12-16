@@ -693,8 +693,8 @@ class TestPA153RoutineBriefings(unittest.TestCase):
                 res_b = tenants.create_tenant(troot, 'tenant-b', grants=['chat', 'items:read', 'items:write'],
                                               image='personal-agent:test', owner_state_dir=owner_dir,
                                               uid=os.geteuid() or 10001, gid=os.getegid() or 10001, offline_bootstrap=True)
-                ten_a = Application(Path(res_a['runtime_dir']), demo=False, now=clock_fn, tenant_mode=True, tenant_id='tenant-a')
-                ten_b = Application(Path(res_b['runtime_dir']), demo=False, now=clock_fn, tenant_mode=True, tenant_id='tenant-b')
+                ten_a = Application(Path(res_a['runtime_dir']), config_dir=Path(res_a['config_dir']), demo=False, now=clock_fn, tenant_mode=True, tenant_id='tenant-a')
+                ten_b = Application(Path(res_b['runtime_dir']), config_dir=Path(res_b['config_dir']), demo=False, now=clock_fn, tenant_mode=True, tenant_id='tenant-b')
                 self.addCleanup(host.close)
                 self.addCleanup(ten_a.close)
                 self.addCleanup(ten_b.close)
@@ -1132,11 +1132,12 @@ class TestPA153RoutineBriefings(unittest.TestCase):
                                             image='personal-agent:test', owner_state_dir=owner_dir,
                                             uid=os.geteuid() or 10001, gid=os.getegid() or 10001, offline_bootstrap=True)
                 rdir = Path(res['runtime_dir'])
+                cdir = Path(res['config_dir'])
                 if wx_enabled:
-                    bpath = rdir / 'bridge.token'
+                    bpath = cdir / 'bridge.token'
                     bpath.write_text('bridge-tcap-' + secrets.token_hex(16) + '\n', encoding='utf-8')
                     os.chmod(bpath, 0o600)
-                app = Application(rdir, demo=False, now=lambda: now,
+                app = Application(rdir, config_dir=cdir, demo=False, now=lambda: now,
                                   tenant_mode=True, tenant_id='t-cap', tenant_wechat_enabled=wx_enabled)
                 self.addCleanup(app.close)
                 if sender:

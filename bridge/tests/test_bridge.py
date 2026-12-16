@@ -50,6 +50,18 @@ class BridgeTests(unittest.TestCase):
         item={'id':'f1','recipient_id':'owner-1','text':'报价有进展了吗？','authorized':True};item.update(kwargs)
         self.backend.items=[item]
         self.bridge.state['contexts']['owner-1']={'token':'ctx','received_at':NOW}
+    def test_retryable_outbox_denial_defers_delivery_without_terminal_ack(self):
+        self.followup()
+        self.backend.inactive = True
+        self.backend.items[0]['retryable'] = True
+        self.bridge.drain_outbox()
+        self.assertFalse(self.api.sent)
+        self.assertFalse(self.backend.acks)
+        self.backend.inactive = False
+        self.bridge.drain_outbox()
+        self.assertEqual(len(self.api.sent), 1)
+        self.assertEqual(self.backend.acks[0][1], 'sent')
+
     def test_atomic_inbox_cursor_survive_before_processing(self):
         self.queue();restored=Bridge(self.store,self.api,self.backend,clock=lambda:NOW)
         self.assertEqual(restored.state['cursor'],'cursor-1')

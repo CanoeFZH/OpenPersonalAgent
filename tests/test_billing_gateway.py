@@ -60,7 +60,68 @@ def _http_json(
         conn.close()
 
 
-class _BillingApplyDocker:
+class _ComposeNetworks:
+    """Shared Compose network lifecycle for both Docker doubles, including --no-deps."""
+
+    def _resolve_network_name(self, ref):
+        if ref in self.networks:
+            return ref
+        return next((name for name, net in self.networks.items() if net.get('Id') == ref), None)
+
+    def _sync_gateway_endpoints(self):
+        attached = self.gateway['NetworkSettings']['Networks']
+        for name, net in self.networks.items():
+            net['Containers'].pop(self.gateway_name, None)
+            if name in attached:
+                net['Containers'][self.gateway_name] = {'Name': self.gateway_name}
+
+    def _ensure_compose_networks(self, doc, cmd, *, check):
+        def failure(message):
+            if check:
+                raise tenants.TenantError(message)
+            return CompletedProcess(cmd, 1, '', message)
+
+        for key, spec in doc['networks'].items():
+            name = spec['name']
+            existing = self.networks.get(name)
+            if spec.get('external') is True:
+                if existing is None:
+                    return failure(f'network {name} declared as external, but could not be found')
+                continue
+            self.test.assertIs(spec.get('enable_ipv6'), False)
+            cfg = (spec.get('ipam') or {}).get('config') or []
+            for item in cfg:
+                for peer, other in self.networks.items():
+                    if peer != name:
+                        self.test.assertNotIn(item['subnet'], [c['Subnet'] for c in other['IPAM']['Config']])
+            digest = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+            if existing is not None:
+                previous = existing['Labels'].get('com.docker.compose.config-hash')
+                if not previous or previous == digest:
+                    continue
+                self.network_recreate_attempts.append(name)
+                if existing['Containers']:
+                    return failure(f'Error response from daemon: network {name} has active endpoints')
+            self._nid_seq += 1
+            self.networks[name] = {
+                'Name': name,
+                'Id': hashlib.sha256(f'net:{name}:{self._nid_seq}'.encode()).hexdigest(),
+                'Labels': {
+                    **spec['labels'],
+                    'com.docker.compose.project': doc['name'],
+                    'com.docker.compose.network': key,
+                    'com.docker.compose.config-hash': digest,
+                },
+                'IPAM': {'Config': [{'Subnet': c['subnet']} for c in cfg] or [{'Subnet': '172.19.0.0/16'}]},
+                'Driver': spec['driver'],
+                'EnableIPv4': True,
+                'EnableIPv6': spec['enable_ipv6'],
+                'Internal': spec.get('internal', False),
+                'Containers': {},
+            }
+
+
+class _BillingApplyDocker(_ComposeNetworks):
     """Minimal stateful Docker CLI double covering billing-gateway + tenant backends + Caddy."""
 
     def __init__(self, test: unittest.TestCase, root: Path, data_dir: Path):
@@ -74,6 +135,10 @@ class _BillingApplyDocker:
         self.events: list[str] = []
         self.image_id = 'sha256:' + 'b' * 64
         self._cid_seq = 0
+        self._nid_seq = 0
+        self.network_recreate_attempts: list[str] = []
+        self.emit_empty_external_ipam = False
+        self.edit_tenants_model = None
         self.domain = 'agent.example.org'
 
     def _next_cid(self, name: str) -> str:
@@ -111,9 +176,48 @@ class _BillingApplyDocker:
             for vol in service.get('volumes', ()):
                 if isinstance(vol, dict) and 'source' in vol:
                     vol['source'] = vol['source'].replace('$$', '$')
+        if self.emit_empty_external_ipam:
+            for net in (config.get('networks') or {}).values():
+                if isinstance(net, dict) and net.get('external') is True:
+                    net.setdefault('ipam', {})
+        if self.edit_tenants_model:
+            self.edit_tenants_model(config)
         return config
 
     def __call__(self, cmd: list[str], **kwargs):
+        if Path(cmd[0]).name == 'iptables':
+            chain = cmd[-1]
+            if chain == 'FORWARD':
+                return CompletedProcess(cmd, 0, '-A FORWARD -j DOCKER-USER\n', '')
+            if chain == 'DOCKER-USER':
+                return CompletedProcess(cmd, 0, '-N DOCKER-USER\n-A DOCKER-USER -s 172.30.0.0/16 -j PA_TENANT_EGRESS\n', '')
+            if chain == 'PA_TENANT_EGRESS':
+                rules = '\n'.join([
+                    '-N PA_TENANT_EGRESS',
+                    '-A PA_TENANT_EGRESS -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN',
+                    '-A PA_TENANT_EGRESS -d 172.30.0.0/16 -p tcp -m physdev --physdev-is-bridged -m tcp --dport 8765 -j RETURN',
+                    '-A PA_TENANT_EGRESS -d 172.30.0.0/16 -p tcp -m physdev --physdev-is-bridged -m tcp --dport 8790 -j RETURN',
+                    '-A PA_TENANT_EGRESS -d 10.0.0.0/8 -j DROP',
+                    '-A PA_TENANT_EGRESS -d 172.16.0.0/12 -j DROP',
+                    '-A PA_TENANT_EGRESS -d 192.168.0.0/16 -j DROP',
+                    '-A PA_TENANT_EGRESS -d 100.64.0.0/10 -j DROP',
+                    '-A PA_TENANT_EGRESS -d 169.254.0.0/16 -j DROP',
+                    '-A PA_TENANT_EGRESS -d 127.0.0.0/8 -j DROP',
+                    '-A PA_TENANT_EGRESS -d 224.0.0.0/4 -j DROP',
+                    '-A PA_TENANT_EGRESS -p udp -m udp --dport 53 -j RETURN',
+                    '-A PA_TENANT_EGRESS -p tcp -m tcp --dport 53 -j RETURN',
+                    '-A PA_TENANT_EGRESS -p tcp -m tcp --dport 443 -j RETURN',
+                    '-A PA_TENANT_EGRESS -j DROP',
+                ]) + '\n'
+                return CompletedProcess(cmd, 0, rules, '')
+            if chain == 'INPUT':
+                return CompletedProcess(
+                    cmd, 0,
+                    '-P INPUT ACCEPT\n-A INPUT -s 172.30.0.0/16 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n'
+                    '-A INPUT -s 172.30.0.0/16 -j DROP\n',
+                    '',
+                )
+            return CompletedProcess(cmd, 1, '', f'unknown chain: {chain}')
         args = cmd[1:]
         response = ''
         if args[:2] in (['container', 'inspect'], ['network', 'inspect']):
@@ -165,6 +269,7 @@ class _BillingApplyDocker:
                     'Mounts': [{'Type': v['type'], 'Source': v['source'], 'Destination': v['target'],
                                 'RW': not v.get('read_only', False)} for v in service['volumes']],
                 }
+                self._sync_gateway_endpoints()
             else:
                 doc = json.loads(Path(args[args.index('-f') + 1]).read_text())
                 up_idx = args.index('up')
@@ -172,18 +277,13 @@ class _BillingApplyDocker:
                 target_svcs = requested if requested else list(doc['services'].keys())
                 if target_svcs == [tenants.BILLING_SERVICE_NAME]:
                     self.events.append('up billing')
+                elif target_svcs == [tenants.PAY_PORTAL_SERVICE_NAME]:
+                    self.events.append('up pay-portal')
                 else:
                     self.events.append('up tenants')
-                for net_key, network in doc['networks'].items():
-                    nname = network['name']
-                    ipam_cfg = ((network.get('ipam') or {}).get('config') or [])
-                    if nname not in self.networks:
-                        self.networks[nname] = {
-                            'Labels': network['labels'],
-                            'IPAM': {'Config': [{'Subnet': c['subnet']} for c in ipam_cfg]},
-                            'Driver': network['driver'], 'EnableIPv6': network.get('enable_ipv6', False),
-                            'Containers': {},
-                        }
+                failure = self._ensure_compose_networks(doc, cmd, check=kwargs.get('check', True))
+                if failure:
+                    return failure
                 for svc_name in target_svcs:
                     service = doc['services'][svc_name]
                     name = service['container_name']
@@ -195,7 +295,7 @@ class _BillingApplyDocker:
                         'Destination': v['target'],
                         'Source': v['source'].replace('$$', '$'),
                     } for v in service['volumes']]
-                    if role == 'billing':
+                    if role in ('billing', 'pay-portal'):
                         # Remove old attachments before re-attaching exact desired networks.
                         for net_rec in self.networks.values():
                             net_rec['Containers'].pop(name, None)
@@ -237,7 +337,7 @@ class _BillingApplyDocker:
                                 'ReadonlyRootfs': True, 'Privileged': False,
                                 'CapDrop': ['ALL'], 'SecurityOpt': ['no-new-privileges:true'],
                             },
-                            'NetworkSettings': {'Networks': {nname: {'Aliases': [svc_name]}}},
+                            'NetworkSettings': {'Networks': {nname: {'Aliases': [svc_name], 'NetworkID': self.networks[nname]['Id']}}},
                             'Mounts': mounts,
                         }
         elif args[:2] == ['network', 'connect']:
@@ -249,26 +349,28 @@ class _BillingApplyDocker:
             self.gateway['NetworkSettings']['Networks'].pop(args[2], None)
             self.networks[args[2]]['Containers'].pop(args[3], None)
         elif args[:2] == ['network', 'rm']:
-            self.events.append('rm net ' + args[2])
-            self.test.assertFalse(self.networks[args[2]]['Containers'])
-            del self.networks[args[2]]
+            nname = self._resolve_network_name(args[2]) or args[2]
+            self.events.append('rm net ' + nname)
+            self.test.assertFalse(self.networks[nname]['Containers'])
+            del self.networks[nname]
         elif args[:2] == ['rm', '-f']:
             cname = self._resolve_container_name(args[2]) or args[2]
             self.events.append('rm ' + cname)
             self.containers.pop(cname, None)
             for net_rec in self.networks.values():
                 net_rec['Containers'].pop(cname, None)
-        elif args[:2] == ['run', '--rm'] and 'billing_health.sh' in ' '.join(args):
-            self.events.append('probe billing image')
-            if getattr(self, 'fail_billing_image_probe', False):
-                return CompletedProcess(cmd, 1, '', 'missing billing_health.sh')
         elif args[0] == 'exec':
             if 'caddy' in args:
                 self.events.append('reload')
             elif '127.0.0.1:8790/health' in args[-1] or tenants.BILLING_HEALTH_PROBE in args:
-                self.events.append('health billing')
-                if getattr(self, 'fail_billing_health', False):
-                    return CompletedProcess(cmd, 1, '', 'unhealthy')
+                if '--role' in args and 'portal' in args:
+                    self.events.append('health pay-portal')
+                    if getattr(self, 'fail_portal_health', False):
+                        return CompletedProcess(cmd, 1, '', 'unhealthy portal')
+                else:
+                    self.events.append('health billing')
+                    if getattr(self, 'fail_billing_health', False):
+                        return CompletedProcess(cmd, 1, '', 'unhealthy')
             elif '127.0.0.1:8765/health' in args[-1]:
                 self.events.append('health tenant')
             else:
@@ -527,11 +629,12 @@ class TestBillingGatewayHttpAndDualChannelE2E(unittest.TestCase):
                 offline_bootstrap=True,
             )
             rt = Path(created['runtime_dir'])
-            admin_tok = (rt / 'admin.token').read_text(encoding='utf-8').strip()
-            mcp_tok = (rt / 'mcp.token').read_text(encoding='utf-8').strip()
+            cfg = Path(created['config_dir'])
+            admin_tok = (cfg / 'admin.token').read_text(encoding='utf-8').strip()
+            mcp_tok = (cfg / 'mcp.token').read_text(encoding='utf-8').strip()
             bridge_tok = 'br-' + 'd' * 40
-            _write_private(rt / 'bridge.token', bridge_tok + '\n', mode=0o600)
-            bkey_path = _write_private(rt / 'billing.key', vkey + '\n', mode=0o600)
+            _write_private(cfg / 'bridge.token', bridge_tok + '\n', mode=0o600)
+            bkey_path = _write_private(cfg / 'billing.key', vkey + '\n', mode=0o600)
 
             billing_url = f'http://127.0.0.1:{gw_port}/v1'
             # Validate env resolver rejects loopback by default and accepts with allow_loopback=True
@@ -546,6 +649,7 @@ class TestBillingGatewayHttpAndDualChannelE2E(unittest.TestCase):
 
             app = Application(
                 rt,
+                config_dir=cfg,
                 demo=False,
                 tenant_id='friend',
                 tenant_mode=True,
@@ -739,7 +843,7 @@ class TestBillingOpsLifecycleAndIsolation(unittest.TestCase):
             tenants.billing_init(root, base_url='https://model.example/v1', model='fixture', api_key='fixture-key', offline=True)
             tenants.billing_enable(root, 'friend', amount=1, daily_tokens=100, days=2, owner_state_dir=owner, offline=True)
             store = bg.BillingStore(root / 'billing')
-            key = (tenants.tenant_runtime_dir(root, 'friend') / 'billing.key').read_text().strip()
+            key = (tenants.tenant_config_dir(root, 'friend') / 'billing.key').read_text().strip()
             tenants.delete_tenant(root, 'friend', offline=True)
             with self.assertRaises(bg.QuotaDeniedError) as denied:
                 store.check_account_access(key, require_active=False)
@@ -799,7 +903,7 @@ class TestBillingOpsLifecycleAndIsolation(unittest.TestCase):
                     restart_if_running=False,
                 )
 
-            # 1. billing_init --from-owner-model writes upstream ONLY under <tenants_root>/billing/
+            # 1. billing_init --from-owner-model writes upstream ONLY under <tenants_root>/billing-private/ (NEVER billing/!)
             init_res = tenants.billing_init(
                 troot,
                 from_owner_model=True,
@@ -811,11 +915,12 @@ class TestBillingOpsLifecycleAndIsolation(unittest.TestCase):
                 offline=True,
             )
             self.assertTrue(init_res['ok'])
-            self.assertTrue((troot / 'billing' / 'upstream.json').is_file())
+            self.assertTrue((troot / 'billing-private' / 'upstream.json').is_file())
+            self.assertFalse((troot / 'billing' / 'upstream.json').exists())
             self.assertTrue((troot / 'billing' / 'billing.sqlite3').is_file())
             self.assertFalse((troot / 'tenants' / 'friend' / 'runtime' / 'upstream.json').exists())
 
-            # 2. billing_enable issues unique 0600 virtual key and blocks BYOK set_tenant_model
+            # 2. billing_enable issues unique 0600 virtual key in RO config/ and blocks BYOK set_tenant_model
             en_res = tenants.billing_enable(
                 troot, 'friend',
                 amount=5.0,
@@ -826,7 +931,8 @@ class TestBillingOpsLifecycleAndIsolation(unittest.TestCase):
                 offline=True,
             )
             self.assertEqual(en_res['billing_mode'], 'managed')
-            bk_path = troot / 'tenants' / 'friend' / 'runtime' / 'billing.key'
+            bk_path = troot / 'tenants' / 'friend' / 'config' / 'billing.key'
+            self.assertFalse((troot / 'tenants' / 'friend' / 'runtime' / 'billing.key').exists())
             self.assertEqual(stat.S_IMODE(bk_path.stat().st_mode), 0o600)
             vkey = bk_path.read_text(encoding='utf-8').strip()
             self.assertTrue(vkey.startswith('pa-vk-'))
@@ -843,7 +949,7 @@ class TestBillingOpsLifecycleAndIsolation(unittest.TestCase):
 
             # 3. apply_tenants starts billing-gateway (Phase 0) -> tenant backend (Phase A) -> Caddy (Phase C)
             docker = _BillingApplyDocker(self, troot, owner_dir)
-            with mock.patch.object(tenants, '_run_cmd', side_effect=docker):
+            with mock.patch.object(tenants.sys, 'platform', 'linux'), mock.patch.object(tenants, '_run_cmd', side_effect=docker):
                 ap1 = tenants.apply_tenants(
                     troot,
                     https_env_file=https_env,
@@ -858,7 +964,7 @@ class TestBillingOpsLifecycleAndIsolation(unittest.TestCase):
             self.assertIn('health billing', docker.events)
             model = docker.tenants_model(str(troot / 'generated/compose.tenants.yaml'))
             healthcheck = model['services'][tenants.BILLING_SERVICE_NAME]['healthcheck']
-            self.assertEqual(healthcheck, {'test': ['CMD', '/app/ops/billing_health.sh'],
+            self.assertEqual(healthcheck, {'test': ['CMD', '/app/ops/billing_health.sh', '--role', 'billing', '8790'],
                                            'interval': '30s', 'start_period': '20s', 'timeout': '10s', 'retries': 3})
             healthcheck['disable'] = True
             registry = tenants.load_registry(troot)
@@ -870,7 +976,7 @@ class TestBillingOpsLifecycleAndIsolation(unittest.TestCase):
             self.assertNotIn(tenants.BILLING_EGRESS_NETWORK_NAME, docker.gateway['NetworkSettings']['Networks'])
             tenants.create_tenant(troot, 'other', grants=['chat'], owner_state_dir=owner_dir, offline_bootstrap=True)
             tenants.billing_enable(troot, 'other', amount=1, owner_state_dir=owner_dir, offline=True)
-            with mock.patch.object(tenants, '_run_cmd', side_effect=docker):
+            with mock.patch.object(tenants.sys, 'platform', 'linux'), mock.patch.object(tenants, '_run_cmd', side_effect=docker):
                 def reconcile():
                     return tenants.apply_tenants(troot, https_env_file=https_env, owner_state_dir=owner_dir, skip_admission_check=True)
                 with mock.patch.object(tenants, '_wait_billing_gateway_health', side_effect=tenants.TenantError('phase zero')):
@@ -910,7 +1016,7 @@ class TestBillingOpsLifecycleAndIsolation(unittest.TestCase):
             dis = tenants.billing_disable(troot, 'friend', offline=True)
             self.assertEqual(dis['billing_mode'], 'byok')
             self.assertFalse(bk_path.exists())
-            with mock.patch.object(tenants, '_run_cmd', side_effect=docker):
+            with mock.patch.object(tenants.sys, 'platform', 'linux'), mock.patch.object(tenants, '_run_cmd', side_effect=docker):
                 ap2 = tenants.apply_tenants(
                     troot,
                     https_env_file=https_env,
@@ -955,8 +1061,23 @@ class TestBillingOpsLifecycleAndIsolation(unittest.TestCase):
                     proc = subprocess.run([shell, str(script)], env=dict(env, PA_CURL_EXIT=str(exit_code)),
                                           capture_output=True, timeout=3)
                     self.assertEqual(proc.returncode == 0, healthy)
+            for role, endpoint, expected in (
+                (['billing', '8790'], 'http://127.0.0.1:8790/health', 'billing-gateway'),
+                (['portal', '172.29.250.11', '8791'], 'http://172.29.250.11:8791/health', 'billing-pay-portal'),
+            ):
+                fake.write_text('#!/bin/sh\nfor last do :; done\n[ "$last" = "$PA_URL" ] || exit 1\ncat "$PA_FIXTURE"\n')
+                for service in ('billing-gateway', 'billing-pay-portal'):
+                    with self.subTest(role=role[0], service=service):
+                        fixture.write_text(json.dumps({'ok': True, 'service': service}) + '\n200')
+                        proc = subprocess.run([shell, str(script), '--role', *role], env=dict(env, PA_URL=endpoint),
+                                              capture_output=True, timeout=3)
+                        self.assertEqual(proc.returncode == 0, service == expected)
             fake.write_text('#!/bin/sh\ntouch "$PA_CALLED"\nexit 1\n')
             marker = root / 'called'
+            proc = subprocess.run([shell, str(script), '--supports-role'], env=dict(env, PA_CALLED=str(marker)),
+                                  capture_output=True, timeout=3)
+            self.assertEqual(proc.returncode, 0)
+            self.assertFalse(marker.exists())
             for addr, port in [('127.00.0.1', '8791'), ('127.0.0.256', '8791'), ('127.0.1', '8791'),
                                ('127..0.1', '8791'), ('127.0.0.1', '65536'), ('127.0.0.1', '9' * 100)]:
                 with self.subTest(addr=addr, port=port):
@@ -988,9 +1109,13 @@ class TestBillingOpsLifecycleAndIsolation(unittest.TestCase):
         self.assertTrue(probe_script.is_file())
         self.assertTrue(os.access(probe_script, os.X_OK))
 
-        # 1) Compose healthcheck and Phase 0 share the exact same lightweight probe command & timing
-        self.assertEqual(tenants._billing_health_cmd(None), ['/app/ops/billing_health.sh'])
-        self.assertEqual(tenants._billing_health_cmd('172.29.250.10'), ['/app/ops/billing_health.sh', '172.29.250.10', '8791'])
+        # 1) Compose healthcheck and Phase 0 share role-specific lightweight probe commands
+        self.assertEqual(tenants._billing_health_cmd(None), ['/app/ops/billing_health.sh', '--role', 'billing', '8790'])
+        self.assertEqual(
+            tenants._pay_portal_health_cmd('172.29.250.11'),
+            ['/app/ops/billing_health.sh', '--role', 'portal', '172.29.250.11', '8791'],
+        )
+        self.assertEqual(tenants._billing_health_cmd('172.29.250.10'), ['/app/ops/billing_health.sh', '--role', 'billing', '8790'])
 
         # 2) Live local dual-listener matrix executing ops/billing_health.sh directly (when curl+jq available)
         self.assertTrue(shutil.which('curl') and shutil.which('jq'), 'curl and jq are required for the billing probe')
@@ -1104,7 +1229,7 @@ class TestBillingOpsLifecycleAndIsolation(unittest.TestCase):
             )
             docker = _BillingApplyDocker(self, troot, owner_dir)
             docker.fail_billing_image_probe = True
-            with mock.patch.object(tenants, '_run_cmd', side_effect=docker):
+            with mock.patch.object(tenants.sys, 'platform', 'linux'), mock.patch.object(tenants, '_run_cmd', side_effect=docker):
                 with self.assertRaisesRegex(tenants.TenantError, 'billing_health.sh'):
                     tenants.apply_tenants(
                         troot, https_env_file=https_env, owner_state_dir=owner_dir,

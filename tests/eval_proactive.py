@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline Proactive Agent Evaluation Harness & Scorecard Runner for Muse (wechat-personal-agent).
+"""Offline Proactive Agent Evaluation Harness & Scorecard Runner for OpenPersonalAgent.
 
 Executes the 44 synthetic Chinese golden cases (PR-01 .. PR-44) against REAL server modules
 inside isolated per-case temporary directories, with:
@@ -14,7 +14,7 @@ inside isolated per-case temporary directories, with:
 - Optional --include-external mode evaluating verified local external subsets separately from
   the Chinese goldens.
 - Writes dedicated reports under tests/reports/proactive-latest.{md,json} (never touches
-  latest.{md,json} owned by regression/run.py).
+  latest.{md,json} owned by the test runner).
 """
 from __future__ import annotations
 
@@ -1502,7 +1502,7 @@ def main(argv: list[str] | None = None) -> int:
         print('ERROR: --basename requires a filename without a directory', file=sys.stderr)
         return 2
     if args.basename.strip().casefold() == 'latest':
-        print('ERROR: basename "latest" is reserved for regression/run.py', file=sys.stderr)
+        print('ERROR: basename "latest" is reserved for automated reports', file=sys.stderr)
         return 2
 
     ext_ids = [x.strip() for x in args.external_datasets.split(',') if x.strip()] or None

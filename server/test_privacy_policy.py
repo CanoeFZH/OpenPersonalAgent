@@ -1,13 +1,20 @@
-"""Offline unit tests for portable case_review_policy (redaction, rules, fixture validation)."""
+"""Offline unit tests for portable privacy_policy (redaction, rules, fixture validation)."""
 from __future__ import annotations
 
 import unittest
 
 from ops import feature_guard
-from server import case_review_policy as policy
+from server import privacy_policy as policy
 
 
-class TestCaseReviewPolicy(unittest.TestCase):
+class TestPrivacyPolicy(unittest.TestCase):
+    def test_proactive_fixtures_keep_protected_baseline_read_only(self):
+        for code in policy.RSI_ALLOWED_ISSUE_CODES:
+            with self.subTest(code=code):
+                text, meta = policy.render_auto_feature_request('R-001', code)
+                self.assertIn('[QualityReview R-001', text)
+                self.assertNotIn('tests/test_pa150_proactive_capability.py', meta['permitted_paths'])
+
     def test_stage1_rules_and_unknown_non_actionable(self):
         v_ok = policy.evaluate_stage1({'outcome_status': 'healthy', 'source_truncated': True})
         self.assertFalse(v_ok['actionable'])
@@ -71,7 +78,7 @@ class TestCaseReviewPolicy(unittest.TestCase):
         self.assertTrue(ok_to, err)
         self.assertTrue(all(feature_guard.is_path_allowed(p)[0] for p in paths))
 
-        allowed_self, _ = feature_guard.is_path_allowed('server/case_review_policy.py')
+        allowed_self, _ = feature_guard.is_path_allowed('server/privacy_policy.py')
         self.assertFalse(allowed_self)
 
         ok_url, _ = policy.validate_repo_pr_url(

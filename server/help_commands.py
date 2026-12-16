@@ -166,11 +166,16 @@ def parse_help_command(text: object) -> tuple[str, str] | None:
     return ('topic', _TOPIC_ALIASES.get(token, token))
 
 
+from . import managed_billing
+
+
 def normalize_chat_text(text: str) -> str:
-    """Keep significant whitespace on help candidates across transport, parsing and replay."""
+    """Keep significant whitespace on help and account-command candidates across transport, parsing and replay."""
     trimmed = text.strip()
     horizontal_trimmed = text.strip(' \t')
-    if trimmed != horizontal_trimmed and parse_help_command(text) is not None:
+    if trimmed != horizontal_trimmed and (
+        parse_help_command(text) is not None or managed_billing.parse_account_command(text) is not None
+    ):
         return horizontal_trimmed
     return trimmed
 
@@ -186,7 +191,7 @@ def visible_topics(*, tenant_mode: bool = False, has_harnesses: bool = False) ->
     return tuple(topics)
 
 
-def format_help_home(*, tenant_mode: bool = False, has_harnesses: bool = False) -> str:
+def format_help_home(*, tenant_mode: bool = False, has_harnesses: bool = False, managed_billing: bool = False) -> str:
     """Format concise, mobile-friendly overview menu strictly filtered by visible topics."""
     visible = set(visible_topics(tenant_mode=tenant_mode, has_harnesses=has_harnesses))
     lines = [
@@ -197,6 +202,8 @@ def format_help_home(*, tenant_mode: bool = False, has_harnesses: bool = False) 
         '主动提醒　/help proactive',
         '跟踪公开动态　/help watch',
     ]
+    if managed_billing:
+        lines.append('账户余额与续费　/余额')
     host_items = []
     if 'moa' in visible:
         host_items.append('深度任务 /help moa')
@@ -216,13 +223,14 @@ def format_help_home(*, tenant_mode: bool = False, has_harnesses: bool = False) 
     return '\n'.join(lines)
 
 
-def format_help_reply(spec: tuple[str, str], *, tenant_mode: bool = False, has_harnesses: bool = False) -> str:
+def format_help_reply(spec: tuple[str, str], *, tenant_mode: bool = False, has_harnesses: bool = False,
+                      managed_billing: bool = False) -> str:
     """Render static help response for a parsed command spec."""
     action, arg = spec
     if action == 'invalid_syntax':
         return INVALID_SYNTAX_REPLY
     if action == 'home':
-        return format_help_home(tenant_mode=tenant_mode, has_harnesses=has_harnesses)
+        return format_help_home(tenant_mode=tenant_mode, has_harnesses=has_harnesses, managed_billing=managed_billing)
     if action == 'topic':
         visible = set(visible_topics(tenant_mode=tenant_mode, has_harnesses=has_harnesses))
         if arg in visible and arg in _TOPIC_DETAILS:

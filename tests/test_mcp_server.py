@@ -214,3 +214,48 @@ class McpStoreTests(unittest.TestCase):
                     load_mcp_policy(self.root, env={env: valid_override})
         self.assertFalse(self.server.app.mcp_policy.origin_allowed(''))
         self.assertTrue(self.server.app.mcp_policy.origin_allowed(None))
+
+    def test_managed_billing_denies_write_tools_and_allows_readonly_billing_status(self):
+        from server.agent import ModelError
+        app = self.server.app
+        app.mcp_policy = McpPolicy(grants=frozenset({'chat', 'memory:write', 'memory:read', 'items:write'}))
+        app.agent.managed_billing = True
+        exhausted = ModelError('余额不足，请续费', kind='billing_exhausted', http_status=402, billing_code='insufficient_balance')
+        def _query(*, require_active=True, **_kw):
+            if require_active:
+                raise exhausted
+            return {'account': {'tenant_id': 'u-test', 'status': 'active', 'balance': 0.0, 'currency': 'CNY'}}
+        app.query_managed_billing_account = Mock(side_effect=_query)
+
+        # Paid/write MCP tool calls fail with billing isError tool response and perform zero DB writes!
+        st_w, _, body_w = self.server.handle_http(json.dumps({
+            'jsonrpc': '2.0', 'id': 11, 'method': 'tools/call',
+            'params': {'name': 'add_memory', 'arguments': {'text': '不应该被写入', 'topic': 'diet'}},
+        }).encode('utf-8'))
+        self.assertEqual(st_w, 200)
+        res_w = json.loads(body_w)['result']
+        self.assertTrue(res_w['isError'])
+        self.assertEqual(json.loads(res_w['content'][0]['text'])['code'], 'insufficient_quota')
+        self.assertEqual(self.store.list_memories(), [])
+
+        # Resource reads also enforce active managed billing with JSON-RPC -32002!
+        st_r, _, body_r = self.server.handle_http(json.dumps({
+            'jsonrpc': '2.0', 'id': 12, 'method': 'resources/read',
+            'params': {'uri': 'opa://memories'},
+        }).encode('utf-8'))
+        self.assertEqual(st_r, 200)
+        self.assertEqual(json.loads(body_r)['error']['code'], -32002)
+
+        # Read-only get_billing_status succeeds even when balance is exhausted!
+        st_view = self.call('get_billing_status')
+        self.assertEqual(st_view['account']['tenant_id'], 'u-test')
+        app.query_managed_billing_account.assert_any_call(require_active=False)
+
+        # GrokBotCompatHandler maps ModelError(402) to HTTP 402 with billing_code!
+        compat = GrokBotCompatHandler(app)
+        status, _, body = compat.chat_completions(json.dumps({
+            'messages': [{'role': 'user', 'content': 'hello'}],
+        }).encode('utf-8'))
+        self.assertEqual(status, 402)
+        payload = json.loads(body)
+        self.assertEqual(payload['error']['code'], 'insufficient_balance')

@@ -21,6 +21,7 @@ import unittest
 from unittest import mock
 
 from ops import cloud_backup, feature_guard, https_setup, tenants
+from tests.test_billing_gateway import _ComposeNetworks
 from server import http_server, tenant_boundary as tb
 from server.agent import ModelError, validate_model_url
 from server.http_server import Application, Server
@@ -177,21 +178,27 @@ class TestTenantBoundaryStaticAndBootstrap(unittest.TestCase):
             self.assertNotEqual(res_a['subnet'], res_b['subnet'])
 
             rt_a = Path(res_a['runtime_dir'])
+            cfg_a = Path(res_a['config_dir'])
             rt_b = Path(res_b['runtime_dir'])
+            cfg_b = Path(res_b['config_dir'])
             self.assertEqual(stat.S_IMODE(rt_a.stat().st_mode), 0o700)
-            for secret_name in ('admin.token', 'mcp.token', 'mcp_policy.json', 'state.sqlite3'):
-                self.assertEqual(stat.S_IMODE((rt_a / secret_name).stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(cfg_a.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((rt_a / 'state.sqlite3').stat().st_mode), 0o600)
+            for secret_name in ('admin.token', 'mcp.token', 'mcp_policy.json', 'wechat_bind.token'):
+                self.assertEqual(stat.S_IMODE((cfg_a / secret_name).stat().st_mode), 0o600)
 
-            # All tokens pairwise distinct across owner, alice, bob
+            # All tokens pairwise distinct across owner, alice, bob (including dedicated wechat_bind.token)
             tokens = {
                 (owner_rt / 'admin.token').read_text().strip(),
                 (owner_rt / 'mcp.token').read_text().strip(),
-                (rt_a / 'admin.token').read_text().strip(),
-                (rt_a / 'mcp.token').read_text().strip(),
-                (rt_b / 'admin.token').read_text().strip(),
-                (rt_b / 'mcp.token').read_text().strip(),
+                (cfg_a / 'admin.token').read_text().strip(),
+                (cfg_a / 'mcp.token').read_text().strip(),
+                (cfg_a / 'wechat_bind.token').read_text().strip(),
+                (cfg_b / 'admin.token').read_text().strip(),
+                (cfg_b / 'mcp.token').read_text().strip(),
+                (cfg_b / 'wechat_bind.token').read_text().strip(),
             }
-            self.assertEqual(len(tokens), 6)
+            self.assertEqual(len(tokens), 8)
 
             # Wrong mount 1: owner opening tenant DB must fail closed BEFORE mutating tenant dir
             before_files = sorted(p.name for p in rt_a.iterdir())
@@ -202,12 +209,12 @@ class TestTenantBoundaryStaticAndBootstrap(unittest.TestCase):
             # Wrong mount 2: tenant opening unmarked owner DB must fail closed BEFORE mutating owner dir
             owner_mtime = (owner_rt / 'state.sqlite3').stat().st_mtime_ns
             with self.assertRaises(ValueError):
-                Application(owner_rt, demo=True, tenant_id='alice', tenant_mode=True)
+                Application(owner_rt, config_dir=cfg_a, demo=True, tenant_id='alice', tenant_mode=True)
             self.assertEqual((owner_rt / 'state.sqlite3').stat().st_mtime_ns, owner_mtime)
 
             # Wrong mount 3: tenant Alice opening Bob's DB must fail closed
             with self.assertRaises(ValueError):
-                Application(rt_b, demo=True, tenant_id='alice', tenant_mode=True)
+                Application(rt_b, config_dir=cfg_b, demo=True, tenant_id='alice', tenant_mode=True)
 
             # Missing DB without allow_tenant_bootstrap must fail closed
             empty_rt = base / 'empty-rt'
@@ -226,6 +233,7 @@ class TestTenantBoundaryStaticAndBootstrap(unittest.TestCase):
             troot = Path(tmp) / 'tenants-root'
             res = _bootstrap_tenant(troot, 'alice', grants=['chat'])
             rt = Path(res['runtime_dir'])
+            cfg = Path(res['config_dir'])
 
             # Ambient PA_MODEL_* and PA_MCP_SCOPES env must be completely ignored in tenant mode!
             with mock.patch.dict(os.environ, {
@@ -235,7 +243,7 @@ class TestTenantBoundaryStaticAndBootstrap(unittest.TestCase):
                 'PA_MCP_SCOPES': 'chat,memory:read,memory:write,items:write_all',
                 'OPA_MCP_SCOPES': 'chat,notify:send',
             }):
-                app = Application(rt, demo=True, tenant_id='alice', tenant_mode=True)
+                app = Application(rt, config_dir=cfg, demo=True, tenant_id='alice', tenant_mode=True)
                 try:
                     self.assertEqual(app.agent.base, '')
                     self.assertEqual(app.agent.key, '')
@@ -253,15 +261,23 @@ class TestTenantBoundaryStaticAndBootstrap(unittest.TestCase):
                 p.write_text('{}', encoding='utf-8')
                 os.chmod(p, 0o600)
                 with self.assertRaises(ValueError, msg=f'should reject {forbidden}'):
-                    Application(rt, demo=True, tenant_id='alice', tenant_mode=True)
+                    Application(rt, config_dir=cfg, demo=True, tenant_id='alice', tenant_mode=True)
                 p.unlink()
-            original = rt / 'admin.token'
+            # Dropping shadow control-plane file in RW runtime/ when RO config_dir is set fails closed!
+            shadow = rt / 'mcp_policy.json'
+            shadow.write_text('{}', encoding='utf-8')
+            os.chmod(shadow, 0o600)
+            with self.assertRaises(ValueError):
+                Application(rt, config_dir=cfg, demo=True, tenant_id='alice', tenant_mode=True)
+            shadow.unlink()
+
+            original = cfg / 'admin.token'
             saved = Path(tmp) / 'saved.token'
             original.rename(saved)
             original.symlink_to(saved)
             saved.chmod(0o400)
             with self.assertRaises(ValueError):
-                Application(rt, tenant_id='alice')
+                Application(rt, config_dir=cfg, tenant_id='alice')
             self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o400)
 
 
@@ -285,9 +301,11 @@ class TestMultiTenantRuntimeIsolationAndRoles(unittest.TestCase):
             owner_state_dir=base / 'owner',
         )
         self.rt_a = Path(res_a['runtime_dir'])
+        self.cfg_a = Path(res_a['config_dir'])
         self.rt_b = Path(res_b['runtime_dir'])
-        self.app_a = Application(self.rt_a, demo=True, tenant_id='alice', tenant_mode=True)
-        self.app_b = Application(self.rt_b, demo=True, tenant_id='bob', tenant_mode=True)
+        self.cfg_b = Path(res_b['config_dir'])
+        self.app_a = Application(self.rt_a, config_dir=self.cfg_a, demo=True, tenant_id='alice', tenant_mode=True)
+        self.app_b = Application(self.rt_b, config_dir=self.cfg_b, demo=True, tenant_id='bob', tenant_mode=True)
 
         self.servers = []
         self.ports = {}
@@ -467,7 +485,8 @@ class TestTenantEgressAndModelKeySecurity(unittest.TestCase):
         self.troot = Path(self._tmp.name) / 'tenants-root'
         res = _bootstrap_tenant(self.troot, 'alice')
         self.rt = Path(res['runtime_dir'])
-        self.app = Application(self.rt, demo=True, tenant_id='alice', tenant_mode=True)
+        self.cfg = Path(res['config_dir'])
+        self.app = Application(self.rt, config_dir=self.cfg, demo=True, tenant_id='alice', tenant_mode=True)
 
     def tearDown(self):
         self.app.close()
@@ -657,7 +676,7 @@ class TestTenantEgressAndModelKeySecurity(unittest.TestCase):
     def test_tenant_quota_serializes_instances_charges_orphans_and_allows_replay(self):
         from concurrent.futures import ThreadPoolExecutor
         inbox = self.app.inbox
-        peer = Application(self.rt, tenant_id='alice')
+        peer = Application(self.rt, config_dir=self.cfg, tenant_id='alice')
         self.addCleanup(peer.close)
         barrier = threading.Barrier(2)
         def upload(instance, request_id):
@@ -872,7 +891,11 @@ class TestCaddyComposeFirewallLifecycleAndBackup(unittest.TestCase):
 
             # Policy downgrade immediately revokes removed tool upon reload
             tenants.set_tenant_policy(troot, 'alice', grants=['chat'], restart_if_running=False)
-            app = Application(troot / 'tenants' / 'alice' / 'runtime', demo=True, tenant_id='alice', tenant_mode=True)
+            app = Application(
+                troot / 'tenants' / 'alice' / 'runtime',
+                config_dir=troot / 'tenants' / 'alice' / 'config',
+                demo=True, tenant_id='alice', tenant_mode=True,
+            )
             try:
                 self.assertEqual(app.mcp_policy.grants, frozenset({'chat'}))
                 self.assertFalse(app.mcp_policy.has_grant('memory:write'))
@@ -880,9 +903,9 @@ class TestCaddyComposeFirewallLifecycleAndBackup(unittest.TestCase):
                 app.close()
 
             # Real token rotation generates brand-new token & records revoked hash
-            old_tok = (troot / 'tenants' / 'alice' / 'runtime' / 'mcp.token').read_text().strip()
+            old_tok = (troot / 'tenants' / 'alice' / 'config' / 'mcp.token').read_text().strip()
             rres = tenants.rotate_tenant_mcp_token(troot, 'alice', owner_state_dir=base / 'owner', restart_if_running=False)
-            new_tok = (troot / 'tenants' / 'alice' / 'runtime' / 'mcp.token').read_text().strip()
+            new_tok = (troot / 'tenants' / 'alice' / 'config' / 'mcp.token').read_text().strip()
             self.assertNotEqual(old_tok, new_tok)
             self.assertEqual(rres['revoked_count'], 1)
             reg = tenants.load_registry(troot)
@@ -934,9 +957,10 @@ class TestCaddyComposeFirewallLifecycleAndBackup(unittest.TestCase):
             troot = base / 'tenants-root'
             _bootstrap_tenant(troot, 'alice')
             rt_a = troot / 'tenants' / 'alice' / 'runtime'
+            cfg_a = troot / 'tenants' / 'alice' / 'config'
 
             # Populate Alice WAL DB + inbox attachment + model.json
-            app_a = Application(rt_a, demo=True, tenant_id='alice', tenant_mode=True)
+            app_a = Application(rt_a, config_dir=cfg_a, demo=True, tenant_id='alice', tenant_mode=True)
             try:
                 app_a.create_item({'title': 'Backup Verify Task'})
                 app_a.inbox.upload({
@@ -1020,7 +1044,11 @@ class TestCaddyComposeFirewallLifecycleAndBackup(unittest.TestCase):
             )
             self.assertEqual(restored['tenant_id'], 'alice')
             self.assertEqual(restored['mandatory_inbox_files'], 1)
-            restored_app = Application(base / 'restore-alice-ok' / 'runtime', demo=True, tenant_id='alice', tenant_mode=True)
+            restored_app = Application(
+                base / 'restore-alice-ok' / 'runtime',
+                config_dir=base / 'restore-alice-ok' / 'config',
+                demo=True, tenant_id='alice', tenant_mode=True,
+            )
             try:
                 titles = [i['title'] for i in restored_app.store.list_items()]
                 self.assertIn('Backup Verify Task', titles)
@@ -1029,7 +1057,7 @@ class TestCaddyComposeFirewallLifecycleAndBackup(unittest.TestCase):
                 restored_app.close()
 
 
-class _ApplyDocker:
+class _ApplyDocker(_ComposeNetworks):
     """Stateful Docker CLI double for validating operations across separate apply calls."""
 
     def __init__(self, test, root, data_dir):
@@ -1048,10 +1076,12 @@ class _ApplyDocker:
         self.edit_inspection = None
         self.image_id = 'sha256:' + 'a' * 64
         self._cid_seq = 0
+        self._nid_seq = 0
+        self.network_recreate_attempts = []
         self.image_supports_wechat = True
         self.bridge_auth_ok = True
         self.run_handler = None
-        self.iptables_handler = None
+        self.iptables_handler = _make_fake_linux_iptables()
 
     def _next_cid(self, name):
         self._cid_seq += 1
@@ -1138,7 +1168,10 @@ class _ApplyDocker:
         elif args[0] == 'run':
             if 'bridge.wechat_bridge' in args and self.run_handler:
                 return self.run_handler(cmd, **kwargs)
-            self.event('validate caddy')
+            if 'billing_health.sh' in ' '.join(args):
+                self.event('probe billing image')
+            else:
+                self.event('validate caddy')
         elif 'config' in args and args[-2:] == ['--format', 'json']:
             proj = args[args.index('-p') + 1] if '-p' in args else ''
             if proj == tenants.DEFAULT_TENANTS_PROJECT:
@@ -1168,6 +1201,7 @@ class _ApplyDocker:
                     'Mounts': [{'Type': v['type'], 'Source': v['source'], 'Destination': v['target'],
                                 'RW': not v.get('read_only', False)} for v in service['volumes']],
                 }
+                self._sync_gateway_endpoints()
                 self.switch('Caddyfile')
             else:
                 self.test.assertEqual(args[args.index('-p') + 1], tenants.DEFAULT_TENANTS_PROJECT)
@@ -1177,38 +1211,58 @@ class _ApplyDocker:
                 target_svcs = requested if requested else list(doc['services'].keys())
                 is_wechat_phase = bool(target_svcs) and all(s.startswith('wechat-tenant-') for s in target_svcs)
                 self.event('up wechat' if is_wechat_phase else 'up tenants')
-                for network in doc['networks'].values():
-                    subnet = network['ipam']['config'][0]['subnet']
-                    for name, existing in self.networks.items():
-                        if name != network['name']:
-                            self.test.assertNotIn(subnet, [config['Subnet'] for config in existing['IPAM']['Config']])
-                    if network['name'] not in self.networks:
-                        self.networks[network['name']] = {
-                            'Labels': network['labels'], 'IPAM': {'Config': [{'Subnet': subnet}]},
-                            'Driver': 'bridge', 'Containers': {},
-                        }
+                failure = self._ensure_compose_networks(doc, cmd, check=kwargs.get('check', True))
+                if failure:
+                    return failure
                 for svc_name in target_svcs:
                     service = doc['services'][svc_name]
                     name = service['container_name']
-                    tid = service['labels']['pa.tenant_id']
                     role = service['labels'].get('pa.tenant_role', 'backend')
                     prev = self.containers.get(name)
                     if (prev and prev['Config']['Image'] == service['image']
                             and prev['Config']['Labels'].get('pa.access_revision') == service['labels'].get('pa.access_revision')
-                            and prev['Config']['Labels'].get('pa.model_revision') == service['labels'].get('pa.model_revision')):
+                            and prev['Config']['Labels'].get('pa.model_revision') == service['labels'].get('pa.model_revision')
+                            and prev['Config']['Labels'].get('pa.billing_config_digest') == service['labels'].get('pa.billing_config_digest')
+                            and prev['Config']['Labels'].get('pa.pay_portal_config_digest') == service['labels'].get('pa.pay_portal_config_digest')):
                         cid = prev['Id']
                     else:
                         cid = self._next_cid(name)
-                    if role == 'wechat':
+                    mounts = [{
+                        'Type': 'bind',
+                        'RW': not v.get('read_only', False),
+                        'Destination': v['target'],
+                        'Source': v['source'].replace('$$', '$'),
+                    } for v in service['volumes']]
+                    if role in ('billing', 'pay-portal'):
+                        # Remove old memberships for this container before re-attaching desired networks
+                        for net in self.networks.values():
+                            net['Containers'].pop(name, None)
+                        net_settings = {}
+                        for nkey, nspec in (service.get('networks') or {}).items():
+                            nname = doc['networks'][nkey]['name']
+                            ep = {'Name': name}
+                            if isinstance(nspec, dict) and nspec.get('ipv4_address'):
+                                ep['IPv4Address'] = nspec['ipv4_address']
+                            self.networks[nname]['Containers'][name] = ep
+                            net_settings[nname] = {
+                                'IPAddress': (nspec or {}).get('ipv4_address', ''),
+                                'Aliases': list((nspec or {}).get('aliases') or ()),
+                            }
+                        self.containers[name] = {
+                            'Id': cid,
+                            'Config': {'Labels': {**service['labels'], 'com.docker.compose.project': doc['name']},
+                                       'User': service['user'], 'Image': service['image'], 'Cmd': service.get('command', [])},
+                            'State': {'Running': True},
+                            'HostConfig': {'ReadonlyRootfs': service['read_only'], 'Privileged': False,
+                                           'CapDrop': service['cap_drop'], 'SecurityOpt': service['security_opt']},
+                            'Mounts': mounts,
+                            'NetworkSettings': {'Networks': net_settings},
+                        }
+                    elif role == 'wechat':
+                        tid = service['labels']['pa.tenant_id']
                         bname = tenants.tenant_container_name(tid)
                         self.test.assertIn(bname, self.containers)
                         bcid = self.containers[bname]['Id']
-                        mounts = [{
-                            'Type': 'bind',
-                            'RW': not v.get('read_only', False),
-                            'Destination': v['target'],
-                            'Source': v['source'].replace('$$', '$'),
-                        } for v in service['volumes']]
                         self.containers[name] = {
                             'Id': cid,
                             'Config': {'Labels': {**service['labels'], 'com.docker.compose.project': doc['name']},
@@ -1221,6 +1275,7 @@ class _ApplyDocker:
                             'NetworkSettings': {'Networks': {}},
                         }
                     else:
+                        tid = service['labels']['pa.tenant_id']
                         if '$tenant' in str(self.root):
                             self.test.assertIn('$$tenant', service['volumes'][0]['source'])
                         network = tenants.tenant_network_name(tid)
@@ -1232,9 +1287,8 @@ class _ApplyDocker:
                             'State': {'Running': True},
                             'HostConfig': {'ReadonlyRootfs': service['read_only'], 'Privileged': False,
                                            'CapDrop': service['cap_drop'], 'SecurityOpt': service['security_opt']},
-                            'Mounts': [{'Type': 'bind', 'RW': True, 'Destination': '/data/runtime',
-                                        'Source': service['volumes'][0]['source'].replace('$$', '$')}],
-                            'NetworkSettings': {'Networks': {network: {'Aliases': [tenants.tenant_service_name(tid)]}}},
+                            'Mounts': mounts,
+                            'NetworkSettings': {'Networks': {network: {'Aliases': [svc_name], 'NetworkID': self.networks[network]['Id']}}},
                         }
         elif args[0] == 'exec' and self._resolve_container_name(args[1]) is not None:
             cname = self._resolve_container_name(args[1])
@@ -1270,9 +1324,11 @@ class _ApplyDocker:
             for net in self.networks.values():
                 net['Containers'].pop(cname, None)
         elif args[:2] == ['network', 'rm']:
-            self.event('rm ' + args[2])
-            self.test.assertNotIn(args[2], self.gateway['NetworkSettings']['Networks'])
-            del self.networks[args[2]]
+            nname = self._resolve_network_name(args[2]) or args[2]
+            self.event('rm ' + nname)
+            self.test.assertNotIn(nname, self.gateway['NetworkSettings']['Networks'])
+            self.test.assertFalse(self.networks[nname]['Containers'])
+            del self.networks[nname]
         else:
             self.test.fail(f'Unexpected Docker command {args}')
         return CompletedProcess(cmd, 0, response, '')
@@ -1289,6 +1345,9 @@ class TestTenantApply(unittest.TestCase):
         patcher = mock.patch.object(tenants, '_run_cmd', side_effect=self.docker)
         patcher.start()
         self.addCleanup(patcher.stop)
+        plat = mock.patch.object(tenants.sys, 'platform', 'linux')
+        plat.start()
+        self.addCleanup(plat.stop)
 
     def apply(self, *ids):
         result = tenants.apply_tenants(self.root, https_env_file=self.env, skip_admission_check=True)
@@ -1440,8 +1499,8 @@ class TestTenantApply(unittest.TestCase):
         self.assertEqual(self.docker.events, ['validate caddy', 'config'])
 
     def test_activation_rechecks_owner_peer_and_revoked_credentials(self):
-        alice = Path(_bootstrap_tenant(self.root, 'alice')['runtime_dir'])
-        bob = Path(_bootstrap_tenant(self.root, 'bob')['runtime_dir'])
+        alice = Path(_bootstrap_tenant(self.root, 'alice')['config_dir'])
+        bob = Path(_bootstrap_tenant(self.root, 'bob')['config_dir'])
         owner = self.env.parent / 'runtime'
         owner.mkdir()
         (owner / 'admin.token').write_text('synthetic-owner-' * 3)
@@ -1503,7 +1562,7 @@ class TestTenantApply(unittest.TestCase):
     def test_apply_requires_current_tenant_access_after_restore(self):
         _bootstrap_tenant(self.root, 'alice')
         self.apply('alice')
-        runtime = tenants.tenant_runtime_dir(self.root, 'alice')
+        config_dir = tenants.tenant_config_dir(self.root, 'alice')
         compose_path = self.root / 'generated' / 'compose.tenants.yaml'
 
         def revision():
@@ -1511,7 +1570,7 @@ class TestTenantApply(unittest.TestCase):
             return service['labels']['pa.access_revision']
 
         original_revision = revision()
-        token = runtime / 'mcp.token'
+        token = config_dir / 'mcp.token'
         old_token = token.read_bytes()
         tenants.rotate_tenant_mcp_token(self.root, 'alice', restart_if_running=False)
         current_token = token.read_bytes()
@@ -1525,7 +1584,7 @@ class TestTenantApply(unittest.TestCase):
         rotated_revision = revision()
         self.assertNotEqual(original_revision, rotated_revision)
 
-        policy = runtime / 'mcp_policy.json'
+        policy = config_dir / 'mcp_policy.json'
         old_policy = policy.read_bytes()
         tenants.set_tenant_policy(self.root, 'alice', grants=['chat'], restart_if_running=False)
         current_policy = policy.read_bytes()
@@ -1569,12 +1628,14 @@ class TestTenantCloudCommands(unittest.TestCase):
         from server import http_server
 
         with tempfile.TemporaryDirectory() as tmp:
-            runtime = Path(_bootstrap_tenant(Path(tmp) / 'registry', 'alice')['runtime_dir'])
-            env = {'PA_TENANT_MODE': '1', 'PA_TENANT_ID': 'alice'}
+            created = _bootstrap_tenant(Path(tmp) / 'registry', 'alice')
+            runtime = Path(created['runtime_dir'])
+            cfg_dir = Path(created['config_dir'])
+            env = {'PA_TENANT_MODE': '1', 'PA_TENANT_ID': 'alice', 'PA_TENANT_CONFIG_DIR': str(cfg_dir)}
             with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(os, 'umask'), \
                     mock.patch.object(cloud_entry, 'Server') as server, \
                     mock.patch.object(cloud_entry, 'MetricsServer') as metrics, mock.patch('builtins.print'):
-                cloud_entry.main(['serve', '--state-dir', str(runtime), '--metrics-port', '18876'])
+                cloud_entry.main(['serve', '--state-dir', str(runtime), '--config-dir', str(cfg_dir), '--metrics-port', '18876'])
                 server.return_value.__enter__.return_value.serve_forever.assert_called_once_with()
                 metrics.assert_not_called()
                 with mock.patch.object(cloud_entry, 'Application') as app:
@@ -1674,11 +1735,13 @@ class TestTenantCloudCommands(unittest.TestCase):
     def test_tenant_backup_requires_runtime_access_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            rt = Path(_bootstrap_tenant(base / 'tenants', 'alice')['runtime_dir'])
+            created = _bootstrap_tenant(base / 'tenants', 'alice')
+            rt = Path(created['runtime_dir'])
+            cfg = Path(created['config_dir'])
             keyfile = base / 'backup.key'
             cloud_backup.generate_key_file(keyfile)
             for name in ('mcp.token', 'mcp_policy.json'):
-                path = rt / name
+                path = cfg / name
                 saved = path.read_bytes()
                 path.unlink()
                 with self.subTest(name=name), self.assertRaisesRegex(cloud_backup.BackupError, re.escape(name)):
@@ -1926,11 +1989,16 @@ class TestTenantProvisioningRegressions(unittest.TestCase):
             root = Path(tmp) / 'control'
             def docker(cmd, **kwargs):
                 self.assertEqual(cmd[cmd.index('--user') + 1], f'{container_uid}:{group}')
-                runtime = cmd[cmd.index('-v') + 1].removesuffix(':/data/runtime')
+                v_flags = [cmd[i + 1] for i, a in enumerate(cmd) if a == '-v']
+                runtime = next(v.removesuffix(':/data/runtime') for v in v_flags if v.endswith(':/data/runtime'))
+                cfg_arg = next(v.removesuffix(':/run/personal-agent') for v in v_flags if v.endswith(':/run/personal-agent'))
+                tenant_env = dict(cmd[i + 1].split('=', 1) for i, a in enumerate(cmd) if a == '-e')
+                self.assertEqual(tenant_env['PA_TENANT_MODE'], '1')
+                self.assertEqual(tenant_env['PA_TENANT_ID'], 'alice')
                 return tenants.subprocess.run(
                     [tenants.sys.executable, '-I', str(tenants.REPO_ROOT / 'ops/cloud_entry.py'),
-                     'init-tenant', '--tenant-id', 'alice', '--state-dir', runtime],
-                    check=True, capture_output=True, text=True,
+                     'init-tenant', '--tenant-id', 'alice', '--state-dir', runtime, '--config-dir', cfg_arg],
+                    env=tenant_env, check=True, capture_output=True, text=True,
                 )
             with mock.patch.object(os, 'geteuid', return_value=0), \
                     mock.patch.dict(os.environ, {'SUDO_UID': str(operator), 'SUDO_GID': str(group)}), \
@@ -1938,13 +2006,15 @@ class TestTenantProvisioningRegressions(unittest.TestCase):
                     mock.patch.object(tenants, '_run_cmd', side_effect=docker):
                 result = tenants.create_tenant(root, 'alice', image='sha256:' + 'a' * 64, uid=container_uid, grants=['chat'])
             runtime = Path(result['runtime_dir'])
-            for directory in (root, root / 'tenants', runtime.parent, runtime):
+            cfg = Path(result['config_dir'])
+            for directory in (root, root / 'tenants', runtime.parent, runtime, cfg):
                 self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
-            for file in (root / 'registry.json', root / '.tenants.lock', runtime / 'admin.token', runtime / 'mcp.token'):
+            for file in (root / 'registry.json', root / '.tenants.lock', cfg / 'admin.token', cfg / 'mcp.token', cfg / 'wechat_bind.token'):
                 self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o600)
             tenant_paths = [Path(c.args[0]) for c in chown.call_args_list if c.args[1:] == (container_uid, group)]
             self.assertIn('runtime', {p.name for p in tenant_paths})
-            self.assertTrue(all('runtime' in p.parts for p in tenant_paths))
+            self.assertIn('config', {p.name for p in tenant_paths})
+            self.assertTrue(all(('runtime' in p.parts or 'config' in p.parts) for p in tenant_paths))
             entry = tenants.load_registry(root)['tenants']['alice']
             self.assertEqual((entry['uid'], entry['gid']), (container_uid, group))
 
@@ -1956,11 +2026,14 @@ class TestTenantProvisioningRegressions(unittest.TestCase):
             service_token = 'service-' + '1' * 36
             (owner / 'svc.token').write_text(service_token)
             (owner / 'harnesses.json').write_text(json.dumps({'targets': {'host': {'token_file': 'svc.token'}}}))
-            alice = Path(_bootstrap_tenant(root, 'alice', owner_state_dir=owner)['runtime_dir'])
-            bob = Path(_bootstrap_tenant(root, 'bob', owner_state_dir=owner)['runtime_dir'])
-            peer = (bob / 'admin.token').read_text().strip()
+            alice_res = _bootstrap_tenant(root, 'alice', owner_state_dir=owner)
+            bob_res = _bootstrap_tenant(root, 'bob', owner_state_dir=owner)
+            alice_cfg = Path(alice_res['config_dir'])
+            bob_rt = Path(bob_res['runtime_dir'])
+            bob_cfg = Path(bob_res['config_dir'])
+            peer = (bob_cfg / 'admin.token').read_text().strip()
             device, revoked, fresh = ('device-' + '2' * 36, 'revoked-' + '3' * 36, 'fresh-' + '4' * 36)
-            with closing(sqlite3.connect(bob / 'state.sqlite3')) as db:
+            with closing(sqlite3.connect(bob_rt / 'state.sqlite3')) as db:
                 db.execute('INSERT INTO devices VALUES (?, ?)', (tenants.sha256_text(device), 'now'))
                 db.commit()
             reg = tenants.load_registry(root)
@@ -1969,11 +2042,11 @@ class TestTenantProvisioningRegressions(unittest.TestCase):
             with mock.patch.object(tenants.secrets, 'token_urlsafe', side_effect=[service_token, device, peer, revoked, fresh]) as roll:
                 tenants.rotate_tenant_mcp_token(root, 'alice', owner_state_dir=owner, restart_if_running=False)
             self.assertEqual(roll.call_count, 5)
-            self.assertEqual((alice / 'mcp.token').read_text().strip(), fresh)
-            (bob / 'admin.token').write_text('malformed')
+            self.assertEqual((alice_cfg / 'mcp.token').read_text().strip(), fresh)
+            (bob_cfg / 'admin.token').write_text('malformed')
             with self.assertRaises(tenants.TenantError):
                 tenants.rotate_tenant_mcp_token(root, 'alice', owner_state_dir=owner, restart_if_running=False)
-            self.assertEqual((alice / 'mcp.token').read_text().strip(), fresh)
+            self.assertEqual((alice_cfg / 'mcp.token').read_text().strip(), fresh)
 
     def test_registry_failure_preserves_previous_token_and_allows_create_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1981,12 +2054,12 @@ class TestTenantProvisioningRegressions(unittest.TestCase):
             with mock.patch.object(tenants, 'save_registry', side_effect=OSError('disk full')), self.assertRaises(OSError):
                 _bootstrap_tenant(root, 'alice')
             self.assertFalse((root / 'tenants/alice').exists())
-            runtime = Path(_bootstrap_tenant(root, 'alice')['runtime_dir'])
-            old = (runtime / 'mcp.token').read_bytes()
+            cfg = Path(_bootstrap_tenant(root, 'alice')['config_dir'])
+            old = (cfg / 'mcp.token').read_bytes()
             with mock.patch.object(tenants, 'save_registry', side_effect=OSError('disk full')), self.assertRaises(OSError):
                 tenants.rotate_tenant_mcp_token(root, 'alice', restart_if_running=False)
-            self.assertEqual((runtime / 'mcp.token').read_bytes(), old)
-            policy = runtime / 'mcp_policy.json'
+            self.assertEqual((cfg / 'mcp.token').read_bytes(), old)
+            policy = cfg / 'mcp_policy.json'
             previous_policy = policy.read_bytes()
             with mock.patch.object(tenants, 'save_registry', side_effect=OSError('disk full')), self.assertRaises(OSError):
                 tenants.set_tenant_policy(root, 'alice', grants=['chat'], restart_if_running=False)
@@ -2042,8 +2115,10 @@ class TestTenantManagementIdentity(unittest.TestCase):
     def test_live_commands_require_the_tenant_labels_and_runtime_mount(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'control'
-            runtime = Path(_bootstrap_tenant(root, 'alice')['runtime_dir'])
-            token_path = runtime / 'mcp.token'
+            created = _bootstrap_tenant(root, 'alice')
+            runtime = Path(created['runtime_dir'])
+            cfg = Path(created['config_dir'])
+            token_path = cfg / 'mcp.token'
             previous = token_path.read_text()
             container_id = 'a' * 64
             info = {
@@ -2075,8 +2150,8 @@ class TestTenantManagementIdentity(unittest.TestCase):
     def test_retiring_peer_token_excluded_until_gateway_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'control'
-            runtime = Path(_bootstrap_tenant(root, 'alice')['runtime_dir'])
-            old_peer = (runtime / 'admin.token').read_text().strip()
+            cfg = Path(_bootstrap_tenant(root, 'alice')['config_dir'])
+            old_peer = (cfg / 'admin.token').read_text().strip()
             applied = tenants.load_applied(root)
             applied['active_tenants'] = ['alice']
             tenants.save_applied(root, applied)
@@ -2105,10 +2180,12 @@ class TestTenantOfflinePairing(unittest.TestCase):
     def test_offline_pair_uses_registered_ids_under_sudo(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'control'
-            runtime = Path(_bootstrap_tenant(root, 'alice')['runtime_dir'])
+            created = _bootstrap_tenant(root, 'alice')
+            runtime = Path(created['runtime_dir'])
+            cfg = Path(created['config_dir'])
             # The ordinary CLI path produces a code redeemable by the real tenant backend.
             code = tenants.issue_tenant_pair_code(root, 'alice', offline=True).split('：')[-1]
-            app = Application(runtime, demo=True, tenant_mode=True, tenant_id='alice')
+            app = Application(runtime, config_dir=cfg, demo=True, tenant_mode=True, tenant_id='alice')
             try:
                 self.assertTrue(app.pair(code)['token'])
             finally:
@@ -2188,8 +2265,10 @@ class TestTenantBackupBoundaries(unittest.TestCase):
     def test_tenant_backup_matches_runtime_policy_and_model_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            runtime = Path(_bootstrap_tenant(base / 'tenants', 'alice')['runtime_dir'])
-            policy = runtime / 'mcp_policy.json'
+            created = _bootstrap_tenant(base / 'tenants', 'alice')
+            runtime = Path(created['runtime_dir'])
+            cfg = Path(created['config_dir'])
+            policy = cfg / 'mcp_policy.json'
             saved = policy.read_bytes()
             policy.write_text('{}')
             with self.assertRaisesRegex(cloud_backup.BackupError, 'mcp_policy.json'):
@@ -2230,31 +2309,33 @@ class TestTenantRuntimeAdmission(unittest.TestCase):
     def test_startup_requires_provisioned_tenant_policy_and_credentials(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            runtime = Path(_bootstrap_tenant(base / 'tenants', 'alice', grants=['items:read'])['runtime_dir'])
+            created = _bootstrap_tenant(base / 'tenants', 'alice', grants=['items:read'])
+            runtime = Path(created['runtime_dir'])
+            cfg = Path(created['config_dir'])
             for name in ('mcp_policy.json', 'mcp.token'):
-                path = runtime / name
+                path = cfg / name
                 saved = path.read_bytes()
                 path.unlink()
                 with self.subTest(missing=name), self.assertRaisesRegex(ValueError, re.escape(name)):
-                    Application(runtime, tenant_id='alice')
+                    Application(runtime, config_dir=cfg, tenant_id='alice')
                 path.write_bytes(saved)
                 path.chmod(0o600)
-            policy = runtime / 'mcp_policy.json'
+            policy = cfg / 'mcp_policy.json'
             doc = json.loads(policy.read_bytes())
             policy.write_text(json.dumps({k: v for k, v in doc.items() if k != 'grants'}))
             with self.assertRaisesRegex(ValueError, 'mcp_policy.json'):
-                Application(runtime, tenant_id='alice')
+                Application(runtime, config_dir=cfg, tenant_id='alice')
             policy.write_text(json.dumps(doc))
             for name in ('admin.token', 'mcp.token', 'mcp_policy.json'):
-                path = runtime / name
+                path = cfg / name
                 path.chmod(0o644)
                 with self.subTest(mode=name), self.assertRaisesRegex(ValueError, re.escape(name)):
-                    Application(runtime, tenant_id='alice')
+                    Application(runtime, config_dir=cfg, tenant_id='alice')
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
                 path.chmod(0o600)
             with self.assertRaisesRegex(ValueError, 'mcp.token'):
-                Application(runtime, tenant_id='alice', mcp_token='synthetic-only-' * 3)
-            with closing(Application(runtime, tenant_id='alice')) as app:
+                Application(runtime, config_dir=cfg, tenant_id='alice', mcp_token='synthetic-only-' * 3)
+            with closing(Application(runtime, config_dir=cfg, tenant_id='alice')) as app:
                 self.assertEqual(app.mcp_policy.grants, frozenset({'items:read'}))
             owner = base / 'owner'
             with closing(Application(owner, demo=True)) as app:
@@ -2266,15 +2347,17 @@ class TestTenantRuntimeAdmission(unittest.TestCase):
 
     def test_saved_model_requires_private_bounded_unambiguous_tenant_config(self):
         with tempfile.TemporaryDirectory() as tmp:
-            runtime = Path(_bootstrap_tenant(Path(tmp) / 'tenants', 'alice')['runtime_dir'])
+            created = _bootstrap_tenant(Path(tmp) / 'tenants', 'alice')
+            runtime = Path(created['runtime_dir'])
+            cfg = Path(created['config_dir'])
             path = runtime / 'model.json'
             model = dict(base_url='https://model.example.org/v1', model='synthetic', api_key='example-only')
-            with closing(Application(runtime, tenant_id='alice')) as app:
+            with closing(Application(runtime, config_dir=cfg, tenant_id='alice')) as app:
                 app.save_model_settings(model)
             valid = path.read_bytes()
             path.chmod(0o644)
             with self.assertRaisesRegex(ValueError, 'model.json'):
-                Application(runtime, tenant_id='alice')
+                Application(runtime, config_dir=cfg, tenant_id='alice')
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
             path.chmod(0o600)
             for raw in (valid.ljust(65537),
@@ -2282,9 +2365,9 @@ class TestTenantRuntimeAdmission(unittest.TestCase):
                         json.dumps({**model, 'api_key': 'line1\nline2'}).encode()):
                 path.write_bytes(raw)
                 with self.subTest(length=len(raw)), self.assertRaisesRegex(ValueError, 'model.json'):
-                    Application(runtime, tenant_id='alice')
+                    Application(runtime, config_dir=cfg, tenant_id='alice')
             path.write_bytes(valid)
-            with closing(Application(runtime, tenant_id='alice')) as app:
+            with closing(Application(runtime, config_dir=cfg, tenant_id='alice')) as app:
                 self.assertEqual(app.agent.base, model['base_url'])
                 for host in ('localhost.', 'localhost.localdomain.', 'private.internal', 'test.local.'):
                     with self.subTest(host=host), self.assertRaises(ValueError):
@@ -2305,6 +2388,25 @@ class TestTenantRuntimeAdmission(unittest.TestCase):
                     preflight_state_dir_tenant(runtime, tid)
             self.assertEqual({p.name for p in runtime.iterdir()}, {'state.sqlite3'})
             self.assertEqual(path.read_bytes(), before)
+
+    def test_cloud_entry_rejects_split_config_without_tenant_mode(self):
+        from ops import cloud_entry
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(os, 'umask'), mock.patch('sys.stderr'), mock.patch('builtins.print'), \
+                mock.patch.object(cloud_entry, 'provision_mcp_token', return_value=('path', 'value', False)) as issue, \
+                mock.patch.object(cloud_entry, 'preflight_state_dir_tenant') as preflight:
+            state = Path(tmp) / 'runtime'
+            cfg = Path(tmp) / 'config'
+            for command in (['mcp-token'], ['init-tenant', '--tenant-id', 'alice']):
+                with self.subTest(command=command), self.assertRaises(SystemExit):
+                    cloud_entry.main([*command, '--state-dir', str(state), '--config-dir', str(cfg)])
+            preflight.assert_not_called()
+            issue.assert_not_called()
+            self.assertFalse(state.exists())
+            self.assertFalse(cfg.exists())
+            cloud_entry.main(['mcp-token', '--state-dir', str(state), '--config-dir', str(cfg / '..' / 'runtime')])
+            issue.assert_called_once()
 
     def test_cloud_entry_rejects_ignored_identity_flags_before_opening_owner(self):
         from ops import cloud_entry
@@ -2370,8 +2472,10 @@ class TestTenantBackupMemberAndDirectoryScope(unittest.TestCase):
 class TestTenantProactiveProvenance(unittest.TestCase):
     def test_research_uses_verified_sources_before_web_or_model_calls(self):
         with tempfile.TemporaryDirectory() as tmp:
-            runtime = Path(_bootstrap_tenant(Path(tmp) / 'tenants', 'alice')['runtime_dir'])
-            with closing(Application(runtime, tenant_id='alice')) as app:
+            created = _bootstrap_tenant(Path(tmp) / 'tenants', 'alice')
+            runtime = Path(created['runtime_dir'])
+            cfg = Path(created['config_dir'])
+            with closing(Application(runtime, config_dir=cfg, tenant_id='alice')) as app:
                 store = app.store
                 legacy, _ = store.ingest('debug', 'legacy', '上海旅行的天气如何？')
                 store.create_item(legacy['id'], '北京旅游天气', type='task', facts=[], suggestions=[], next_action='')
@@ -2455,15 +2559,15 @@ def _configure_tenant_wechat_binding(
     bot_token: str,
     bridge_token: str | None = None,
 ) -> str:
-    rdir = tenants.tenant_runtime_dir(troot, tid)
+    reg = tenants.load_registry(troot)
+    entry = reg['tenants'][tid]
+    ctrl_dir = tenants._tenant_control_dir(troot, tid, entry)
     wdir = tenants.tenant_wechat_dir(troot, tid)
     _write_wechat_state_file(wdir, owner_id=owner_id, bot_id=bot_id, bot_token=bot_token)
     btok = bridge_token or ('bridge-' + tid + '-' + secrets.token_hex(16))
-    bpath = rdir / 'bridge.token'
+    bpath = ctrl_dir / 'bridge.token'
     bpath.write_text(btok + '\n', encoding='utf-8')
     os.chmod(bpath, 0o600)
-    reg = tenants.load_registry(troot)
-    entry = reg['tenants'][tid]
     entry['wechat_enabled'] = True
     entry['wechat_revision'] = int(entry.get('wechat_revision') or 0) + 1
     entry['wechat_owner_id_hash'] = tenants.sha256_text(owner_id)
@@ -2526,7 +2630,9 @@ class TestTenantWeChatDualChannelAndAuth(unittest.TestCase):
             _bootstrap_tenant(troot, 'alice', grants=['chat', 'memory:read', 'items:read'])
             _bootstrap_tenant(troot, 'bob', grants=['chat'])
             rt_a = tenants.tenant_runtime_dir(troot, 'alice')
+            cfg_a = tenants.tenant_config_dir(troot, 'alice')
             rt_b = tenants.tenant_runtime_dir(troot, 'bob')
+            cfg_b = tenants.tenant_config_dir(troot, 'bob')
 
             btok_a = _configure_tenant_wechat_binding(
                 troot, 'alice', owner_id='wx-alice-1', bot_id='bot-alice-1', bot_token='btok-alice-secret-1',
@@ -2534,8 +2640,8 @@ class TestTenantWeChatDualChannelAndAuth(unittest.TestCase):
             btok_b = _configure_tenant_wechat_binding(
                 troot, 'bob', owner_id='wx-bob-1', bot_id='bot-bob-1', bot_token='btok-bob-secret-1',
             )
-            mcp_a = (rt_a / 'mcp.token').read_text(encoding='utf-8').strip()
-            mcp_b = (rt_b / 'mcp.token').read_text(encoding='utf-8').strip()
+            mcp_a = (cfg_a / 'mcp.token').read_text(encoding='utf-8').strip()
+            mcp_b = (cfg_b / 'mcp.token').read_text(encoding='utf-8').strip()
 
             # Configure tenant Alice & owner with DISTINCT synthetic model providers (NOT demo mode!)
             tenants.set_tenant_model(
@@ -2565,14 +2671,14 @@ class TestTenantWeChatDualChannelAndAuth(unittest.TestCase):
                 return {'reply': 'OWNER-MODEL', 'actions': []}
 
             app_owner = Application(owner_rt, demo=False)
-            app_a = Application(rt_a, demo=False, tenant_id='alice', tenant_mode=True, tenant_wechat_enabled=True)
-            app_b = Application(rt_b, demo=False, tenant_id='bob', tenant_mode=True, tenant_wechat_enabled=True)
+            app_a = Application(rt_a, config_dir=cfg_a, demo=False, tenant_id='alice', tenant_mode=True, tenant_wechat_enabled=True)
+            app_b = Application(rt_b, config_dir=cfg_b, demo=False, tenant_id='bob', tenant_mode=True, tenant_wechat_enabled=True)
             srv_owner, srv_a, srv_b = _start_http_server(app_owner), _start_http_server(app_a), _start_http_server(app_b)
             try:
                 app_a.agent._default_model_request = fake_alice_model
                 app_owner.agent._default_model_request = fake_owner_model
 
-                # /health advertises tenant_wechat: True when enabled!
+                # Loopback /health preserves internal readiness fields (external non-loopback gets minimal {'ok': True}!)
                 st_h, _, h_body = _http_request(srv_a[1], 'GET', '/health')
                 self.assertEqual(st_h, 200)
                 self.assertTrue(h_body.get('tenant_mode'))
@@ -2606,7 +2712,7 @@ class TestTenantWeChatDualChannelAndAuth(unittest.TestCase):
                 self.assertEqual(len(alice_model_hits), 2)
 
                 # State connection info accurately reports linked WeChat state!
-                admin_a = (rt_a / 'admin.token').read_text(encoding='utf-8').strip()
+                admin_a = (cfg_a / 'admin.token').read_text(encoding='utf-8').strip()
                 st_c, _, c_body = _http_request(srv_a[1], 'GET', '/api/state', token=admin_a)
                 self.assertEqual(st_c, 200)
                 self.assertTrue(c_body['connection']['wechat_linked'])
@@ -2658,19 +2764,20 @@ class TestTenantWeChatDualChannelAndAuth(unittest.TestCase):
             troot = Path(tmp) / 'tenants'
             _bootstrap_tenant(troot, 'alice', grants=['chat', 'items:read'])
             rt = tenants.tenant_runtime_dir(troot, 'alice')
+            cfg = tenants.tenant_config_dir(troot, 'alice')
             btok = _configure_tenant_wechat_binding(
                 troot, 'alice', owner_id='wx-alice-2', bot_id='bot-alice-2', bot_token='btok-alice-secret-2',
             )
-            admin_tok = (rt / 'admin.token').read_text(encoding='utf-8').strip()
-            mcp_tok = (rt / 'mcp.token').read_text(encoding='utf-8').strip()
+            admin_tok = (cfg / 'admin.token').read_text(encoding='utf-8').strip()
+            mcp_tok = (cfg / 'mcp.token').read_text(encoding='utf-8').strip()
 
             # 2) Default-closed tenant (tenant_wechat_enabled=False): rejects leftover bridge.token at startup,
             #    and without bridge.token blocks WeChat routes pre-body with 403!
             with self.assertRaisesRegex(ValueError, 'bridge.token'):
-                Application(rt, demo=True, tenant_id='alice', tenant_mode=True, tenant_wechat_enabled=False)
-            btok_bytes = (rt / 'bridge.token').read_bytes()
-            (rt / 'bridge.token').unlink()
-            app_off = Application(rt, demo=True, tenant_id='alice', tenant_mode=True, tenant_wechat_enabled=False)
+                Application(rt, config_dir=cfg, demo=True, tenant_id='alice', tenant_mode=True, tenant_wechat_enabled=False)
+            btok_bytes = (cfg / 'bridge.token').read_bytes()
+            (cfg / 'bridge.token').unlink()
+            app_off = Application(rt, config_dir=cfg, demo=True, tenant_id='alice', tenant_mode=True, tenant_wechat_enabled=False)
             srv_off = _start_http_server(app_off)
             try:
                 st_h, _, h_off = _http_request(srv_off[1], 'GET', '/health')
@@ -2685,11 +2792,11 @@ class TestTenantWeChatDualChannelAndAuth(unittest.TestCase):
                     app_off.authenticate('Bearer ' + btok)
             finally:
                 _stop_http_server(srv_off[0], app_off)
-            (rt / 'bridge.token').write_bytes(btok_bytes)
-            os.chmod(rt / 'bridge.token', 0o600)
+            (cfg / 'bridge.token').write_bytes(btok_bytes)
+            os.chmod(cfg / 'bridge.token', 0o600)
 
             # 3) Enabled tenant (tenant_wechat_enabled=True): strict role matrix + loopback socket check + pre-body 501/403
-            app_on = Application(rt, demo=True, tenant_id='alice', tenant_mode=True, tenant_wechat_enabled=True)
+            app_on = Application(rt, config_dir=cfg, demo=True, tenant_id='alice', tenant_mode=True, tenant_wechat_enabled=True)
             srv_on = _start_http_server(app_on)
             try:
                 # Pair a device token to verify device role cannot access bridge routes or spoof bridge_context
@@ -2787,6 +2894,9 @@ class TestTenantWeChatIdentityAndQrLogin(unittest.TestCase):
             bot_token='btok-host-owner-secret',
         )
         self.docker = _ApplyDocker(self, self.root, self.owner_state)
+        p_plat = mock.patch.object(tenants.sys, 'platform', 'linux')
+        p_plat.start()
+        self.addCleanup(p_plat.stop)
         p = mock.patch.object(tenants, '_run_cmd', side_effect=self.docker)
         p.start()
         self.addCleanup(p.stop)
@@ -3076,6 +3186,9 @@ class TestTenantWeChatOpsLifecycle(unittest.TestCase):
         (self.owner_state / 'runtime').mkdir(parents=True, exist_ok=True)
         (self.owner_state / 'runtime' / 'admin.token').write_text('owner-admin-ops-' + 'o' * 32 + '\n', encoding='utf-8')
         self.docker = _ApplyDocker(self, self.root, self.owner_state)
+        p_plat = mock.patch.object(tenants.sys, 'platform', 'linux')
+        p_plat.start()
+        self.addCleanup(p_plat.stop)
         p = mock.patch.object(tenants, '_run_cmd', side_effect=self.docker)
         p.start()
         self.addCleanup(p.stop)
@@ -3132,7 +3245,7 @@ class TestTenantWeChatOpsLifecycle(unittest.TestCase):
         self.assertEqual(self.docker.containers['pa-tenant-alice']['Config']['Image'], 'sha256:' + 'a' * 64)
 
         # 3) rotate-bridge-token revokes old token hash and recreates sidecar on apply!
-        old_btok = (tenants.tenant_runtime_dir(self.root, 'alice') / 'bridge.token').read_text(encoding='utf-8').strip()
+        old_btok = (tenants.tenant_config_dir(self.root, 'alice') / 'bridge.token').read_text(encoding='utf-8').strip()
         old_sidecar_cid = self.docker.containers['pa-wechat-tenant-alice']['Id']
         rot = tenants.rotate_tenant_bridge_token(self.root, 'alice', owner_state_dir=self.owner_state)
         self.assertTrue(rot['apply_required'])
@@ -3186,7 +3299,7 @@ class TestTenantWeChatOpsLifecycle(unittest.TestCase):
             self.docker.iptables_handler = incomplete
             with self.assertRaisesRegex(tenants.TenantError, '防火墙'):
                 tenants._verify_linux_tenant_firewall()
-        self.docker.iptables_handler = None
+        self.docker.iptables_handler = _make_fake_linux_iptables()
 
         # 2) Admission headroom counts new 192 MiB WeChat sidecar even when backend is already running!
         _configure_tenant_wechat_binding(self.root, 'alice', owner_id='wx-a2', bot_id='bot-a2', bot_token='btok-a2')
@@ -3204,6 +3317,7 @@ class TestTenantWeChatOpsLifecycle(unittest.TestCase):
         self.assertTrue(dis['apply_required'])
         self.assertTrue(dis['bridge_token_revoked'])
         self.assertIn('apply', dis['message'])
+        self.assertFalse((tenants.tenant_config_dir(self.root, 'alice') / 'bridge.token').exists())
         self.assertFalse((tenants.tenant_runtime_dir(self.root, 'alice') / 'bridge.token').exists())
         self.docker.events.clear()
         self._apply(skip_admission_check=True)
@@ -3241,13 +3355,14 @@ class TestTenantWeChatBackupAndRestore(unittest.TestCase):
             troot = base / 'tenants'
             _bootstrap_tenant(troot, 'alice')
             rt = tenants.tenant_runtime_dir(troot, 'alice')
+            cfg = tenants.tenant_config_dir(troot, 'alice')
             wdir = tenants.tenant_wechat_dir(troot, 'alice')
             _configure_tenant_wechat_binding(troot, 'alice', owner_id='wx-bk-1', bot_id='bot-bk-1', bot_token='btok-bk-1')
             (wdir / 'attachments').mkdir(mode=0o700, exist_ok=True)
             (wdir / 'attachments' / 'cache.bin').write_bytes(b'cached')
 
             # Populate DB with inbox file + queued outbox, routine_deliveries, system_notifications, proactive_deliveries!
-            with closing(Application(rt, demo=True, tenant_id='alice', tenant_mode=True, tenant_wechat_enabled=True)) as app:
+            with closing(Application(rt, config_dir=cfg, demo=True, tenant_id='alice', tenant_mode=True, tenant_wechat_enabled=True)) as app:
                 app.meta_set('wechat_sender', 'wx-bk-1')
                 app.inbox.upload({
                     'request_id': 'bk-doc-1', 'source': 'manual', 'title': 'note.txt',
@@ -3289,10 +3404,11 @@ class TestTenantWeChatBackupAndRestore(unittest.TestCase):
                 )
             bad_key.unlink()
 
-            # 2) Valid backup includes DB + inbox blob, EXCLUDES wechat/state.json, bridge.token & caches!
+            # 2) Valid backup includes DB + inbox blob, EXCLUDES wechat/state.json, bridge.token, billing.key & caches!
             billing_dir = tenants.billing_state_dir(troot)
             billing_dir.mkdir(mode=0o700)
-            (rt / 'billing.key').write_text('pa-vk-' + 'x' * 40)
+            (cfg / 'billing.key').write_text('pa-vk-' + 'x' * 40)
+            os.chmod(cfg / 'billing.key', 0o600)
             with self.assertRaisesRegex(cloud_backup.BackupError, '重叠'):
                 cloud_backup.run_backup(runtime_dir=rt, tenant_id='alice', backup_dir=billing_dir / 'archives',
                                         meta_dir=base / 'unused', key_file=key, update_lock_path=None)
@@ -3392,6 +3508,9 @@ class TestSelfServeWeChatBindHostOrchestration(unittest.TestCase):
                     requested = [a for a in args[up_idx + 1:] if not a.startswith('-')]
                     if requested and all(s.startswith('wechat-tenant-') for s in requested):
                         self.events.append('up wechat')
+                        failure = self._ensure_compose_networks(doc, cmd, check=kwargs.get('check', True))
+                        if failure:
+                            return failure
                         if self.fail_next_apply_wechat:
                             self.fail_next_apply_wechat = False
                             return CompletedProcess(cmd, 1, '', 'injected sidecar start failure')
@@ -3468,7 +3587,7 @@ class TestSelfServeWeChatBindHostOrchestration(unittest.TestCase):
             docker.run_handler = confirmed
 
             def claim():
-                tok = (tenants.tenant_runtime_dir(root, 'alice') / 'mcp.token').read_text().strip()
+                tok = (tenants.tenant_config_dir(root, 'alice') / 'wechat_bind.token').read_text().strip()
                 session, secret = store.create_wechat_bind_session(
                     auth_mode='tenant', tenant_id='alice', tenant_token=tok, client_ip='198.51.100.99',
                 )
@@ -3710,8 +3829,8 @@ class TestSelfServeWeChatBindHostOrchestration(unittest.TestCase):
                 self.assertTrue(legacy_iid)
                 self.assertEqual(bstore.usage_report('legacy')['accounts'][0]['instance_id'], legacy_iid)
 
-                alice_tok = (tenants.tenant_runtime_dir(root, 'alice') / 'mcp.token').read_text().strip()
-                legacy_tok = (tenants.tenant_runtime_dir(root, 'legacy') / 'mcp.token').read_text().strip()
+                alice_tok = (tenants.tenant_config_dir(root, 'alice') / 'wechat_bind.token').read_text().strip()
+                legacy_tok = (tenants.tenant_config_dir(root, 'legacy') / 'wechat_bind.token').read_text().strip()
 
                 # A) Old pinned image without --pin-stdin fails BEFORE showing QR with image_upgrade_required!
                 docker.image_supports_wechat = False
@@ -3865,7 +3984,7 @@ class TestSelfServeWeChatBindHostOrchestration(unittest.TestCase):
                 tenants.billing_enable(root, 'carol', amount=10, owner_state_dir=owner, offline=True)
                 tenants.apply_tenants(root, https_env_file=env, owner_state_dir=owner, skip_admission_check=True, skip_firewall_check=True)
                 tenants.pay_sync_capacity(root, provisioner_enabled=True, wechat_worker_enabled=True, offline=True)
-                carol_tok = (tenants.tenant_runtime_dir(root, 'carol') / 'mcp.token').read_text().strip()
+                carol_tok = (tenants.tenant_config_dir(root, 'carol') / 'wechat_bind.token').read_text().strip()
                 def confirmed_carol(cmd, **kw):
                     sdir = Path(cmd[cmd.index('-v') + 1].split(':', 1)[0])
                     if 'login' in cmd and 'poll' not in cmd:
@@ -3886,6 +4005,7 @@ class TestSelfServeWeChatBindHostOrchestration(unittest.TestCase):
                 self.assertEqual(res_rb['outcome'], 'failed')
                 self.assertEqual(pstore.get_wechat_bind_session(s_rb['session_id'], bind_secret=sec_rb)['status'], 'failed')
                 self.assertFalse(tenants.load_registry(root)['tenants']['carol']['wechat_enabled'])
+                self.assertFalse((tenants.tenant_config_dir(root, 'carol') / 'bridge.token').exists())
                 self.assertFalse((tenants.tenant_runtime_dir(root, 'carol') / 'bridge.token').exists())
                 # Subsequent normal apply MUST NOT start carol's sidecar!
                 tenants.apply_tenants(root, https_env_file=env, owner_state_dir=owner, skip_admission_check=True, skip_firewall_check=True)

@@ -1,5 +1,5 @@
 [Unit]
-Description=Personal Agent Multi-Tenant Alipay Auto-Provisioner
+Description=OpenPersonalAgent Multi-Tenant Alipay Auto-Provisioner
 After=network-online.target docker.service
 Wants=network-online.target
 Requires=docker.service
@@ -9,14 +9,14 @@ Type=simple
 User=ubuntu
 Group=ubuntu
 SupplementaryGroups=docker
-WorkingDirectory=/home/ubuntu/personal-agent-release
+WorkingDirectory=/opt/open-personal-agent
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
 AmbientCapabilities=CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_ADMIN
-ExecStart=/usr/bin/python3 -I /home/ubuntu/personal-agent-release/ops/tenants.py --tenants-dir /home/ubuntu/personal-agent-tenants --owner-state-dir /home/ubuntu/personal-agent-state pay provision-loop --https-env /home/ubuntu/personal-agent-state/https.env --base-https-compose /home/ubuntu/personal-agent-release/ops/compose.https.yaml --interval 5
+ExecStart=/usr/bin/python3 -I /opt/open-personal-agent/ops/tenants.py --tenants-dir /home/ubuntu/.open-personal-agent/tenants --owner-state-dir /home/ubuntu/.open-personal-agent/state pay provision-loop --https-env /home/ubuntu/.open-personal-agent/https/https.env --base-https-compose /opt/open-personal-agent/ops/compose.https.yaml --interval 2
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal

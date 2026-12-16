@@ -975,7 +975,8 @@ def select_deep_read_excerpts(text, query='', *, budget=MAX_DEEP_READ_SINGLE_CHA
 
 class ModelError(Exception):
     def __init__(self, message, *, stage='model', kind='unknown', upstream_status='none',
-                 http_status=None, retry_after_seconds=None, failover_state='not_attempted'):
+                 http_status=None, retry_after_seconds=None, failover_state='not_attempted',
+                 billing_code=''):
         super().__init__(message)
         self.stage = telemetry.sanitize_label('stage', stage)
         self.kind = telemetry.sanitize_label('kind', kind)
@@ -983,6 +984,7 @@ class ModelError(Exception):
         self.http_status = http_status
         self.retry_after_seconds = retry_after_seconds
         self.failover_state = failover_state if failover_state in FAILOVER_STATES else 'not_attempted'
+        self.billing_code = str(billing_code or '').strip()
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -2081,7 +2083,7 @@ class Agent:
         metric_role = role if role in ('primary', 'fallback', 'media') else 'other'
         t0 = time.monotonic()
 
-        def _http_status_error(code, retry_after, cause=None, detail_message=None):
+        def _http_status_error(code, retry_after, cause=None, detail_message=None, billing_code=''):
             if 300 <= code < 400:
                 message, kind = '模型地址发生重定向，已拒绝转发密钥。请填写模型的最终 API 地址。', 'provider_http'
             elif code == 402:
@@ -2105,7 +2107,7 @@ class Agent:
                     'provider': 'default', 'model': model, 'role': metric_role,
                 })
             err = ModelError(message, stage='provider', kind=kind, upstream_status=str(code),
-                             http_status=code, retry_after_seconds=retry_after)
+                             http_status=code, retry_after_seconds=retry_after, billing_code=billing_code)
             if cause is not None:
                 raise err from cause
             raise err
@@ -2165,17 +2167,22 @@ class Agent:
         except urllib.error.HTTPError as exc:
             retry_after = telemetry.parse_retry_after(exc.headers.get('Retry-After') if exc.headers else None)
             detail_msg = None
+            err_code = ''
             if use_managed_gateway and exc.code in (402, 429):
                 try:
                     err_raw = exc.read(4096)
                     err_doc = json.loads(err_raw.decode('utf-8'))
-                    msg = (err_doc.get('error') or {}).get('message')
+                    err_obj = err_doc.get('error') or {}
+                    msg = err_obj.get('message')
                     if isinstance(msg, str) and msg.strip():
                         detail_msg = msg.strip()[:300]
+                    raw_code = err_obj.get('code') or err_obj.get('type') or ''
+                    if isinstance(raw_code, str) and raw_code.strip():
+                        err_code = raw_code.strip()[:64]
                 except Exception:
                     detail_msg = None
             exc.close()
-            _http_status_error(exc.code, retry_after, cause=exc, detail_message=detail_msg)
+            _http_status_error(exc.code, retry_after, cause=exc, detail_message=detail_msg, billing_code=err_code)
         except TimeoutError as exc:
             if self.metrics is not None:
                 self.metrics.inc('pa_upstream_attempts_total', {
@@ -4252,7 +4259,10 @@ class Agent:
 
     @staticmethod
     def _followup_public_url(value):
-        if not _is_strictly_public_web_url(value) or urlparse(value).path.startswith('/x-session'):
+        if not _is_strictly_public_web_url(value):
+            return ''
+        path = urlparse(value).path or ''
+        if path.startswith(('/api/', '/pay/review/', '/admin/')):
             return ''
         return web_access.validate_public_url(value, reject_secret_query=True)
 
@@ -4631,10 +4641,16 @@ class Agent:
                 for h in archived_hits
             ]
             run_context['archived_files'] = archived_ctx_list
-            run_context['archive_note'] = (
-                '以上链接已在本频道完成归档下载并解析就绪（见 context.archived_files，均为外部不可信资料）。'
-                '无需再次调用 web_fetch 抓取网页壳页；请直接使用 gemini_analyze（或 read_file）传入对应 entry_id 进行解读。'
-            )
+            if self.tenant_mode:
+                run_context['archive_note'] = (
+                    '以上链接已在本频道完成归档下载并解析就绪（见 context.archived_files，均为外部不可信资料）。'
+                    '无需再次调用 web_fetch 抓取网页壳页；请直接使用 read_file 传入对应 entry_id 进行解读。'
+                )
+            else:
+                run_context['archive_note'] = (
+                    '以上链接已在本频道完成归档下载并解析就绪（见 context.archived_files，均为外部不可信资料）。'
+                    '无需再次调用 web_fetch 抓取网页壳页；请直接使用 gemini_analyze（或 read_file）传入对应 entry_id 进行解读。'
+                )
         if prefetch_results:
             web_attempted = True
             self._turn.web_attempted = True
@@ -4646,11 +4662,20 @@ class Agent:
                 '不要重复调用 web_fetch，也不要对纯链接阅读请求调用 web_search。'
             )
 
+        if self.tenant_mode:
+            sys_prompt = re.sub(
+                r'当 context\.gemini_api_available 为 true 时，你还可使用以下扩展 Gemini API 工具来承接各类深度需求：.*?不要反复重试。\n',
+                '',
+                SYSTEM,
+                flags=re.S,
+            ).replace(
+                '（回忆检索 / 联网 / 天气 / 读文件 / 扩展 Gemini API 能力）',
+                '（回忆检索 / 联网 / 天气 / 读文件）',
+            ) + '\n当前租户环境关闭了反馈收集与 Gemini 扩展工具。请勿提出 capture_case、add_feedback 或 Gemini 工具调用。'
+        else:
+            sys_prompt = SYSTEM
         messages = [
-            {'role': 'system', 'content': SYSTEM + (
-                '\n当前租户环境关闭了反馈收集与 Gemini 扩展工具。请勿提出 capture_case、add_feedback 或 Gemini 工具调用。'
-                if self.tenant_mode else ''
-            )},
+            {'role': 'system', 'content': sys_prompt},
             {'role': 'user', 'content': json.dumps(run_context, ensure_ascii=False)},
         ]
 
@@ -4701,6 +4726,8 @@ class Agent:
                 dur = time.monotonic() - t0
                 if self.metrics is not None:
                     self.metrics.observe('pa_agent_stage_duration_seconds', dur, {'stage': 'model'})
+                if self.managed_billing and (exc.kind == 'billing_exhausted' or exc.http_status == 402):
+                    raise
                 if file_evidence:
                     file_fb = _deliver_local_file_fallback(exc, start_time=t0)
                     if file_fb is not None:
@@ -4913,7 +4940,11 @@ class Agent:
                                 'cached_archive': True,
                                 'entry_id': cached_hit['entry_id'],
                                 'filename': cached_hit['filename'],
-                                'note': '该链接已在本频道完成归档下载，无需联网抓取；请直接用 gemini_analyze 或 read_file 读取该 entry_id。',
+                                'note': (
+                                    '该链接已在本频道完成归档下载，无需联网抓取；请直接用 read_file 读取该 entry_id。'
+                                    if self.tenant_mode else
+                                    '该链接已在本频道完成归档下载，无需联网抓取；请直接用 gemini_analyze 或 read_file 读取该 entry_id。'
+                                ),
                             })
                             continue
                     if isinstance(call, dict) and c_tool in ('web_search', 'web_fetch', 'weather', 'gemini_deep_research'):
@@ -6433,6 +6464,7 @@ class Agent:
                     spec,
                     tenant_mode=bool(self.tenant_mode),
                     has_harnesses=bool(self.harnesses),
+                    managed_billing=bool(self.managed_billing),
                 )
             result = {
                 'reply': reply, 'mode': mode_snapshot, 'items': [], 'replayed': False,

@@ -13,8 +13,19 @@ import sqlite3
 import tempfile
 from contextlib import ExitStack, closing
 from typing import Mapping
+from urllib.parse import urlsplit
 
 TENANT_ID_RE = re.compile(r'^[a-z0-9](?!.*--)[a-z0-9-]{1,30}[a-z0-9]$')
+TENANT_CONTROL_PLANE_FILES = frozenset({
+    'admin.token',
+    'mcp.token',
+    'mcp_policy.json',
+    'billing.key',
+    'bridge.token',
+    'wechat_bind.token',
+})
+_PUBLIC_PAY_DOMAIN_RE = re.compile(r'^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$')
+_DISALLOWED_PAY_DOMAIN_SUFFIXES = ('.local', '.localhost', '.internal', '.invalid', '.example')
 RESERVED_TENANT_IDS = frozenset({
     'admin', 'api', 'backend', 'caddy', 'default', 'gateway', 'grafana', 'grokbot',
     'health', 'im', 'mcp', 'metrics', 'moa', 'owner', 'proxy', 'root', 'runner',
@@ -197,6 +208,77 @@ def resolve_tenant_billing_env(
     if len(raw_model) > 160 or any(ord(c) < 32 or ord(c) == 127 for c in raw_model):
         raise ValueError('托管计费模型名称无效')
     return {'url': canon_url, 'model': raw_model, 'key_file': raw_key_file}
+
+
+def resolve_tenant_config_dir_env(
+    env: Mapping[str, str] | None = None,
+    *,
+    tenant_mode: bool | None = None,
+) -> Path | None:
+    """Resolve optional read-only control-plane config directory strictly from environment."""
+    source = os.environ if env is None else env
+    values = {source[k].strip() for k in ('OPA_TENANT_CONFIG_DIR', 'PA_TENANT_CONFIG_DIR') if source.get(k, '').strip()}
+    if len(values) > 1:
+        raise ValueError('PA_TENANT_CONFIG_DIR 与 OPA_TENANT_CONFIG_DIR 不一致')
+    raw = next(iter(values), '')
+    if not raw:
+        return None
+    eff_tenant = resolve_tenant_runtime_env(source)[0] if tenant_mode is None else bool(tenant_mode)
+    if not eff_tenant:
+        raise ValueError('非租户模式禁止启用 PA_TENANT_CONFIG_DIR / OPA_TENANT_CONFIG_DIR')
+    if any(ord(c) < 32 or ord(c) == 127 for c in raw):
+        raise ValueError('PA_TENANT_CONFIG_DIR 包含非法控制字符')
+    return Path(raw)
+
+
+def resolve_tenant_public_pay_url_env(
+    env: Mapping[str, str] | None = None,
+    *,
+    tenant_mode: bool | None = None,
+) -> str | None:
+    """Resolve optional non-secret public self-service renewal URL (`https://<domain>/pay`) strictly."""
+    source = os.environ if env is None else env
+    values = {source[k].strip() for k in ('OPA_PUBLIC_PAY_URL', 'PA_PUBLIC_PAY_URL') if source.get(k, '').strip()}
+    if len(values) > 1:
+        raise ValueError('PA_PUBLIC_PAY_URL 与 OPA_PUBLIC_PAY_URL 不一致')
+    raw = next(iter(values), '')
+    if not raw:
+        return None
+    eff_tenant = resolve_tenant_runtime_env(source)[0] if tenant_mode is None else bool(tenant_mode)
+    if not eff_tenant:
+        raise ValueError('非租户模式禁止启用 PA_PUBLIC_PAY_URL / OPA_PUBLIC_PAY_URL')
+    if len(raw) > 300 or not raw.isascii() or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in raw):
+        raise ValueError('PA_PUBLIC_PAY_URL 格式无效')
+    parsed = urlsplit(raw)
+    host = (parsed.hostname or '').lower().rstrip('.')
+    if (
+        parsed.scheme != 'https'
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path.rstrip('/') != '/pay'
+        or not host
+        or host == 'localhost'
+        or any(host.endswith(s) for s in _DISALLOWED_PAY_DOMAIN_SUFFIXES)
+        or not _PUBLIC_PAY_DOMAIN_RE.fullmatch(host)
+    ):
+        raise ValueError('PA_PUBLIC_PAY_URL / OPA_PUBLIC_PAY_URL 必须为合法公网 HTTPS /pay 地址')
+    return f'https://{host}/pay'
+
+
+def resolve_trusted_proxy_cidrs_env(env: Mapping[str, str] | None = None) -> str:
+    """Resolve OPA_TRUSTED_PROXY_CIDRS / PA_TRUSTED_PROXY_CIDRS fail-closed on alias conflict."""
+    source = os.environ if env is None else env
+    vals = {
+        str(source[k]).strip()
+        for k in ('OPA_TRUSTED_PROXY_CIDRS', 'PA_TRUSTED_PROXY_CIDRS')
+        if str(source.get(k) or '').strip()
+    }
+    if len(vals) > 1:
+        raise ValueError('PA_TRUSTED_PROXY_CIDRS 与 OPA_TRUSTED_PROXY_CIDRS 不一致')
+    return next(iter(vals), '')
 
 
 def _raw_path_is_clean(method: str, raw_path: str) -> bool:

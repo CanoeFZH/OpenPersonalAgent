@@ -1,12 +1,12 @@
 # Operations, Security Boundary & Encrypted Backup Guide
 
-This guide covers OpenPersonalAgent's **6-domain WAL Store**, **5-role RBAC & least-privilege runner boundary**, and **zero-downtime encrypted off-site backup & restore drill** (`ops/cloud_backup.py`).
+This guide covers OpenPersonalAgent's **7-domain WAL Store**, **6-role RBAC & least-privilege runner boundary**, **zero-downtime encrypted off-site backup & restore drill** (`ops/cloud_backup.py`), and **optional managed multi-tenant security operations**.
 
 ---
 
-## 1. 6-Domain WAL Store & Versioned Migrations
+## 1. 7-Domain WAL Store & Versioned Migrations
 
-The persistence layer is modularized into 6 domain repositories behind the unified `Store` facade:
+The persistence layer is modularized into 7 domain repositories behind the unified `Store` facade:
 
 - `server/store_base.py` — Connection lifecycle, write lock, bounded SQLite WAL read-only pool (`read_connection()`), transaction guard
 - `server/store_items.py` — Items, events, reminders, routines, system notifications (keyset-paginated), feedback, channel objects
@@ -15,7 +15,8 @@ The persistence layer is modularized into 6 domain repositories behind the unifi
 - `server/store_watch.py` — Watch topics, sources, items, events, L0 excerpts
 - `server/store_jobs.py` — Feature jobs, diag requests, MOA jobs, lease fencing, crash-safe deploy grants
 - `server/store_im.py` — Universal IM connector registry (`im_connectors`), primary routing, legacy WeChat reconciliation
-- `server/store_migrations.py` — Atomic `PRAGMA user_version=4` migrations (33 Store-owned + 6 App = **39 tables**)
+- `server/store_rsi.py` — Host-only RSI additive schema (`rsi_revisions`, `rsi_synthetic_cases`, `rsi_schema_version = '1'`; strictly rejected in `tenant_mode=True`)
+- `server/store_migrations.py` — Atomic `PRAGMA user_version=4` migrations
 - `server/store_delivery_fsm.py` — Authoritative 11-state delivery state machine
 
 ### Upgrade & Rollback Guidance
@@ -100,3 +101,38 @@ python3 -m ops.cloud_backup restore \
   --destination ~/restored-open-personal-agent \
   --key-file ~/.open-personal-agent/backup-meta/backup.key
 ```
+
+---
+
+## 4. Optional Managed-Service & Multi-Tenant Security Operations
+
+When running the optional multi-tenant and managed-billing stack documented in [docs/MULTI_TENANT.md](MULTI_TENANT.md), enforce these additional operational boundaries:
+
+### Trust Boundaries & Shared Ledger Access
+- **`pa-pay-portal` vs `pa-billing-gateway`**: Only `pa-billing-gateway` mounts `<tenants_root>/billing-private/upstream.json` (`:ro`, `0600`) and attaches to managed tenant bridges (`pa-tenant-net-<id>`). Public-facing `pa-pay-portal` mounts only `<tenants_root>/billing` (`billing.sqlite3`, `alipay.json`, `plans.json`, `claim_seal.key`, `capacity.json`), has zero access to upstream LLM API keys, and never attaches to any tenant bridge.
+- **Shared `billing.sqlite3` concurrency**: Both containers and the host provisioner serialize writes using SQLite WAL (`PRAGMA user_version = 2`) and `BEGIN IMMEDIATE` transactions with atomic lease fencing and `billing_request_receipts`.
+
+### Role Credentials, File Permissions & Rotation
+- All tenant control-plane files (`admin.token`, `mcp.token`, `mcp_policy.json`, `wechat_bind.token`, `bridge.token`, `billing.key`) live in `<tenants_root>/tenants/<id>/config/` (`0700` dir, `0600` regular non-symlink files) and mount read-only at `/run/personal-agent`.
+- `billing.key` and `wechat_bind.token` are checked against all active role tokens, owner tokens, commercial search keys, and paired device tokens on startup and rotation.
+- Rotating `wechat_bind.token` (`rotate-wechat-bind-token`) or `billing.key` (`billing rotate-key`) takes effect cleanly; `mcp.token` and `bridge.token` rotations record SHA-256 revocations in `registry.json` checked during restores and live reloads.
+
+### Trusted Proxy Headers & Minimal External `/health`
+- Configure `OPA_TRUSTED_PROXY_CIDRS` (or `PA_TRUSTED_PROXY_CIDRS`) to the reverse proxy's actual subnet/IP so `POST /api/pair` rate-limiting trusts `X-PA-Client-IP` **only** from Caddy (and strips spoofed `X-Forwarded-For`/`X-Real-IP`).
+- Non-loopback external requests to tenant `GET /t/<id>/health` receive minimal `{"ok": true}` without leaking tenant metadata, model mode, or linkage state.
+
+### Payment Callbacks, Manual Review & Browser Storage Policy
+- Official Alipay callbacks (`POST /pay/alipay/notify`) verify the RSA2 signature and `app_id` before confirming a payment. They also check `seller_id` when configured. The confirmation transaction matches `out_trade_no` and the exact integer amount in fen. Browser `return_url` redirects (`/pay`) **never** settle an order.
+- Manual-QR one-tap review links (`/pay/review/<token>`) return a static CSP-protected shell with `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex, nofollow`, zero `localStorage`/`sessionStorage`/`indexedDB`/`document.cookie` access, and immediate `history.replaceState` URL scrubbing.
+- On `/pay`, `sessionStorage` is strictly limited to same-tab checkout recovery for `ORDER_STORAGE_KEY` (`{order_id, order_secret}` only); `mcp_token`, `wechat_bind_token`, `bind_secret`, PINs, and QR PNGs are never written to browser storage and failed storage writes abort WAP redirect cleanly.
+
+### Scoped Provisioner, Firewall & Managed Bridges
+- Run `ops/pa-tenant-provisioner.service` as the non-root operator account owning `<tenants_root>` with `docker` group membership. The unit uses `CAP_NET_ADMIN` for host firewall verification. Keep `docker.sock` out of the containers.
+- Enforce the Linux `PA_TENANT_EGRESS` iptables chain unconditionally on hosts running tenants, and verify IPv6 remains disabled on every managed bridge.
+- Managed bridge preservation (PA-202) inspects ownership labels, IPAM subnets, `EnableIPv6 == false`, and attached endpoints fail-closed before external reuse or safe `docker network rm <network_id>` retirement.
+
+### Ledger Backups, Recovery Drills & Incident Response
+- **Central ledger backups**: Run `tenants.py billing backup <dest>` before every upgrade and on a regular schedule. Encrypt the output off-host (it contains unencrypted upstream & Alipay keys); never mix it into per-tenant `PABAK01` archives.
+- **Compromised `billing.key`**: Run `tenants.py billing rotate-key <tid> && tenants.py apply --https-env ...` (old virtual key hash is revoked immediately in `billing.sqlite3`). If abuse occurred, `billing freeze <tid>` first.
+- **Compromised `wechat_bind.token`**: Run `tenants.py rotate-wechat-bind-token <tid>` (revokes active bind grants immediately without restarting the tenant container). If `legacy_mcp_bind_allowed` was enabled on a migrated v1 tenant, also run `set-legacy-mcp-bind <tid> --allow false` and `rotate-mcp-token <tid>`.
+- **Compromised `mcp.token` or `bridge.token`**: Run `rotate-mcp-token <tid>` or `rotate-bridge-token <tid>` followed by `apply`, and keep `registry.json` current so backup restore drills reject pre-rotation archives.

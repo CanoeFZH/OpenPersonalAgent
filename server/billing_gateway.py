@@ -4,7 +4,8 @@
 Security & accounting invariants:
 - Pure Python 3.10+ stdlib + `server/net_security.py` (ZERO third-party pip deps).
 - Protected by `ops/feature_guard.py` (`FORBIDDEN_EXACT_FILES`).
-- Owner's upstream master API key lives ONLY inside `<billing_dir>/upstream.json` (0600);
+- Owner's upstream master API key lives ONLY inside `<billing_private_dir>/upstream.json` (0600,
+  mounted read-only at `/run/billing-upstream` in `pa-billing-gateway`, absent from `pa-pay-portal`);
   tenant containers NEVER see the master key and authenticate solely with revocable
   per-tenant virtual keys (`pa-vk-...`), stored in SQLite ONLY as SHA-256 hashes.
 - Exact integer arithmetic in microcredits (`1.00 currency unit = 1,000,000 microcredits`)
@@ -21,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import hmac
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -40,13 +42,19 @@ from urllib.parse import urlsplit
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from server.net_security import OutboundNetworkError, pinned_request, resolve_and_validate_target
+from server.bounded_http import BoundedThreadingHTTPServer, KeyedConcurrencyLimiter
+from server.net_security import pinned_request, resolve_and_validate_target
 
 MICROCREDITS_PER_UNIT = 1_000_000
 MAX_GATEWAY_BODY_BYTES = 256 * 1024
 MAX_UPSTREAM_RESPONSE_BYTES = 512 * 1024
 DEFAULT_RESERVE_TTL_SECONDS = 120
+DEFAULT_UPSTREAM_TOTAL_DEADLINE = 90.0
+DEFAULT_MAX_GATEWAY_CONNECTIONS = 16
+DEFAULT_MAX_INFLIGHT_PER_TENANT = 4
 DEFAULT_MIN_RESERVE_MICRO = 1_000  # 0.001 currency unit minimum reservation when balance permits
+RECEIPT_RETENTION = timedelta(days=7)
+RECEIPT_REAP_BATCH = 256
 DEFAULT_INPUT_PRICE_PER_1M_MICRO = 2_000_000   # 2.00 CNY / 1M input tokens
 DEFAULT_OUTPUT_PRICE_PER_1M_MICRO = 3_000_000  # 3.00 CNY / 1M output tokens
 DEFAULT_RPM_LIMIT = 20
@@ -212,9 +220,26 @@ def _read_private_json(path: Path, *, max_bytes: int = 64 * 1024, label: str = '
     return doc
 
 
+def resolve_upstream_dir(billing_dir: Path, upstream_dir: Path | None = None) -> Path:
+    """Resolve directory holding upstream.json (supports isolated billing-private mount)."""
+    if upstream_dir is not None:
+        return Path(upstream_dir).expanduser().resolve()
+    env_vals = {
+        os.environ[k].strip()
+        for k in ('OPA_BILLING_UPSTREAM_DIR', 'PA_BILLING_UPSTREAM_DIR')
+        if os.environ.get(k, '').strip()
+    }
+    if len(env_vals) > 1:
+        raise BillingError('PA_BILLING_UPSTREAM_DIR 与 OPA_BILLING_UPSTREAM_DIR 不一致')
+    if env_vals:
+        return Path(next(iter(env_vals))).expanduser().resolve()
+    return Path(billing_dir).expanduser().resolve()
+
+
 def save_upstream_config(
     billing_dir: Path,
     *,
+    upstream_dir: Path | None = None,
     base_url: str,
     model: str,
     api_key: str,
@@ -223,7 +248,7 @@ def save_upstream_config(
     default_output_price_micro: int = DEFAULT_OUTPUT_PRICE_PER_1M_MICRO,
     allow_loopback_http: bool = False,
 ) -> dict[str, Any]:
-    bdir = Path(billing_dir).expanduser().resolve()
+    bdir = resolve_upstream_dir(billing_dir, upstream_dir)
     canon_base = validate_upstream_base_url(base_url, allow_loopback_http=allow_loopback_http)
     model_clean = str(model or '').strip()
     if not model_clean or len(model_clean) > 160:
@@ -257,8 +282,13 @@ def save_upstream_config(
     }
 
 
-def load_upstream_config(billing_dir: Path, *, allow_loopback_http: bool = False) -> dict[str, Any]:
-    bdir = Path(billing_dir).expanduser().resolve()
+def load_upstream_config(
+    billing_dir: Path,
+    *,
+    upstream_dir: Path | None = None,
+    allow_loopback_http: bool = False,
+) -> dict[str, Any]:
+    bdir = resolve_upstream_dir(billing_dir, upstream_dir)
     doc = _read_private_json(bdir / 'upstream.json', label='upstream.json')
     if doc.get('version') != 1:
         raise BillingError('upstream.json 版本无效')
@@ -458,7 +488,8 @@ class BillingStore:
             tenant_id TEXT NOT NULL,
             instance_id TEXT NOT NULL,
             order_id TEXT NOT NULL DEFAULT '',
-            auth_source TEXT NOT NULL CHECK(auth_source IN ('order_secret', 'mcp_token')),
+            auth_source TEXT NOT NULL CHECK(auth_source IN ('order_secret', 'mcp_token', 'wechat_bind_token')),
+            auth_principal_hash TEXT NOT NULL DEFAULT '',
             bind_auth_gen INTEGER NOT NULL DEFAULT 1,
             session_secret_hash TEXT NOT NULL,
             status TEXT NOT NULL CHECK(status IN (
@@ -495,8 +526,192 @@ class BillingStore:
             'ON wechat_bind_sessions(client_ip_hash, created_at)'
         )
 
+    @staticmethod
+    def _ensure_billing_extensions(conn: sqlite3.Connection) -> None:
+        """Idempotent additive v2 schema extensions (keeps PRAGMA user_version=2 for rollback safety)."""
+        conn.execute('''CREATE TABLE IF NOT EXISTS billing_request_receipts(
+            reservation_id TEXT PRIMARY KEY,
+            tenant_id TEXT NOT NULL,
+            instance_id TEXT NOT NULL DEFAULT '',
+            input_price_per_1m_micro INTEGER NOT NULL,
+            output_price_per_1m_micro INTEGER NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('reserved', 'settled', 'released')),
+            reserved_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            settled_at TEXT NOT NULL DEFAULT '',
+            usage_event_id TEXT NOT NULL DEFAULT ''
+        )''')
+        conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_req_receipts_tenant_status '
+            'ON billing_request_receipts(tenant_id, status, reserved_at)'
+        )
+        conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_receipt_final_time ON billing_request_receipts(settled_at) '
+            "WHERE status IN ('settled','released')"
+        )
+        conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_receipt_reserved_exp ON billing_request_receipts(expires_at) '
+            "WHERE status='reserved'"
+        )
+        acct_cols = {r[1] for r in conn.execute('PRAGMA table_info(billing_accounts)')}
+        if 'unsettled_deficit_microcredits' not in acct_cols:
+            conn.execute(
+                'ALTER TABLE billing_accounts ADD COLUMN unsettled_deficit_microcredits INTEGER NOT NULL DEFAULT 0'
+            )
+        usage_cols = {r[1] for r in conn.execute('PRAGMA table_info(usage_events)')}
+        if 'reservation_id' not in usage_cols:
+            conn.execute("ALTER TABLE usage_events ADD COLUMN reservation_id TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_reservation_id "
+            "ON usage_events(reservation_id) WHERE reservation_id != ''"
+        )
+        po_cols = {r[1] for r in conn.execute('PRAGMA table_info(payment_orders)')}
+        for col_name, col_ddl in (
+            ('payment_channel', "TEXT NOT NULL DEFAULT 'qr'"),
+            ('payment_expires_at', "TEXT NOT NULL DEFAULT ''"),
+            ('review_expires_at', "TEXT NOT NULL DEFAULT ''"),
+            ('wechat_bind_ciphertext_b64', "TEXT NOT NULL DEFAULT ''"),
+            ('wechat_bind_nonce_b64', "TEXT NOT NULL DEFAULT ''"),
+            ('wechat_bind_key_version', 'INTEGER NOT NULL DEFAULT 0'),
+        ):
+            if col_name not in po_cols:
+                conn.execute(f'ALTER TABLE payment_orders ADD COLUMN {col_name} {col_ddl}')
+        tah_cols = {r[1] for r in conn.execute('PRAGMA table_info(tenant_auth_hashes)')}
+        if 'wechat_bind_token_hash' not in tah_cols:
+            conn.execute("ALTER TABLE tenant_auth_hashes ADD COLUMN wechat_bind_token_hash TEXT NOT NULL DEFAULT ''")
+        if 'legacy_mcp_bind_allowed' not in tah_cols:
+            conn.execute('ALTER TABLE tenant_auth_hashes ADD COLUMN legacy_mcp_bind_allowed INTEGER NOT NULL DEFAULT 1')
+        conn.execute('''CREATE TABLE IF NOT EXISTS wechat_revoked_bind_hashes(
+            tenant_id TEXT NOT NULL,
+            instance_id TEXT NOT NULL,
+            token_hash TEXT NOT NULL,
+            PRIMARY KEY(tenant_id, instance_id, token_hash)
+        )''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS payment_audit_events(
+            id TEXT PRIMARY KEY,
+            order_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            detail_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        )''')
+        conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_pay_audit_order_time '
+            'ON payment_audit_events(order_id, created_at)'
+        )
+        # Upgrade legacy wechat_bind_sessions CHECK constraint to accept 'wechat_bind_token' & auth_principal_hash.
+        ddl_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='wechat_bind_sessions'"
+        ).fetchone()
+        ddl_sql = str(ddl_row['sql'] or '') if ddl_row is not None else ''
+        wbs_cols = {r[1] for r in conn.execute('PRAGMA table_info(wechat_bind_sessions)')}
+        if ddl_sql and ('wechat_bind_token' not in ddl_sql or 'auth_principal_hash' not in wbs_cols):
+            conn.execute('''CREATE TABLE wechat_bind_sessions_v2ext(
+                session_id TEXT PRIMARY KEY,
+                tenant_id TEXT NOT NULL,
+                instance_id TEXT NOT NULL,
+                order_id TEXT NOT NULL DEFAULT '',
+                auth_source TEXT NOT NULL CHECK(auth_source IN ('order_secret', 'mcp_token', 'wechat_bind_token')),
+                auth_principal_hash TEXT NOT NULL DEFAULT '',
+                bind_auth_gen INTEGER NOT NULL DEFAULT 1,
+                session_secret_hash TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN (
+                    'requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted',
+                    'committing', 'completed', 'expired', 'failed', 'cancelled'
+                )),
+                challenge_id TEXT NOT NULL DEFAULT '',
+                qr_png_b64 TEXT NOT NULL DEFAULT '',
+                pin_ciphertext_b64 TEXT NOT NULL DEFAULT '',
+                pin_nonce_b64 TEXT NOT NULL DEFAULT '',
+                pin_key_version INTEGER NOT NULL DEFAULT 0,
+                pin_attempts INTEGER NOT NULL DEFAULT 0,
+                worker_id TEXT NOT NULL DEFAULT '',
+                lease_gen INTEGER NOT NULL DEFAULT 0,
+                lease_until TEXT NOT NULL DEFAULT '',
+                error_code TEXT NOT NULL DEFAULT '',
+                error_message TEXT NOT NULL DEFAULT '',
+                client_ip_hash TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )''')
+            has_principal = 'auth_principal_hash' in wbs_cols
+            principal_expr = 'auth_principal_hash' if has_principal else "''"
+            conn.execute(
+                f'''INSERT INTO wechat_bind_sessions_v2ext(
+                    session_id, tenant_id, instance_id, order_id, auth_source, auth_principal_hash,
+                    bind_auth_gen, session_secret_hash, status, challenge_id, qr_png_b64,
+                    pin_ciphertext_b64, pin_nonce_b64, pin_key_version, pin_attempts,
+                    worker_id, lease_gen, lease_until, error_code, error_message,
+                    client_ip_hash, created_at, expires_at, updated_at
+                ) SELECT
+                    session_id, tenant_id, instance_id, order_id, auth_source, {principal_expr},
+                    bind_auth_gen, session_secret_hash, status, challenge_id, qr_png_b64,
+                    pin_ciphertext_b64, pin_nonce_b64, pin_key_version, pin_attempts,
+                    worker_id, lease_gen, lease_until, error_code, error_message,
+                    client_ip_hash, created_at, expires_at, updated_at
+                FROM wechat_bind_sessions'''
+            )
+            conn.execute('DROP TABLE wechat_bind_sessions')
+            conn.execute('ALTER TABLE wechat_bind_sessions_v2ext RENAME TO wechat_bind_sessions')
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_wechat_bind_active_tenant "
+                "ON wechat_bind_sessions(tenant_id) "
+                "WHERE status IN ('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted', 'committing')"
+            )
+            conn.execute(
+                'CREATE INDEX IF NOT EXISTS idx_wechat_bind_status_exp '
+                'ON wechat_bind_sessions(status, expires_at)'
+            )
+            conn.execute(
+                'CREATE INDEX IF NOT EXISTS idx_wechat_bind_ip_time '
+                'ON wechat_bind_sessions(client_ip_hash, created_at)'
+            )
+
+    @staticmethod
+    def _schema_extensions_ready(conn: sqlite3.Connection) -> bool:
+        """Fast read-only check so repeated CLI invocations avoid unnecessary BEGIN IMMEDIATE writes."""
+        uv = int(conn.execute('PRAGMA user_version').fetchone()[0])
+        if uv != BILLING_SCHEMA_VERSION:
+            return False
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        needed_tables = {
+            'billing_accounts', 'billing_reservations', 'topup_ledger', 'usage_events',
+            'payment_orders', 'payment_receipts', 'entitlement_grants', 'capacity_reservations',
+            'payment_review_requests', 'tenant_auth_hashes', 'wechat_auth_full_snapshot',
+            'wechat_revoked_mcp_hashes', 'order_wechat_bind_grants', 'wechat_bind_sessions',
+            'billing_request_receipts', 'wechat_revoked_bind_hashes', 'payment_audit_events',
+        }
+        if not needed_tables.issubset(tables):
+            return False
+        receipt_indexes = {r[1] for r in conn.execute('PRAGMA index_list(billing_request_receipts)')}
+        if not {'idx_receipt_final_time', 'idx_receipt_reserved_exp'}.issubset(receipt_indexes):
+            return False
+        if 'unsettled_deficit_microcredits' not in {r[1] for r in conn.execute('PRAGMA table_info(billing_accounts)')}:
+            return False
+        if 'reservation_id' not in {r[1] for r in conn.execute('PRAGMA table_info(usage_events)')}:
+            return False
+        po_cols = {r[1] for r in conn.execute('PRAGMA table_info(payment_orders)')}
+        if not {'payment_channel', 'payment_expires_at', 'review_expires_at', 'wechat_bind_ciphertext_b64'}.issubset(po_cols):
+            return False
+        tah_cols = {r[1] for r in conn.execute('PRAGMA table_info(tenant_auth_hashes)')}
+        if not {'wechat_bind_token_hash', 'legacy_mcp_bind_allowed', 'verified_at'}.issubset(tah_cols):
+            return False
+        ddl_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='wechat_bind_sessions'"
+        ).fetchone()
+        if ddl_row is None or 'wechat_bind_token' not in str(ddl_row['sql'] or ''):
+            return False
+        if 'auth_principal_hash' not in {r[1] for r in conn.execute('PRAGMA table_info(wechat_bind_sessions)')}:
+            return False
+        return True
+
     def _init_db(self) -> None:
         with self._lock, closing(self._connect()) as conn:
+            if self.db_path.is_file() and self._schema_extensions_ready(conn):
+                return
             conn.execute('PRAGMA journal_mode=WAL')
             conn.execute('PRAGMA synchronous=NORMAL')
             conn.execute('BEGIN IMMEDIATE')
@@ -555,16 +770,19 @@ class BillingStore:
                     conn.execute('CREATE INDEX IF NOT EXISTS idx_usage_tenant_time ON usage_events(tenant_id, created_at)')
                     conn.execute('CREATE INDEX IF NOT EXISTS idx_res_tenant_exp ON billing_reservations(tenant_id, expires_at)')
                     self._init_v2_payment_tables(conn)
+                    self._ensure_billing_extensions(conn)
                     conn.execute(f'PRAGMA user_version={BILLING_SCHEMA_VERSION}')
                 elif uv == 1:
                     cols = {r[1] for r in conn.execute('PRAGMA table_info(billing_accounts)').fetchall()}
                     if 'instance_id' not in cols:
                         conn.execute("ALTER TABLE billing_accounts ADD COLUMN instance_id TEXT NOT NULL DEFAULT ''")
                     self._init_v2_payment_tables(conn)
+                    self._ensure_billing_extensions(conn)
                     conn.execute(f'PRAGMA user_version={BILLING_SCHEMA_VERSION}')
                 else:
                     # Idempotent additive upgrade for existing v2 databases (preserves user_version=2).
                     self._init_payment_review_tables(conn)
+                    self._ensure_billing_extensions(conn)
                 conn.execute('COMMIT')
             except BaseException:
                 conn.execute('ROLLBACK')
@@ -579,6 +797,7 @@ class BillingStore:
 
     def _format_account(self, row: sqlite3.Row, *, active_reserved_micro: int = 0, today_tokens: int = 0, month_tokens: int = 0) -> dict[str, Any]:
         bal = int(row['balance_microcredits'])
+        deficit = int(row['unsettled_deficit_microcredits']) if 'unsettled_deficit_microcredits' in row.keys() else 0
         return {
             'tenant_id': row['tenant_id'],
             'instance_id': row['instance_id'] if 'instance_id' in row.keys() else '',
@@ -587,7 +806,9 @@ class BillingStore:
             'balance_microcredits': bal,
             'balance': microcredits_to_amount(bal),
             'reserved_microcredits': active_reserved_micro,
-            'available_balance': microcredits_to_amount(max(0, bal - active_reserved_micro)),
+            'available_balance': microcredits_to_amount(max(0, bal - active_reserved_micro - deficit)),
+            'unsettled_deficit_microcredits': deficit,
+            'unsettled_deficit': microcredits_to_amount(deficit),
             'token_quota_remaining': row['token_quota_remaining'],
             'daily_token_limit': row['daily_token_limit'],
             'rpm_limit': int(row['rpm_limit']),
@@ -745,22 +966,9 @@ class BillingStore:
                         ),
                     )
                     if initial_microcredits > 0 or (initial_tokens is not None and initial_tokens > 0):
-                        new_bal = int(existing['balance_microcredits']) + initial_microcredits
-                        if initial_tokens is not None and initial_tokens > 0:
-                            prev_q = existing['token_quota_remaining']
-                            new_q = int(prev_q or 0) + initial_tokens
-                            conn.execute(
-                                'UPDATE billing_accounts SET balance_microcredits=?, token_quota_remaining=?, updated_at=? WHERE tenant_id=?',
-                                (new_bal, new_q, now_s, tid),
-                            )
-                        else:
-                            conn.execute(
-                                'UPDATE billing_accounts SET balance_microcredits=?, updated_at=? WHERE tenant_id=?',
-                                (new_bal, now_s, tid),
-                            )
-                        conn.execute(
-                            'INSERT INTO topup_ledger(id, tenant_id, delta_microcredits, delta_tokens, note, created_at) VALUES (?,?,?,?,?,?)',
-                            (secrets.token_hex(12), tid, initial_microcredits, int(initial_tokens or 0), note[:200], now_s),
+                        self._apply_topup_conn(
+                            conn, tid, delta_microcredits=initial_microcredits,
+                            delta_tokens=int(initial_tokens or 0), note=note,
                         )
                     if grant_order_id:
                         conn.execute(
@@ -788,6 +996,8 @@ class BillingStore:
         delta_microcredits: int = 0,
         delta_tokens: int = 0,
         extend_days: int | None = None,
+        upgrade_daily_token_limit: int | None = None,
+        upgrade_rpm_limit: int | None = None,
         note: str = '',
         expected_instance_id: str | None = None,
         require_active: bool = False,
@@ -796,7 +1006,7 @@ class BillingStore:
         grant_type: str = 'topup',
         now_dt: datetime | None = None,
     ) -> sqlite3.Row:
-        """Apply balance/token/expiry topup inside an existing `BEGIN IMMEDIATE` SQLite transaction."""
+        """Apply balance/token/expiry topup (and optional monotonic limit upgrades) inside BEGIN IMMEDIATE."""
         tid = validate_tenant_id(tenant_id)
         if type(delta_microcredits) is not int or delta_microcredits < 0:
             raise BillingError('充值金额不能为负数')
@@ -804,6 +1014,10 @@ class BillingStore:
             raise BillingError('充值 Token 数不能为负数')
         if extend_days is not None and (type(extend_days) is not int or not 1 <= extend_days <= 3650):
             raise BillingError('续期天数必须为 1..3650 之间的整数')
+        if upgrade_daily_token_limit is not None and (type(upgrade_daily_token_limit) is not int or upgrade_daily_token_limit <= 0):
+            raise BillingError('upgrade_daily_token_limit 必须为正整数')
+        if upgrade_rpm_limit is not None and (type(upgrade_rpm_limit) is not int or not 1 <= upgrade_rpm_limit <= 600):
+            raise BillingError('upgrade_rpm_limit 必须为 1..600 的整数')
         if delta_microcredits == 0 and delta_tokens == 0 and extend_days is None:
             raise BillingError('请至少指定充值金额、Token 额度或续期天数之一')
         eff_now = self.clock() if now_dt is None else now_dt
@@ -820,7 +1034,10 @@ class BillingStore:
         if grant_order_id:
             if conn.execute('SELECT 1 FROM entitlement_grants WHERE order_id=?', (grant_order_id,)).fetchone() is not None:
                 return row
-        new_bal = int(row['balance_microcredits']) + delta_microcredits
+        cur_deficit = int(row['unsettled_deficit_microcredits']) if 'unsettled_deficit_microcredits' in row.keys() else 0
+        offset = min(cur_deficit, delta_microcredits)
+        new_deficit = cur_deficit - offset
+        new_bal = int(row['balance_microcredits']) + (delta_microcredits - offset)
         new_q = row['token_quota_remaining']
         applied_tokens = 0
         if delta_tokens > 0:
@@ -841,11 +1058,20 @@ class BillingStore:
                 base_dt = cur_exp if (cur_exp is not None and cur_exp > eff_now) else eff_now
                 new_exp = utc_now_iso(base_dt + timedelta(days=extend_days))
                 applied_days = extend_days
+        # Monotonic upgrade on renewal plans: never downgrade an existing higher or unlimited quota.
+        new_daily = row['daily_token_limit']
+        if upgrade_daily_token_limit is not None and new_daily is not None:
+            new_daily = max(int(new_daily), int(upgrade_daily_token_limit))
+        new_rpm = int(row['rpm_limit'])
+        if upgrade_rpm_limit is not None:
+            new_rpm = max(new_rpm, int(upgrade_rpm_limit))
         conn.execute(
             '''UPDATE billing_accounts
-               SET balance_microcredits=?, token_quota_remaining=?, expires_at=?, updated_at=?
+               SET balance_microcredits=?, unsettled_deficit_microcredits=?,
+                   token_quota_remaining=?, expires_at=?,
+                   daily_token_limit=?, rpm_limit=?, updated_at=?
                WHERE tenant_id=?''',
-            (new_bal, new_q, new_exp, now_s, tid),
+            (new_bal, new_deficit, new_q, new_exp, new_daily, new_rpm, now_s, tid),
         )
         conn.execute(
             'INSERT INTO topup_ledger(id, tenant_id, delta_microcredits, delta_tokens, note, created_at) VALUES (?,?,?,?,?,?)',
@@ -1005,6 +1231,29 @@ class BillingStore:
                 conn.execute('ROLLBACK')
                 raise
 
+    @staticmethod
+    def _reap_expired_reservations_conn(conn: sqlite3.Connection, now: datetime) -> None:
+        conn.execute('DELETE FROM billing_reservations WHERE expires_at <= ?', (utc_now_iso(now),))
+        # Use the actual settlement/release time for late responses. Bound both
+        # indexed sweeps so a backlog cannot monopolize the SQLite writer.
+        cutoff = utc_now_iso(now - RECEIPT_RETENTION)
+        conn.execute(
+            '''DELETE FROM billing_request_receipts WHERE rowid IN (
+                SELECT rowid FROM billing_request_receipts
+                WHERE status IN ('settled','released') AND settled_at > '' AND settled_at < ?
+                ORDER BY settled_at LIMIT ?
+            )''', (cutoff, RECEIPT_REAP_BATCH),
+        )
+        conn.execute(
+            '''DELETE FROM billing_request_receipts WHERE rowid IN (
+                SELECT rowid FROM billing_request_receipts
+                WHERE status='reserved' AND expires_at < ? AND NOT EXISTS (
+                    SELECT 1 FROM billing_reservations WHERE id=billing_request_receipts.reservation_id
+                )
+                ORDER BY expires_at LIMIT ?
+            )''', (cutoff, RECEIPT_REAP_BATCH),
+        )
+
     def reserve_for_request(
         self,
         bearer_key: str,
@@ -1027,7 +1276,7 @@ class BillingStore:
             conn.execute('BEGIN IMMEDIATE')
             try:
                 # Reap expired reservations first so crashed requests never permanently lock balance.
-                conn.execute('DELETE FROM billing_reservations WHERE expires_at <= ?', (now_s,))
+                self._reap_expired_reservations_conn(conn, now_dt)
                 acct = conn.execute('SELECT * FROM billing_accounts WHERE virtual_key_hash=?', (key_hash,)).fetchone()
                 if acct is None or not hmac.compare_digest(acct['virtual_key_hash'], key_hash):
                     raise QuotaDeniedError('计费虚拟密钥无效或已被吊销', status=401, code='invalid_api_key')
@@ -1078,9 +1327,12 @@ class BillingStore:
                 price_in = int(acct['input_price_per_1m_micro'])
                 price_out = int(acct['output_price_per_1m_micro'])
                 bal = int(acct['balance_microcredits'])
-                avail_micro = bal - reserved_micro
+                deficit = int(acct['unsettled_deficit_microcredits']) if 'unsettled_deficit_microcredits' in acct.keys() else 0
+                avail_micro = bal - reserved_micro - deficit
                 micro_reserve = 0
                 if price_in > 0 or price_out > 0:
+                    if deficit > 0:
+                        raise QuotaDeniedError('模型余额不足（存在待结算欠费），请充值续费。', status=402, code='insufficient_quota')
                     est_cost = self._compute_cost_micro(acct, estimated_prompt_tokens, reserve_output_tokens)
                     needed_min = max(est_cost, DEFAULT_MIN_RESERVE_MICRO)
                     if avail_micro < needed_min:
@@ -1093,9 +1345,18 @@ class BillingStore:
                        VALUES (?, ?, ?, ?, ?, ?)''',
                     (res_id, tid, micro_reserve, tok_reserve, now_s, exp_res_s),
                 )
+                conn.execute(
+                    '''INSERT INTO billing_request_receipts(
+                        reservation_id, tenant_id, instance_id,
+                        input_price_per_1m_micro, output_price_per_1m_micro,
+                        status, reserved_at, expires_at
+                    ) VALUES (?, ?, ?, ?, ?, 'reserved', ?, ?)''',
+                    (res_id, tid, str(acct['instance_id'] or ''), price_in, price_out, now_s, exp_res_s),
+                )
                 conn.execute('COMMIT')
                 return res_id, {
                     'tenant_id': tid,
+                    'instance_id': str(acct['instance_id'] or ''),
                     'reserved_microcredits': micro_reserve,
                     'reserved_tokens': tok_reserve,
                 }
@@ -1112,7 +1373,7 @@ class BillingStore:
         completion_tokens: int,
         status_code: int = 200,
     ) -> dict[str, Any]:
-        """Atomically release reservation, deduct exact integer cost & tokens, and append usage audit event."""
+        """Atomically settle exact integer cost & tokens once per reservation, even if TTL reaped the hold."""
         pt = max(0, int(prompt_tokens))
         ct = max(0, int(completion_tokens))
         tt = pt + ct
@@ -1120,46 +1381,127 @@ class BillingStore:
         with self._lock, closing(self._connect()) as conn:
             conn.execute('BEGIN IMMEDIATE')
             try:
+                receipt = conn.execute(
+                    'SELECT * FROM billing_request_receipts WHERE reservation_id=?', (reservation_id,)
+                ).fetchone()
                 res_row = conn.execute('SELECT * FROM billing_reservations WHERE id=?', (reservation_id,)).fetchone()
-                if res_row is None:
-                    conn.execute('COMMIT')
-                    return {'settled': False}
-                tid = res_row['tenant_id']
-                acct = conn.execute('SELECT * FROM billing_accounts WHERE tenant_id=?', (tid,)).fetchone()
                 conn.execute('DELETE FROM billing_reservations WHERE id=?', (reservation_id,))
-                if acct is None:
+
+                if receipt is not None and receipt['status'] == 'settled':
+                    # Idempotent duplicate settle call: never double-charge or double-record!
+                    existing_ev = conn.execute(
+                        'SELECT * FROM usage_events WHERE reservation_id=? OR id=?',
+                        (reservation_id, receipt['usage_event_id']),
+                    ).fetchone()
+                    acct_cur = conn.execute(
+                        'SELECT instance_id, balance_microcredits FROM billing_accounts WHERE tenant_id=?',
+                        (receipt['tenant_id'],),
+                    ).fetchone()
                     conn.execute('COMMIT')
-                    return {'settled': False}
-                cost_micro = self._compute_cost_micro(acct, pt, ct)
-                new_bal = max(0, int(acct['balance_microcredits']) - cost_micro)
+                    if acct_cur is None or acct_cur['instance_id'] != receipt['instance_id']:
+                        return {'settled': False, 'reason': 'instance_mismatch'}
+                    if existing_ev is None:
+                        return {'settled': False, 'reason': 'usage_event_missing'}
+                    return {
+                        'settled': True,
+                        'already_settled': True,
+                        'tenant_id': receipt['tenant_id'],
+                        'cost_microcredits': int(existing_ev['cost_microcredits']),
+                        'balance_microcredits': int(acct_cur['balance_microcredits']),
+                        'deficit_added_microcredits': 0,
+                        'total_tokens': int(existing_ev['total_tokens']),
+                    }
+
+                if receipt is not None:
+                    if receipt['status'] == 'released':
+                        conn.execute('COMMIT')
+                        return {'settled': False, 'reason': 'reservation_already_released'}
+                    tid = receipt['tenant_id']
+                    expected_iid = str(receipt['instance_id'] or '')
+                    price_in = int(receipt['input_price_per_1m_micro'])
+                    price_out = int(receipt['output_price_per_1m_micro'])
+                elif res_row is not None:
+                    tid = res_row['tenant_id']
+                    expected_iid = ''
+                    price_in = None
+                    price_out = None
+                else:
+                    conn.execute('COMMIT')
+                    return {'settled': False, 'reason': 'reservation_not_found'}
+
+                acct = conn.execute('SELECT * FROM billing_accounts WHERE tenant_id=?', (tid,)).fetchone()
+                if acct is None:
+                    if receipt is not None:
+                        conn.execute(
+                            "UPDATE billing_request_receipts SET status='released', settled_at=? WHERE reservation_id=?",
+                            (now_s, reservation_id),
+                        )
+                    conn.execute('COMMIT')
+                    return {'settled': False, 'reason': 'account_not_found'}
+
+                cur_iid = str(acct['instance_id'] or '')
+                if (expected_iid or cur_iid) and not hmac.compare_digest(expected_iid, cur_iid):
+                    # Late response from a retired/purged instance MUST NEVER bill a newly created tenant instance.
+                    if receipt is not None:
+                        conn.execute(
+                            "UPDATE billing_request_receipts SET status='released', settled_at=? WHERE reservation_id=?",
+                            (now_s, reservation_id),
+                        )
+                    conn.execute('COMMIT')
+                    return {'settled': False, 'reason': 'instance_mismatch'}
+
+                in_rate = int(acct['input_price_per_1m_micro']) if price_in is None else price_in
+                out_rate = int(acct['output_price_per_1m_micro']) if price_out is None else price_out
+                cost_micro = (
+                    (pt * in_rate + 999_999) // 1_000_000
+                    + (ct * out_rate + 999_999) // 1_000_000
+                )
+                cur_bal = int(acct['balance_microcredits'])
+                if cur_bal >= cost_micro:
+                    new_bal = cur_bal - cost_micro
+                    add_deficit = 0
+                else:
+                    new_bal = 0
+                    add_deficit = cost_micro - cur_bal
                 new_q = acct['token_quota_remaining']
                 if new_q is not None:
                     new_q = max(0, int(new_q) - tt)
                 conn.execute(
                     '''UPDATE billing_accounts
-                       SET balance_microcredits=?, token_quota_remaining=?,
+                       SET balance_microcredits=?,
+                           unsettled_deficit_microcredits=unsettled_deficit_microcredits + ?,
+                           token_quota_remaining=?,
                            spent_microcredits_total=spent_microcredits_total + ?,
                            input_tokens_total=input_tokens_total + ?,
                            output_tokens_total=output_tokens_total + ?,
                            request_count=request_count + 1,
                            updated_at=?
                        WHERE tenant_id=?''',
-                    (new_bal, new_q, cost_micro, pt, ct, now_s, tid),
+                    (new_bal, add_deficit, new_q, cost_micro, pt, ct, now_s, tid),
                 )
+                event_id = secrets.token_hex(12)
                 conn.execute(
                     '''INSERT INTO usage_events(
                         id, tenant_id, model, prompt_tokens, completion_tokens, total_tokens,
-                        cost_microcredits, status_code, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-                    (secrets.token_hex(12), tid, str(model)[:160], pt, ct, tt, cost_micro, int(status_code), now_s),
+                        cost_microcredits, status_code, created_at, reservation_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                    (event_id, tid, str(model)[:160], pt, ct, tt, cost_micro, int(status_code), now_s, reservation_id),
                 )
+                if receipt is not None:
+                    conn.execute(
+                        "UPDATE billing_request_receipts SET status='settled', settled_at=?, usage_event_id=? WHERE reservation_id=?",
+                        (now_s, event_id, reservation_id),
+                    )
                 conn.execute('COMMIT')
                 return {
                     'settled': True,
+                    'already_settled': False,
                     'tenant_id': tid,
                     'cost_microcredits': cost_micro,
                     'balance_microcredits': new_bal,
+                    'deficit_added_microcredits': add_deficit,
                     'total_tokens': tt,
+                    'usage_event_id': event_id,
                 }
             except BaseException:
                 conn.execute('ROLLBACK')
@@ -1167,17 +1509,23 @@ class BillingStore:
 
     def release_reservation(self, reservation_id: str) -> None:
         """Release reservation with ZERO charge when upstream fails or times out."""
+        now_s = utc_now_iso(self.clock())
         with self._lock, closing(self._connect()) as conn:
             conn.execute('BEGIN IMMEDIATE')
             try:
                 conn.execute('DELETE FROM billing_reservations WHERE id=?', (reservation_id,))
+                conn.execute(
+                    "UPDATE billing_request_receipts SET status='released', settled_at=? "
+                    "WHERE reservation_id=? AND status='reserved'",
+                    (now_s, reservation_id),
+                )
                 conn.execute('COMMIT')
             except BaseException:
                 conn.execute('ROLLBACK')
                 raise
 
     def check_account_access(self, bearer_key: str, *, require_active: bool = True) -> dict[str, Any]:
-        """Authenticate virtual key and verify account status/expiry/quota/balance without reserving budget."""
+        """Authenticate virtual key and verify account status/expiry/quota/balance including active reservations."""
         if not isinstance(bearer_key, str) or len(bearer_key) < 32 or not bearer_key.isascii():
             raise QuotaDeniedError('无效的计费访问密钥', status=401, code='invalid_api_key')
         key_hash = sha256_text(bearer_key)
@@ -1186,14 +1534,19 @@ class BillingStore:
         day_start = now_dt.strftime('%Y-%m-%dT00:00:00+00:00')
         month_start = now_dt.strftime('%Y-%m-01T00:00:00+00:00')
         with self._lock, closing(self._connect()) as conn:
+            # The portal or another gateway can settle a hold between these reads.
+            conn.execute('BEGIN')
             acct = conn.execute('SELECT * FROM billing_accounts WHERE virtual_key_hash=?', (key_hash,)).fetchone()
             if acct is None or not hmac.compare_digest(acct['virtual_key_hash'], key_hash):
                 raise QuotaDeniedError('计费虚拟密钥无效或已被吊销', status=401, code='invalid_api_key')
             tid = acct['tenant_id']
-            res_m = int(conn.execute(
-                'SELECT COALESCE(SUM(reserved_microcredits), 0) FROM billing_reservations WHERE tenant_id=? AND expires_at > ?',
+            res_row = conn.execute(
+                'SELECT COALESCE(SUM(reserved_microcredits), 0), COALESCE(SUM(reserved_tokens), 0) '
+                'FROM billing_reservations WHERE tenant_id=? AND expires_at > ?',
                 (tid, now_s),
-            ).fetchone()[0])
+            ).fetchone()
+            res_m = int(res_row[0])
+            res_tok = int(res_row[1])
             today_tok = int(conn.execute(
                 'SELECT COALESCE(SUM(total_tokens), 0) FROM usage_events WHERE tenant_id=? AND created_at >= ?',
                 (tid, day_start),
@@ -1203,6 +1556,7 @@ class BillingStore:
                 (tid, month_start),
             ).fetchone()[0])
 
+        deficit = int(acct['unsettled_deficit_microcredits']) if 'unsettled_deficit_microcredits' in acct.keys() else 0
         deny_code = ''
         deny_msg = ''
         if acct['status'] != 'active':
@@ -1211,12 +1565,12 @@ class BillingStore:
             exp_dt = parse_utc_iso(acct['expires_at'])
             if now_dt >= exp_dt:
                 deny_code, deny_msg = 'subscription_expired', '账号套餐已到期，请联系管理员续费。'
-        if not deny_code and acct['daily_token_limit'] is not None and today_tok >= int(acct['daily_token_limit']):
+        if not deny_code and acct['daily_token_limit'] is not None and (today_tok + res_tok) >= int(acct['daily_token_limit']):
             deny_code, deny_msg = 'daily_limit_reached', '今日可用额度已达上限，请明天再试或联系管理员调整限额。'
-        if not deny_code and acct['token_quota_remaining'] is not None and int(acct['token_quota_remaining']) <= 0:
+        if not deny_code and acct['token_quota_remaining'] is not None and (int(acct['token_quota_remaining']) - res_tok) <= 0:
             deny_code, deny_msg = 'insufficient_quota', '可用 Token 额度已用完，请联系管理员充值续费。'
         if not deny_code and (int(acct['input_price_per_1m_micro']) > 0 or int(acct['output_price_per_1m_micro']) > 0):
-            if int(acct['balance_microcredits']) - res_m < DEFAULT_MIN_RESERVE_MICRO:
+            if deficit > 0 or int(acct['balance_microcredits']) - res_m - deficit < DEFAULT_MIN_RESERVE_MICRO:
                 deny_code, deny_msg = 'insufficient_quota', '模型余额不足，请联系管理员充值续费。'
 
         if deny_code and require_active:
@@ -1225,14 +1579,17 @@ class BillingStore:
         formatted = self._format_account(acct, active_reserved_micro=res_m, today_tokens=today_tok, month_tokens=month_tok)
         return {
             'ok': True,
+            'tenant_id': tid,
             'allowed': not bool(deny_code),
             'status': formatted['status'],
             'currency': formatted['currency'],
             'balance': formatted['balance'],
             'available_balance': formatted['available_balance'],
+            'unsettled_deficit': formatted['unsettled_deficit'],
             'token_quota_remaining': formatted['token_quota_remaining'],
             'daily_token_limit': formatted['daily_token_limit'],
             'today_tokens': formatted['today_tokens'],
+            'reserved_tokens': res_tok,
             'month_tokens': formatted['month_tokens'],
             'expires_at': formatted['expires_at'],
             'spent_total': formatted['spent_total'],
@@ -1248,6 +1605,7 @@ class BillingStore:
         day_start = now_dt.strftime('%Y-%m-%dT00:00:00+00:00')
         month_start = now_dt.strftime('%Y-%m-01T00:00:00+00:00')
         with self._lock, closing(self._connect()) as conn:
+            conn.execute('BEGIN')
             if tenant_id is not None:
                 tid = validate_tenant_id(tenant_id)
                 rows = conn.execute('SELECT * FROM billing_accounts WHERE tenant_id=?', (tid,)).fetchall()
@@ -1331,19 +1689,58 @@ class BillingGatewayApp:
         self,
         billing_dir: Path,
         *,
+        upstream_dir: Path | None = None,
         allow_loopback_upstream: bool = False,
         upstream_timeout: float = DEFAULT_UPSTREAM_TIMEOUT,
+        upstream_total_deadline: float = DEFAULT_UPSTREAM_TOTAL_DEADLINE,
+        reserve_ttl_seconds: int = DEFAULT_RESERVE_TTL_SECONDS,
+        max_inflight_per_tenant: int = DEFAULT_MAX_INFLIGHT_PER_TENANT,
         clock=utc_now,
         upstream_transport=None,
     ):
         self.billing_dir = Path(billing_dir).expanduser().resolve()
+        self.upstream_dir = resolve_upstream_dir(self.billing_dir, upstream_dir)
         self.allow_loopback_upstream = bool(allow_loopback_upstream)
         self.upstream_timeout = float(upstream_timeout)
+        self.reserve_ttl_seconds = max(15, int(reserve_ttl_seconds))
+        self.upstream_total_deadline = min(
+            max(1.0, float(upstream_total_deadline)),
+            max(5.0, float(self.reserve_ttl_seconds) - 5.0),
+        )
         self.store = BillingStore(self.billing_dir, clock=clock)
-        self.upstream = load_upstream_config(self.billing_dir, allow_loopback_http=self.allow_loopback_upstream)
+        self.upstream = load_upstream_config(
+            self.billing_dir,
+            upstream_dir=self.upstream_dir,
+            allow_loopback_http=self.allow_loopback_upstream,
+        )
         self.upstream_transport = upstream_transport
+        self._tenant_limiter = KeyedConcurrencyLimiter(
+            max_per_key=max(1, int(max_inflight_per_tenant)),
+            max_global=DEFAULT_MAX_GATEWAY_CONNECTIONS,
+        )
 
-    def _call_upstream(self, payload: dict[str, Any]) -> tuple[int, bytes]:
+    def readiness_check(self) -> tuple[bool, dict[str, Any]]:
+        """Verify billing SQLite ledger & upstream config without calling upstream LLM."""
+        try:
+            with self.store._lock, closing(self.store._connect()) as conn:
+                conn.execute('SELECT 1 FROM billing_accounts LIMIT 1').fetchone()
+            if not self.upstream.get('model') or not self.upstream.get('base_url'):
+                raise BillingError('upstream_incomplete')
+            return True, {
+                'ok': True,
+                'service': 'billing-gateway',
+                'upstream_configured': True,
+                'model': self.upstream['model'],
+            }
+        except Exception as exc:
+            return False, {
+                'ok': False,
+                'service': 'billing-gateway',
+                'upstream_configured': bool(self.upstream.get('model')),
+                'error': str(exc)[:120],
+            }
+
+    def _call_upstream(self, payload: dict[str, Any], *, total_deadline: float | None = None) -> tuple[int, bytes]:
         up = self.upstream
         url = up['base_url'] if up['base_url'].endswith('/chat/completions') else up['base_url'] + '/chat/completions'
         forward_body = {key: payload[key] for key in ('messages', 'max_tokens', 'temperature', 'response_format') if key in payload}
@@ -1355,19 +1752,27 @@ class BillingGatewayApp:
             'Content-Type': 'application/json',
             'Authorization': 'Bearer ' + up['api_key'],
         }
+        deadline = total_deadline if total_deadline is not None else (time.monotonic() + self.upstream_total_deadline)
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError('上游请求总耗时超出截止时间')
+        eff_timeout = min(self.upstream_timeout, rem)
         if self.upstream_transport is not None:
-            return self.upstream_transport(url, raw_payload, headers, self.upstream_timeout)
+            return self.upstream_transport(url, raw_payload, headers, eff_timeout)
         target = resolve_and_validate_target(
             url,
             allow_loopback_http=self.allow_loopback_upstream,
             label='计费网关上游模型地址',
         )
+        if deadline - time.monotonic() <= 0:
+            raise TimeoutError('上游请求总耗时超出截止时间')
         status, _, body = pinned_request(
             target,
             'POST',
             body=raw_payload,
             headers=headers,
-            timeout=self.upstream_timeout,
+            timeout=eff_timeout,
+            total_deadline=deadline,
             max_response_bytes=MAX_UPSTREAM_RESPONSE_BYTES,
             read_body_for_status=200,
         )
@@ -1393,35 +1798,62 @@ class BillingGatewayApp:
         except UnicodeEncodeError:
             return 400, {'error': {'code': 'invalid_request', 'message': '消息不是有效 UTF-8 文本'}}
         payload = {**payload, 'max_tokens': limit}
-        res_id, _ = self.store.reserve_for_request(bearer_key, estimated_prompt_tokens=est_prompt, reserve_output_tokens=limit)
+        res_id, res_meta = self.store.reserve_for_request(
+            bearer_key,
+            estimated_prompt_tokens=est_prompt,
+            reserve_output_tokens=limit,
+            reserve_ttl_s=self.reserve_ttl_seconds,
+        )
+        tid = str(res_meta.get('tenant_id') or '')
+        ok_slot, reason = self._tenant_limiter.try_acquire(tid)
+        if not ok_slot:
+            self.store.release_reservation(res_id)
+            if reason == 'per_key':
+                return 429, {'error': {'code': 'tenant_concurrency_limit', 'type': 'rate_limit_error', 'message': '当前账号并发模型请求过多，请稍后再试。'}}
+            return 503, {'error': {'code': 'service_overloaded', 'type': 'server_error', 'message': '计费网关当前并发较高，请稍后再试。'}}
+        wall_deadline = time.monotonic() + self.upstream_total_deadline
         try:
-            status, raw_body = self._call_upstream(payload)
-        except (OutboundNetworkError, OSError, TimeoutError, ValueError) as exc:
-            self.store.release_reservation(res_id)
-            return 502, {'error': {'code': 'upstream_error', 'type': 'server_error', 'message': f'上游模型服务暂不可用：{exc}'}}
-        except BaseException:
-            self.store.release_reservation(res_id)
-            raise
+            try:
+                status, raw_body = self._call_upstream(payload, total_deadline=wall_deadline)
+            except (http.client.HTTPException, OSError, OverflowError, ValueError):
+                self.store.release_reservation(res_id)
+                return 502, {'error': {'code': 'upstream_error', 'type': 'server_error', 'message': '上游模型服务暂不可用，请稍后重试。'}}
+            except BaseException:
+                self.store.release_reservation(res_id)
+                raise
 
-        if status != 200:
-            self.store.release_reservation(res_id)
-            if status in (401, 403):
-                return 502, {'error': {'code': 'upstream_auth_error', 'type': 'server_error', 'message': '上游主账号鉴权失败，请联系管理员检查配置。'}}
-            if status == 429:
-                return 429, {'error': {'code': 'upstream_rate_limit', 'type': 'rate_limit_error', 'message': '上游模型服务繁忙，请稍后再试。'}}
-            return 502, {'error': {'code': 'upstream_error', 'type': 'server_error', 'message': f'上游模型返回异常状态（HTTP {status}）。'}}
+            if status != 200:
+                self.store.release_reservation(res_id)
+                if status in (401, 403):
+                    return 502, {'error': {'code': 'upstream_auth_error', 'type': 'server_error', 'message': '上游主账号鉴权失败，请联系管理员检查配置。'}}
+                if status == 429:
+                    return 429, {'error': {'code': 'upstream_rate_limit', 'type': 'rate_limit_error', 'message': '上游模型服务繁忙，请稍后再试。'}}
+                return 502, {'error': {'code': 'upstream_error', 'type': 'server_error', 'message': f'上游模型返回异常状态（HTTP {status}）。'}}
 
-        try:
-            resp_doc = json.loads(raw_body.decode('utf-8'))
-            if not isinstance(resp_doc, dict) or not isinstance(resp_doc.get('choices'), list):
-                raise ValueError('bad upstream json')
-        except (UnicodeDecodeError, ValueError):
-            self.store.release_reservation(res_id)
-            return 502, {'error': {'code': 'upstream_bad_response', 'type': 'server_error', 'message': '上游模型返回格式无效。'}}
+            try:
+                resp_doc = json.loads(raw_body.decode('utf-8'))
+                choices = resp_doc.get('choices') if isinstance(resp_doc, dict) else None
+                if (not isinstance(choices, list) or not choices or not isinstance(choices[0], dict)
+                        or not isinstance(choices[0].get('message'), dict)
+                        or not isinstance(choices[0]['message'].get('content'), str)):
+                    raise ValueError('bad upstream completion')
+                # Check the actual wire encoding before charging. JSON decoding
+                # alone accepts lone surrogates and non-finite numbers.
+                json.dumps(resp_doc, ensure_ascii=False, allow_nan=False).encode('utf-8')
+                pt, ct = _extract_usage_tokens(resp_doc, fallback_prompt_tokens=est_prompt)
+                settled = self.store.settle_reservation(
+                    res_id, model=self.upstream['model'], prompt_tokens=pt, completion_tokens=ct, status_code=200,
+                )
+            except (ValueError, RecursionError, OverflowError):
+                # Unrepresentable usage counts roll back the SQLite settlement.
+                self.store.release_reservation(res_id)
+                return 502, {'error': {'code': 'upstream_bad_response', 'type': 'server_error', 'message': '上游模型返回格式无效。'}}
 
-        pt, ct = _extract_usage_tokens(resp_doc, fallback_prompt_tokens=est_prompt)
-        self.store.settle_reservation(res_id, model=self.upstream['model'], prompt_tokens=pt, completion_tokens=ct, status_code=200)
-        return 200, resp_doc
+            if not settled.get('settled'):
+                return 500, {'error': {'code': 'settlement_failed', 'type': 'server_error', 'message': '计费结算失败，已拒绝放行未记账响应。'}}
+            return 200, resp_doc
+        finally:
+            self._tenant_limiter.release(tid)
 
 
 class _BillingHandler(BaseHTTPRequestHandler):
@@ -1472,12 +1904,8 @@ class _BillingHandler(BaseHTTPRequestHandler):
         app: BillingGatewayApp = self.server.app  # type: ignore[attr-defined]
         path = urlsplit(self.path).path
         if path == '/health':
-            self._send_json(200, {
-                'ok': True,
-                'service': 'billing-gateway',
-                'upstream_configured': True,
-                'model': app.upstream['model'],
-            }, ignore_disconnect=True)
+            ok, payload = app.readiness_check()
+            self._send_json(200 if ok else 503, payload, ignore_disconnect=True)
             return
         if path == '/v1/models':
             tok = self._bearer_token()
@@ -1531,7 +1959,7 @@ class _BillingHandler(BaseHTTPRequestHandler):
             return
         try:
             payload = json.loads(raw.decode('utf-8'))
-        except (UnicodeDecodeError, ValueError):
+        except (ValueError, RecursionError):
             self._send_json(400, {'error': {'code': 'invalid_json', 'message': 'JSON 格式无效'}})
             return
         try:
@@ -1545,27 +1973,39 @@ class _BillingHandler(BaseHTTPRequestHandler):
         self._send_json(status, body)
 
 
-class BillingGatewayServer(ThreadingHTTPServer):
-    allow_reuse_address = True
-    daemon_threads = True
-
-    def __init__(self, address: tuple[str, int], app: BillingGatewayApp):
+class BillingGatewayServer(BoundedThreadingHTTPServer):
+    def __init__(
+        self,
+        address: tuple[str, int],
+        app: BillingGatewayApp,
+        *,
+        max_connections: int = DEFAULT_MAX_GATEWAY_CONNECTIONS,
+    ):
         self.app = app
-        super().__init__(address, _BillingHandler)
+        super().__init__(address, _BillingHandler, max_connections=max_connections)
 
 
 def main(argv: list[str] | None = None) -> int:
     os.umask(0o077)
     parser = argparse.ArgumentParser(description='个人助手多租户计费与限额网关')
-    parser.add_argument('--billing-dir', type=Path, required=True, help='计费网关私有状态目录（存放 upstream.json 与 billing.sqlite3）')
+    parser.add_argument('--billing-dir', type=Path, required=True, help='计费网关账本目录（存放 billing.sqlite3 与支付配置）')
+    parser.add_argument('--upstream-dir', type=Path, default=None, help='独立上游主模型密钥目录（默认与 --billing-dir 相同）')
     sub = parser.add_subparsers(dest='command', required=True)
 
     p_srv = sub.add_parser('serve', help='启动内部计费限额网关 HTTP 服务（可选并行启动 8791 支付门户）')
     p_srv.add_argument('--host', default='0.0.0.0')
     p_srv.add_argument('--port', type=int, default=8790)
+    p_srv.add_argument('--max-connections', type=int, default=DEFAULT_MAX_GATEWAY_CONNECTIONS)
     p_srv.add_argument('--pay-host', default='0.0.0.0')
     p_srv.add_argument('--pay-port', type=int, default=0, help='公网支付入口端口（0 表示关闭，启用时通常为 8791）')
     p_srv.add_argument('--pay-trusted-cidr', action='append', default=[], help='允许访问支付端口并传递 X-PA-Client-IP 的受信任网关网段')
+
+    p_psrv = sub.add_parser('serve-pay-portal', help='仅启动独立公网支付门户服务（绝不读取 upstream.json）')
+    p_psrv.add_argument('--host', default='0.0.0.0')
+    p_psrv.add_argument('--port', type=int, default=8791)
+    p_psrv.add_argument('--max-connections', type=int, default=20)
+    p_psrv.add_argument('--trusted-cidr', action='append', default=[], help='允许访问支付端口并传递 X-PA-Client-IP 的受信任网关网段')
+    p_psrv.add_argument('--expected-payment-mode', default='', help='可选：校验支付模式与宿主注册表一致')
 
     p_init = sub.add_parser('init-upstream', help='写入或更新上游主模型配置（API Key 仅从 stdin 读取）')
     p_init.add_argument('--base-url', required=True)
@@ -1631,6 +2071,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pi.add_argument('--seller-id', default='')
     p_pi.add_argument('--manual-payee-name', default='')
     p_pi.add_argument('--manual-notice', default='')
+    p_pi.add_argument('--wap-enabled', action='store_true', help='仅官方支付宝模式有效：启用手机网站支付（alipay.trade.wap.pay）')
 
     p_psp = sub.add_parser('pay-set-plan', help='创建或更新自助购买/续费套餐')
     p_psp.add_argument('plan_id')
@@ -1659,6 +2100,12 @@ def main(argv: list[str] | None = None) -> int:
     p_pa.add_argument('--receipt-ref', required=True, help='唯一银行/支付宝实收流水号')
     p_pa.add_argument('--amount-cny', required=True, help='实收金额（十进制字符串，如 19.90）')
     p_pa.add_argument('--note', default='')
+
+    p_pfl = sub.add_parser('pay-fulfill-late', help='对已收款迟付或超时个人码订单重验容量并显式补开通')
+    p_pfl.add_argument('order_id')
+    p_pfl.add_argument('--receipt-ref', default='', help='已过期个人码订单必填；paid_late_review 可省略或校验一致')
+    p_pfl.add_argument('--amount-cny', default='', help='实收金额（已过期个人码订单必填，十进制字符串）')
+    p_pfl.add_argument('--note', default='')
 
     p_pc = sub.add_parser('pay-cancel', help='取消待支付订单并释放容量预留')
     p_pc.add_argument('order_id')
@@ -1768,8 +2215,8 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.command == 'serve':
-        app = BillingGatewayApp(args.billing_dir)
-        srv = BillingGatewayServer((args.host, args.port), app)
+        app = BillingGatewayApp(args.billing_dir, upstream_dir=args.upstream_dir)
+        srv = BillingGatewayServer((args.host, args.port), app, max_connections=int(args.max_connections))
         pay_srv = None
         pay_thread = None
         if args.pay_port and int(args.pay_port) > 0:
@@ -1802,10 +2249,34 @@ def main(argv: list[str] | None = None) -> int:
                 pay_srv.server_close()
         return 0
 
+    if args.command == 'serve-pay-portal':
+        from server.pay_http import PayPortalApp, PayPortalServer
+        from server.payment_store import PaymentStore
+
+        store = BillingStore(args.billing_dir)
+        pstore = PaymentStore(store)
+        trusted = tuple(args.trusted_cidr or ())
+        papp = PayPortalApp(
+            pstore,
+            trusted_proxy_cidrs=trusted,
+            enforce_trusted_peer=bool(trusted),
+            expected_payment_mode=str(args.expected_payment_mode or '').strip(),
+        )
+        pay_srv = PayPortalServer((args.host, int(args.port)), papp, max_connections=int(args.max_connections))
+        print('多租户公网支付门户已启动。', flush=True)
+        try:
+            pay_srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            pay_srv.server_close()
+        return 0
+
     if args.command == 'init-upstream':
         api_key = sys.stdin.read(4097).strip()
         res = save_upstream_config(
             args.billing_dir,
+            upstream_dir=args.upstream_dir,
             base_url=args.base_url,
             model=args.model,
             api_key=api_key,
@@ -1821,7 +2292,7 @@ def main(argv: list[str] | None = None) -> int:
     store = BillingStore(args.billing_dir)
     if args.command == 'upsert-account':
         vkey = '' if args.keep_existing_key else sys.stdin.read(4097).strip()
-        up = load_upstream_config(args.billing_dir)
+        up = load_upstream_config(args.billing_dir, upstream_dir=args.upstream_dir)
         in_p = amount_to_microcredits(args.input_price) if args.input_price is not None else up['default_input_price_per_1m_micro']
         out_p = amount_to_microcredits(args.output_price) if args.output_price is not None else up['default_output_price_per_1m_micro']
         init_micro = int(args.amount_microcredits) if args.amount_microcredits is not None else amount_to_microcredits(args.amount)
@@ -1867,8 +2338,9 @@ def main(argv: list[str] | None = None) -> int:
         with closing(store._connect()) as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
             conn.execute(
-                "UPDATE payment_orders SET activation_ciphertext_b64='', activation_nonce_b64='', updated_at=? "
-                "WHERE target_tenant_id=? AND activation_claimed_at='' AND activation_ciphertext_b64!=''",
+                "UPDATE payment_orders SET activation_ciphertext_b64='', activation_nonce_b64='', "
+                "wechat_bind_ciphertext_b64='', wechat_bind_nonce_b64='', updated_at=? "
+                "WHERE target_tenant_id=? AND (activation_ciphertext_b64!='' OR wechat_bind_ciphertext_b64!='')",
                 (now_s, tid),
             )
             conn.execute(
@@ -1888,6 +2360,12 @@ def main(argv: list[str] | None = None) -> int:
                 "WHERE tenant_id=?", (now_s, tid),
             )
             if args.command == 'purge-account':
+                conn.execute('DELETE FROM billing_reservations WHERE tenant_id=?', (tid,))
+                conn.execute(
+                    "UPDATE billing_request_receipts SET status='released', settled_at=? "
+                    "WHERE tenant_id=? AND status='reserved'",
+                    (now_s, tid),
+                )
                 conn.execute('DELETE FROM billing_accounts WHERE tenant_id=?', (tid,))
             elif args.command == 'retire-account':
                 conn.execute("UPDATE billing_accounts SET status='frozen', virtual_key_hash=? WHERE tenant_id=?",
@@ -1929,6 +2407,7 @@ def main(argv: list[str] | None = None) -> int:
                 manual_qr_png_b64=str(sec.get('manual_qr_png_b64') or ''),
                 manual_payee_name=args.manual_payee_name,
                 manual_notice=args.manual_notice,
+                wap_enabled=bool(args.wap_enabled),
             )
             ensure_claim_seal_key(args.billing_dir)
             plans = ensure_default_plans(args.billing_dir)
@@ -1962,6 +2441,14 @@ def main(argv: list[str] | None = None) -> int:
                 args.order_id,
                 receipt_ref=args.receipt_ref,
                 amount_cents=parse_cny_to_cents(args.amount_cny),
+                operator_note=args.note,
+            )
+        elif args.command == 'pay-fulfill-late':
+            amt_c = parse_cny_to_cents(args.amount_cny) if str(args.amount_cny or '').strip() else None
+            res = pstore.fulfill_late_order(
+                args.order_id,
+                receipt_ref=args.receipt_ref,
+                amount_cents=amt_c,
                 operator_note=args.note,
             )
         elif args.command == 'pay-cancel':
@@ -2010,7 +2497,19 @@ def main(argv: list[str] | None = None) -> int:
                 lease_seconds=args.lease_seconds,
             )
         elif args.command == 'pay-complete-provision':
-            mcp_tok = sys.stdin.read(4097).strip()
+            raw_in = sys.stdin.read(8193).strip()
+            wb_tok = ''
+            legacy_mcp = None
+            if raw_in.startswith('{'):
+                doc = json.loads(raw_in)
+                if not isinstance(doc, dict):
+                    raise BillingError('pay-complete-provision stdin JSON 必须为对象')
+                mcp_tok = str(doc.get('mcp_token') or '').strip()
+                wb_tok = str(doc.get('wechat_bind_token') or '').strip()
+                if 'legacy_mcp_bind_allowed' in doc:
+                    legacy_mcp = bool(doc['legacy_mcp_bind_allowed'])
+            else:
+                mcp_tok = raw_in
             res = pstore.complete_provision(
                 args.order_id,
                 worker_id=args.worker_id,
@@ -2019,6 +2518,8 @@ def main(argv: list[str] | None = None) -> int:
                 instance_id=args.instance_id,
                 mcp_url=args.mcp_url,
                 mcp_token=mcp_tok,
+                wechat_bind_token=wb_tok,
+                legacy_mcp_bind_allowed=legacy_mcp,
             )
         elif args.command == 'pay-fail-provision':
             res = pstore.fail_provision(

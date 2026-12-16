@@ -26,7 +26,7 @@ import stat
 import sys
 import tempfile
 from typing import Any, Callable
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from cryptography.exceptions import InvalidSignature
@@ -168,6 +168,24 @@ def _validate_rsa_public_key_pem(pem_text: str) -> rsa.RSAPublicKey:
     return key
 
 
+def is_official_alipay_qr_url(payload: str) -> bool:
+    """Return True ONLY for canonical https://qr.alipay.com/... official Alipay QR URLs."""
+    if not isinstance(payload, str):
+        return False
+    cleaned = payload.strip()
+    if not cleaned or len(cleaned) > MAX_QR_PAYLOAD_UTF8_BYTES or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in cleaned):
+        return False
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == 'https'
+        and parsed.netloc.lower() == 'qr.alipay.com'
+        and bool(parsed.path and parsed.path != '/')
+    )
+
+
 def validate_qr_payload(payload: str, *, label: str = '二维码内容') -> str:
     if not isinstance(payload, str):
         raise AlipayError(f'{label}必须为字符串')
@@ -265,6 +283,10 @@ def validate_alipay_config_doc(doc: dict[str, Any]) -> dict[str, Any]:
         doc.get('manual_notice')
         or '使用支付宝扫码付款并在转账备注填写订单号，管理员确认到账后将自动开通或即时入账。'
     ).strip()[:300]
+    wap_enabled_raw = doc.get('wap_enabled', False)
+    if type(wap_enabled_raw) is not bool:
+        raise AlipayError('wap_enabled 必须为布尔值')
+    wap_enabled = bool(wap_enabled_raw and mode in ('alipay_prod', 'alipay_sandbox'))
     if any(ord(c) < 32 or ord(c) == 127 for c in manual_payee_name + manual_notice):
         raise AlipayError('收款提示文案不能包含控制字符')
 
@@ -298,6 +320,7 @@ def validate_alipay_config_doc(doc: dict[str, Any]) -> dict[str, Any]:
         'manual_qr_png_b64': manual_qr_png_b64,
         'manual_payee_name': manual_payee_name,
         'manual_notice': manual_notice,
+        'wap_enabled': wap_enabled,
         'updated_at': str(doc.get('updated_at') or ''),
     }
 
@@ -318,6 +341,7 @@ def sanitize_alipay_config(cfg: dict[str, Any]) -> dict[str, Any]:
         'has_manual_qr_png': bool(cfg.get('manual_qr_png_b64')),
         'manual_payee_name': cfg.get('manual_payee_name', ''),
         'manual_notice': cfg.get('manual_notice', ''),
+        'wap_enabled': bool(cfg.get('wap_enabled', False)),
         'updated_at': cfg.get('updated_at', ''),
     }
 
@@ -335,6 +359,7 @@ def save_alipay_config(
     manual_qr_png_b64: str = '',
     manual_payee_name: str = '',
     manual_notice: str = '',
+    wap_enabled: bool = False,
 ) -> dict[str, Any]:
     bdir = Path(billing_dir).expanduser().resolve()
     now_s = datetime.now(timezone.utc).isoformat(timespec='seconds')
@@ -350,6 +375,7 @@ def save_alipay_config(
         'manual_qr_png_b64': manual_qr_png_b64,
         'manual_payee_name': manual_payee_name,
         'manual_notice': manual_notice,
+        'wap_enabled': bool(wap_enabled),
         'updated_at': now_s,
     }
     validated = validate_alipay_config_doc(raw_doc)
@@ -365,6 +391,7 @@ def save_alipay_config(
         'manual_qr_png_b64': validated['manual_qr_png_b64'],
         'manual_payee_name': validated['manual_payee_name'],
         'manual_notice': validated['manual_notice'],
+        'wap_enabled': bool(validated['wap_enabled']),
         'updated_at': now_s,
     }
     _atomic_write_private(bdir / 'alipay.json', json.dumps(stored, ensure_ascii=False, indent=2) + '\n', mode=0o600)
@@ -669,6 +696,58 @@ class AlipayClient:
         return {
             'out_trade_no': out_trade_no,
             'qr_code': qr_code,
+        }
+
+    def build_wap_pay_params(
+        self,
+        *,
+        out_trade_no: str,
+        amount_cents: int,
+        subject: str,
+        expires_at: datetime | None = None,
+        timeout_express: str = '15m',
+    ) -> dict[str, Any]:
+        """Build RSA2-signed official Alipay mobile WAP pay (`alipay.trade.wap.pay`) form fields."""
+        if not self.cfg.get('wap_enabled'):
+            raise AlipayError('当前未启用官方支付宝手机网站支付（wap_enabled=false）')
+        if not ORDER_ID_RE.fullmatch(out_trade_no):
+            raise AlipayProtocolError(f'out_trade_no 格式无效：{out_trade_no!r}')
+        if type(amount_cents) is not int or amount_cents <= 0 or amount_cents > MAX_ORDER_CENTS:
+            raise AlipayProtocolError('下单金额必须为正整数分')
+        subj = str(subject or '').strip()[:120]
+        if not subj or any(ord(c) < 32 or ord(c) == 127 for c in subj):
+            raise AlipayProtocolError('商品标题无效')
+        gateway_url = ALIPAY_GATEWAY_ENDPOINTS[self.cfg['mode']]
+        now_cn = self.clock().astimezone(SHANGHAI_TZ)
+        return_url = f'https://{self.cfg["public_domain"]}/pay'
+        biz: dict[str, Any] = {
+            'out_trade_no': out_trade_no,
+            'total_amount': cents_to_cny_str(amount_cents),
+            'subject': subj,
+            'product_code': 'QUICK_WAP_WAY',
+            'timeout_express': timeout_express,
+        }
+        if expires_at is not None:
+            biz['time_expire'] = expires_at.astimezone(SHANGHAI_TZ).strftime('%Y-%m-%d %H:%M:%S')
+        params: dict[str, str] = {
+            'app_id': self.cfg['app_id'],
+            'method': 'alipay.trade.wap.pay',
+            'format': 'JSON',
+            'charset': 'utf-8',
+            'sign_type': 'RSA2',
+            'timestamp': now_cn.strftime('%Y-%m-%d %H:%M:%S'),
+            'version': '1.0',
+            'notify_url': self.cfg['notify_url'],
+            'return_url': return_url,
+            'biz_content': json.dumps(biz, ensure_ascii=False, separators=(',', ':')),
+        }
+        sign_content = build_sign_content(params, exclude_sign_type=False)
+        params['sign'] = rsa2_sign(sign_content, self.cfg['app_private_key_pem'])
+        return {
+            'gateway_url': gateway_url,
+            'out_trade_no': out_trade_no,
+            'return_url': return_url,
+            'params': params,
         }
 
     def query(self, out_trade_no: str) -> dict[str, Any]:

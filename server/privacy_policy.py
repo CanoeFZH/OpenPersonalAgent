@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import re
 
-DEFAULT_REVIEW_REPO = 'CanoeFZH/wechat-personal-agent'
+DEFAULT_REVIEW_REPO = 'example-org/open-personal-agent'
 FIXTURE_CATALOG_VERSION = 1
 
 OUTCOME_STATUSES = frozenset({
@@ -272,7 +272,6 @@ FIXTURE_CATALOG: dict[str, dict] = {
         'permitted_paths': (
             'server/proactive_policy.py',
             'server/proactive_engine.py',
-            'regression/test_pa150_proactive_capability.py',
         ),
         'synthetic_repro': (
             '构造离线合成主动场景：模拟低紧急度/延后研究话题与重复忽略话题，验证价值门槛、冷却与 L0/L1/L2 分层决策。'
@@ -291,7 +290,6 @@ FIXTURE_CATALOG: dict[str, dict] = {
         'permitted_paths': (
             'server/proactive_policy.py',
             'server/proactive_engine.py',
-            'regression/test_pa150_proactive_capability.py',
         ),
         'synthetic_repro': (
             '构造离线合成开环场景：主人在后续轮次明确取消或完成先前待办承诺，验证开环回收与草稿失效。'
@@ -310,7 +308,6 @@ FIXTURE_CATALOG: dict[str, dict] = {
         'permitted_paths': (
             'server/memory.py',
             'server/proactive_engine.py',
-            'regression/test_pa150_proactive_capability.py',
         ),
         'synthetic_repro': (
             '构造离线合成记忆场景：模拟含临时假设、问句、第三人称转述或显式不记指令的对话，检验记忆抽取边界。'
@@ -329,7 +326,6 @@ FIXTURE_CATALOG: dict[str, dict] = {
         'permitted_paths': (
             'server/watch_radar.py',
             'server/watch_commands.py',
-            'regression/test_pa150_proactive_capability.py',
         ),
         'synthetic_repro': (
             '构造离线合成盯盘场景：模拟静音话题与低实质性常规补丁更新，检验去重、静音尊重与 L0 归档行为。'
@@ -346,7 +342,7 @@ FIXTURE_CATALOG: dict[str, dict] = {
         'severity': 'high',
         'fixture_id': 'fx-protected-infra-v1',
         'title': '受保护安全/部署/计费基础设施异常（需人工排查）',
-        'permitted_paths': ('ops/pa_deploy_release.py', 'server/http_server.py'),
+        'permitted_paths': ('ops/feature_guard.py', 'server/http_server.py'),
         'synthetic_repro': '受保护基础设施路径不可由自动迭代修改，需人工排查。',
         'expected_assertion': '仅在评审列表中对主人可见，不自动创建迭代任务。',
         'commit_title': 'protected infrastructure finding',
@@ -689,7 +685,7 @@ def render_auto_feature_request(review_id: str, issue_code: str) -> tuple[str, d
         raise PermissionError(err)
     spec = FIXTURE_CATALOG[issue_code]
     text = (
-        f"[CaseReview {rid} | {spec['issue_code']} | {spec['fixture_id']}] {spec['title']}\n"
+        f"[QualityReview {rid} | {spec['issue_code']} | {spec['fixture_id']}] {spec['title']}\n"
         f"组件：{spec['component']}（严重度：{spec['severity']}）\n"
         f"允许修改范围：{', '.join(paths)}\n"
         f"合成复现目标：{spec['synthetic_repro']}\n"
@@ -721,7 +717,7 @@ def render_auto_pr_metadata(
     changed_files=(),
     proactive_metrics: dict | None = None,
 ) -> dict:
-    """Render trusted server-owned commit/PR/notification templates for origin='case_review' jobs.
+    """Render trusted server-owned commit/PR/notification templates for automated quality jobs.
 
     Never interpolates coding-agent free-form prose or user text into commits/PRs/notifications.
     """
@@ -732,7 +728,7 @@ def render_auto_pr_metadata(
     rid = str(review_id or '').strip().upper()
     commit_title = f"fix({jid.lower()}): {spec['commit_title']}"
     commit_body = (
-        f"Auto-triggered by host Case Review ({rid} / {jid})\n\n"
+        f"Auto-triggered by host quality review ({rid} / {jid})\n\n"
         f"Issue code: {spec['issue_code']}\n"
         f"Fixture: {spec['fixture_id']} (catalog v{FIXTURE_CATALOG_VERSION})\n"
         f"Component: {spec['component']}\n"
@@ -755,7 +751,7 @@ def render_auto_pr_metadata(
             f"- 安全告警：`{int(proactive_metrics.get('safety_findings') or 0)}`\n"
         )
     pr_body = (
-        f"## 自动 Case Review 迭代任务 {jid}（来源：{rid}）\n\n"
+        f"## 自动质量复盘迭代任务 {jid}（来源：{rid}）\n\n"
         f"- **问题分类**：`{spec['issue_code']}`（`{spec['component']}` / `{spec['severity']}`）\n"
         f"- **合成基准**：`{spec['fixture_id']}`（目录 v{FIXTURE_CATALOG_VERSION}）\n"
         f"- **优化目标**：{spec['title']}\n"

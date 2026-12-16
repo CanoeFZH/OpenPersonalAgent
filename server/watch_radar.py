@@ -239,7 +239,8 @@ class WatchRadarEngine:
     """Generalized Watch Radar orchestrator sharing ProactiveEngine's single run lease and L2 quota."""
 
     def __init__(self, store, *, proactive_engine=None, web=None, harnesses=None, gemini_api=None,
-                 now=None, metrics=None, editor=None, route_resolver=None, agent=None):
+                 now=None, metrics=None, editor=None, route_resolver=None, agent=None,
+                 billing_access_checker=None):
         self.store = store
         self.proactive = proactive_engine
         self.agent = agent if agent is not None else getattr(proactive_engine, 'agent', None)
@@ -250,6 +251,7 @@ class WatchRadarEngine:
         self.metrics = metrics
         self._editor = editor
         self.route_resolver = route_resolver
+        self.billing_access_checker = billing_access_checker
         self._local_lock = threading.Lock()
         self._wake_event = threading.Event()
         self._queue_lock = threading.Lock()
@@ -699,6 +701,11 @@ class WatchRadarEngine:
         now_dt = self._current_time()
         now_iso = _utc_iso(now_dt)
         is_bootstrap = (mode == 'bootstrap')
+        if self.billing_access_checker is not None:
+            try:
+                self.billing_access_checker()
+            except Exception:
+                return {'ok': True, 'ran': False, 'reason': 'billing_blocked', 'sources': [], 'events': [], 'actions': []}
         cfg = self.store.proactive_config()
         if not is_bootstrap and cfg['level'] == 'off':
             return {'ok': True, 'ran': False, 'reason': 'level_off', 'sources': [], 'events': [], 'actions': []}

@@ -386,15 +386,19 @@ class TenantWeChatBridgeIntegration(unittest.TestCase):
             offline_bootstrap=True,
         )
         self.rt_dir = tenants.tenant_runtime_dir(troot, 'friend')
+        self.cfg_dir = tenants.tenant_config_dir(troot, 'friend')
         self.w_dir = tenants.tenant_wechat_dir(troot, 'friend')
         self.w_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.w_dir, 0o700)
         self.bridge_token = 'bridge-tenant-tok-' + 'b' * 32
-        (self.rt_dir / 'bridge.token').write_text(self.bridge_token + '\n', encoding='utf-8')
-        os.chmod(self.rt_dir / 'bridge.token', 0o600)
-        self.mcp_token = (self.rt_dir / 'mcp.token').read_text(encoding='utf-8').strip()
+        (self.cfg_dir / 'bridge.token').write_text(self.bridge_token + '\n', encoding='utf-8')
+        os.chmod(self.cfg_dir / 'bridge.token', 0o600)
+        self.mcp_token = (self.cfg_dir / 'mcp.token').read_text(encoding='utf-8').strip()
 
-        self.app = Application(self.rt_dir, demo=True, tenant_id='friend', tenant_mode=True, tenant_wechat_enabled=True)
+        self.app = Application(
+            self.rt_dir, config_dir=self.cfg_dir, demo=True,
+            tenant_id='friend', tenant_mode=True, tenant_wechat_enabled=True,
+        )
         self.server = Server(('127.0.0.1', 0), self.app)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()

@@ -256,8 +256,17 @@ class HelpHTTPTests(unittest.TestCase):
         inactive = ModelError('当前账号暂停', kind='billing_exhausted', http_status=402)
         with patch.object(app.agent, 'managed_billing', True), patch.object(
                 app, 'query_managed_billing_account', side_effect=inactive) as check:
-            self.assertEqual(self.request(app, '/api/messages', token, wx('frozen'))['reply'], str(inactive))
+            # Read-only /help remains available to verified bound owner even when billing is paused, with ZERO DB writes.
+            frozen_help = self.request(app, '/api/messages', token, wx('frozen'))['reply']
+            self.assertIn('助手使用指南', frozen_help)
+            self.assertIn('/余额', frozen_help)
+            self.assertEqual(app.store.db.execute('SELECT count(*) FROM messages').fetchone()[0], size_before)
             check.assert_called_once_with(require_active=True)
+            # Non-read normal chat message IS blocked by active managed billing check!
+            frozen_chat = self.request(app, '/api/messages', token, wx('frozen-chat', '记一下明天开会'))['reply']
+            self.assertIn('当前账号暂停', frozen_chat)
+            self.assertEqual(check.call_count, 2)
+            check.assert_called_with(require_active=True)
         self.assertEqual(app.store.db.execute('SELECT count(*) FROM messages').fetchone()[0], size_before)
 
 

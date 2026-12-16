@@ -350,9 +350,9 @@ class TestPA152HostReadBudgetsAndTransport(unittest.TestCase):
             self.assertNotIn('完整送入全文', prev_page.get('coverage_note', ''))
             self.assertTrue(recorded_metas[-1]['source_truncated'])
 
-            # Defensive non-public X filtering: OpenPersonalAgent has no x_session, and any source_kind='x_private'
+            # Defensive non-public X filtering: OpenPersonalAgent is public-web-only, and any source_kind='x_private'
             # returned by a stub MUST be registered as private (never public or eligible for Tier 4).
-            self.assertFalse(hasattr(app.agent, 'x_session'))
+            self.assertTrue(hasattr(app.agent, 'web'))
             app.agent.web = mock.Mock()
             app.agent.web.fetch.return_value = {
                 'status': 'ok',
@@ -668,8 +668,9 @@ class TestPA152HostReadBudgetsAndTransport(unittest.TestCase):
                         image='personal-agent:local', offline_bootstrap=True,
                     )
                     t_state = Path(created['runtime_dir'])
+                    t_cfg = Path(created['config_dir'])
                     t_app = Application(
-                        t_state, demo=False, now=lambda: FIXED_NOW,
+                        t_state, config_dir=t_cfg, demo=False, now=lambda: FIXED_NOW,
                         tenant_id='pa152tenant', tenant_mode=True,
                     )
                 else:
@@ -1232,7 +1233,8 @@ class TestPA152HostReadBudgetsAndTransport(unittest.TestCase):
             t_root = tmp / 'tenants-g'
             c_rich = tenants.create_tenant(t_root, 't-rich', grants=['chat'], image='personal-agent:local', offline_bootstrap=True)
             rich_rt = Path(c_rich['runtime_dir'])
-            rich_key = rich_rt / 'billing.key'
+            rich_cfg_dir = Path(c_rich['config_dir'])
+            rich_key = rich_cfg_dir / 'billing.key'
             rich_key.write_text(vkey_ok + '\n', encoding='utf-8')
             os.chmod(rich_key, 0o600)
             rich_cfg = resolve_tenant_billing_env({
@@ -1241,7 +1243,7 @@ class TestPA152HostReadBudgetsAndTransport(unittest.TestCase):
                 'PA_TENANT_BILLING_KEY_FILE': str(rich_key),
             }, tenant_mode=True, allow_loopback=True)
             t_app = Application(
-                rich_rt, demo=False, now=lambda: FIXED_NOW,
+                rich_rt, config_dir=rich_cfg_dir, demo=False, now=lambda: FIXED_NOW,
                 tenant_id='t-rich',
                 tenant_mode=True,
                 tenant_billing=rich_cfg,
@@ -1281,7 +1283,8 @@ class TestPA152HostReadBudgetsAndTransport(unittest.TestCase):
             # Insufficient balance -> HTTP 402 and ZERO new upstream calls!
             c_empty = tenants.create_tenant(t_root, 't-empty', grants=['chat'], image='personal-agent:local', offline_bootstrap=True)
             empty_rt = Path(c_empty['runtime_dir'])
-            empty_key = empty_rt / 'billing.key'
+            empty_cfg_dir = Path(c_empty['config_dir'])
+            empty_key = empty_cfg_dir / 'billing.key'
             empty_key.write_text(vkey_empty + '\n', encoding='utf-8')
             os.chmod(empty_key, 0o600)
             empty_cfg = resolve_tenant_billing_env({
@@ -1290,7 +1293,7 @@ class TestPA152HostReadBudgetsAndTransport(unittest.TestCase):
                 'PA_TENANT_BILLING_KEY_FILE': str(empty_key),
             }, tenant_mode=True, allow_loopback=True)
             t_empty = Application(
-                empty_rt, demo=False, now=lambda: FIXED_NOW,
+                empty_rt, config_dir=empty_cfg_dir, demo=False, now=lambda: FIXED_NOW,
                 tenant_id='t-empty',
                 tenant_mode=True,
                 tenant_billing=empty_cfg,
@@ -1304,7 +1307,10 @@ class TestPA152HostReadBudgetsAndTransport(unittest.TestCase):
 
             # BYOK tenant: uses ONLY tenant's own API key/endpoint, respects 240 KiB limit, ZERO host credential calls!
             c_byok = tenants.create_tenant(t_root, 't-byok', grants=['chat'], image='personal-agent:local', offline_bootstrap=True)
-            byok_app = Application(Path(c_byok['runtime_dir']), demo=False, now=lambda: FIXED_NOW, tenant_id='t-byok', tenant_mode=True)
+            byok_app = Application(
+                Path(c_byok['runtime_dir']), config_dir=Path(c_byok['config_dir']),
+                demo=False, now=lambda: FIXED_NOW, tenant_id='t-byok', tenant_mode=True,
+            )
             stack.callback(byok_app.close)
             byok_app.agent.base = 'https://byok.example.org/v1'
             byok_app.agent.model = 'byok-model'

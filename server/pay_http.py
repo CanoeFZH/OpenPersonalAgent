@@ -15,15 +15,15 @@ Security invariants:
   cannot amplify upstream Alipay API calls.
 - Renders payment QR PNGs locally via `ops.qr_render.render_png_bytes` with bounded caching
   (ZERO external image fetches or pip dependencies).
-- Keeps `order_secret` and one-time `mcp_token` strictly in page JS memory (never URL, localStorage,
-  logs, or telemetry), with `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, and per-response
-  CSP nonces.
+- Saves only the active order ID and secret in same-tab sessionStorage for payment recovery.
+  One-time credentials remain in page memory. Responses use no-store, no-referrer and CSP nonces.
 """
 from __future__ import annotations
 
 import base64
+from contextlib import closing
 from collections import OrderedDict, deque
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import ipaddress
 import json
 import re
@@ -40,6 +40,7 @@ if __package__ in (None, ''):
 
 from ops.qr_render import render_png_bytes
 from server.alipay_client import (
+    ALIPAY_GATEWAY_ENDPOINTS,
     AlipayClient,
     AlipayError,
     AlipayProtocolError,
@@ -50,15 +51,20 @@ from server.alipay_client import (
     parse_and_verify_notify,
 )
 from server.billing_gateway import BillingError, utc_now
-from server.payment_store import PaymentError, PaymentStore
+from server.bounded_http import BoundedThreadingHTTPServer
+from server.payment_store import PaymentError, PaymentStore, load_claim_seal_key, load_plans
 
 MAX_API_BODY_BYTES = 16 * 1024
 MAX_QR_CACHE_ENTRIES = 64
 DEFAULT_QUERY_MIN_INTERVAL_S = 5.0
+DEFAULT_PAY_MAX_CONNECTIONS = 20
+DEFAULT_ALIPAY_UPSTREAM_CONCURRENCY = 4
 MAX_RATE_TRACKED_IPS = 4096
 
 ORDER_STATUS_PATH_RE = re.compile(r'^/pay/api/orders/([A-Za-z0-9_-]{8,64})$')
 ORDER_CLAIM_PATH_RE = re.compile(r'^/pay/api/orders/([A-Za-z0-9_-]{8,64})/claim$')
+ORDER_CLAIM_WX_TOKEN_PATH_RE = re.compile(r'^/pay/api/orders/([A-Za-z0-9_-]{8,64})/claim-wechat-token$')
+ORDER_WAP_LAUNCH_PATH_RE = re.compile(r'^/pay/api/orders/([A-Za-z0-9_-]{8,64})/wap-launch$')
 ORDER_NOTIFY_PAID_PATH_RE = re.compile(r'^/pay/api/orders/([A-Za-z0-9_-]{8,64})/notify-paid$')
 REVIEW_PAGE_PATH_RE = re.compile(r'^/pay/review/(rv[0-9a-f]{48})$')
 WECHAT_BIND_SESSION_PATH_RE = re.compile(r'^/pay/api/wechat-bind/sessions/(wb[0-9a-f]{24})$')
@@ -840,14 +846,15 @@ body {{
         <input id="tenantInput" type="text" autocomplete="off" spellcheck="false" placeholder="请输入开通时分配的助手编号（租户 ID）">
       </div>
       <div id="renewalCaveat" class="notice caveat hidden">
-        续费说明：已到期账号请选含有效期的续期套餐（加油包仅补余额，不延长有效期）；续费仅叠加余额与天数，既有日限额与权限保持不变。
+        续费说明：已到期账号请选含有效期的续期套餐（纯余额加油包仅补余额，无法恢复已到期账号）。续购更高档位含天数套餐可提高日限额与每分钟请求上限，不降级、不改变已有 MCP 授权范围。
       </div>
       <div id="plansGrid" class="plans" role="group" aria-label="选择套餐"></div>
-      <p class="plan-footnote">对话轮次按常见混合场景（约 6,000 Tokens/轮）估算，实际随上下文与文档长度浮动；例行每日待办简报不消耗对话额度。</p>
+      <p class="plan-footnote">对话轮次按常见混合场景（约 6,000 Tokens/轮）估算，实际随上下文与文档长度浮动；每日额度于北京时间 08:00（UTC 00:00）重置；例行每日待办简报不消耗对话额度。</p>
       <div id="formErr" class="notice err hidden" role="alert"></div>
       <button id="submitBtn" class="btn" type="button" disabled>前往支付宝扫码付款</button>
+      <button id="submitWapBtn" class="btn secondary hidden" type="button" disabled>手机支付宝直接付款（免截屏扫码）</button>
       <div id="claimNotice" class="notice calm">
-        贴心提示：请勿关闭、刷新或离开本页，直到复制保存专属密钥（仅在当前浏览器显示一次）；把付款码发给他人代付不会影响你的领取权。
+        贴心提示：本页会在当前标签页会话内自动保存订单恢复信息，切去支付宝付款或刷新本页通常可自动续接；但完全关闭标签页、清理浏览器数据或更换浏览器后将无法重新领取，请及时保存凭证。
       </div>
       <div class="trust-strip" aria-label="服务保障">
         <div class="trust-item"><strong>独立私密</strong>对话不串号</div>
@@ -857,7 +864,7 @@ body {{
     </div>
     <div id="wechatTabPanel" class="panel hidden">
       <div class="notice info">
-        首次连接微信或掉线重连：使用你的助手编号与专属密钥即可生成扫码二维码。请妥善保管密钥，仅在可信客户端使用；重连时请用原绑定微信扫码。
+        首次连接微信或掉线重连：输入你的助手编号与微信重连凭据（老用户也兼容原专属密钥）即可生成扫码二维码。请妥善保管凭据；重连时请用原绑定微信扫码。
       </div>
       <div id="wxTabNotice" class="notice hidden"></div>
       <div class="field">
@@ -865,8 +872,8 @@ body {{
         <input id="wxTenantInput" type="text" autocomplete="off" spellcheck="false" placeholder="请输入开通时分配的助手编号（租户 ID）">
       </div>
       <div class="field">
-        <label for="wxTokenInput">你的专属密钥（粘贴整段 Bearer … 或纯密钥均可）</label>
-        <input id="wxTokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="请输入你的专属密钥">
+        <label for="wxTokenInput">微信重连凭据（或旧版专属密钥，粘贴整段 Bearer … 或纯凭据均可）</label>
+        <input id="wxTokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="请输入微信重连凭据或专属密钥">
       </div>
       <div id="wxTabErr" class="notice err hidden" role="alert"></div>
       <button id="wxStartBtn" class="btn success" type="button">生成微信登录二维码</button>
@@ -910,11 +917,12 @@ body {{
       <div id="stepReady" class="order-step"><span class="step-num">3</span><span id="stepReadyLabel">连接微信</span></div>
     </div>
     <div id="orderClaimWarn" class="notice calm-warn hidden" role="status">
-      重要提示：请勿关闭、刷新或离开本页，直到复制保存专属密钥（刷新或关闭后当前浏览器将无法重新领取）。
+      重要提示：当前标签页会话会自动尝试恢复本订单进度；但完全关闭标签页或更换浏览器将无法重新领取，请尽快完成微信连接并保存凭证。
     </div>
     <div id="orderMeta" class="kv"></div>
     <div id="manualNote" class="notice hidden"></div>
     <div id="qrWrap" class="qr-box hidden">
+      <a id="openAlipayBtn" class="btn success hidden" href="#" rel="noopener noreferrer">手机一键打开支付宝付款</a>
       <div id="qrHint">请使用手机支付宝扫码完成支付，系统每 3 秒自动同步状态</div>
     </div>
     <div id="manualPaidBox" class="manual-paid-card hidden">
@@ -926,38 +934,56 @@ body {{
       <div id="notifyPaidStatus" class="notice info hidden" role="status"></div>
     </div>
     <div id="orderMsg" class="notice hidden"></div>
+    <button id="recheckOrderBtn" class="btn secondary hidden" type="button">重新查询处理结果</button>
     <div class="order-outcomes">
       <div id="orderWechatCard" class="wechat-ready-card hidden">
-        <p class="wechat-ready-copy">你的专属助手已准备就绪！保存密钥前后都可以直接扫码连接微信，打开微信就能开始对话。</p>
-        <p class="wechat-ready-hint">无需安装插件或命令行：用大陆微信 8.0.70+ 扫码确认后，在聊天列表打开「微信ClawBot」发一句“你好”即可（若提示账号暂不支持，说明尚未获得官方灰度，可联系管理员协助）。</p>
+        <p class="wechat-ready-copy">你的专属助手已准备就绪！纯微信用户直接点击下方按钮扫码即可开聊，无需折腾 MCP 或命令行。</p>
+        <p class="wechat-ready-hint">用大陆微信 8.0.70+ 扫码确认后，在聊天列表打开「微信ClawBot」发一句“你好”即可（对话中随时发 /余额 可查余额与续费链接）。</p>
         <div id="orderWechatErr" class="notice err hidden" role="alert"></div>
         <button id="orderWechatStartBtn" class="btn success" type="button">微信扫码，立即开始对话</button>
-      </div>
-      <button id="claimBtn" class="btn hidden" type="button">查看并保存我的专属密钥（仅显示一次）</button>
-      <div id="claimedBox" class="hidden">
-        <div class="notice ok">开通完成！请先复制保存你的专属编号与密钥（仅展示这一次，用于重连微信或连接第三方客户端）。</div>
-        <div class="kv">
-          <div class="copy-row cred-first">
-            <div class="copy-val"><span class="cred-key">助手编号（租户 ID）</span><code id="resTenant"></code></div>
-          </div>
-          <div class="copy-row">
-            <div class="copy-val"><span class="cred-key">远程接入 URL</span><code id="resUrl"></code></div>
-            <button id="copyUrlBtn" class="copy-btn" type="button">复制 URL</button>
-          </div>
-          <div class="copy-row">
-            <div class="copy-val"><span class="cred-key">Authorization 请求头值</span><code id="resAuth"></code></div>
-            <button id="copyAuthBtn" class="copy-btn" type="button">复制 Bearer</button>
+        <button id="claimWxTokBtn" class="btn secondary hidden" type="button">查看并保存微信重连专用凭据（推荐保存，仅显示一次）</button>
+        <div id="claimedWxTokBox" class="hidden">
+          <div class="notice ok">请复制保存你的微信重连专用凭据（仅用于将来微信掉线重连，不开放 MCP/管理接口，仅展示这一次）。</div>
+          <div class="kv">
+            <div class="copy-row cred-first">
+              <div class="copy-val"><span class="cred-key">助手编号</span><code id="resWxTenant"></code></div>
+              <button id="copyWxTenantBtn" class="copy-btn" type="button">复制编号</button>
+            </div>
+            <div class="copy-row">
+              <div class="copy-val"><span class="cred-key">微信重连凭据</span><code id="resWxTok"></code></div>
+              <button id="copyWxTokBtn" class="copy-btn" type="button">复制凭据</button>
+            </div>
           </div>
         </div>
-        <details class="mcp-details">
-          <summary>高级用法：连接 Grok Bot 或远程 MCP 客户端</summary>
-          <div class="mcp-steps">
-            1. 类型选择「远程 HTTPS」<br>
-            2. 服务器 URL 填写上面的远程接入 URL<br>
-            3. HTTP 标头：键填 <code>Authorization</code>，值填上面的 <code>Bearer …</code>
-          </div>
-        </details>
       </div>
+      <details id="advancedMcpBox" class="mcp-details hidden">
+        <summary>接入外部 AI 工具 / 远程 MCP / GrokBot（可选高级，纯微信用户可跳过）</summary>
+        <div class="mcp-steps">
+          <button id="claimBtn" class="btn hidden" type="button">查看并保存远程 MCP 专属密钥（仅显示一次）</button>
+          <div id="claimedBox" class="hidden">
+            <div class="notice ok">远程 MCP 凭据仅展示这一次，请妥善保存在可信客户端中。</div>
+            <div class="kv">
+              <div class="copy-row cred-first">
+                <div class="copy-val"><span class="cred-key">助手编号（租户 ID）</span><code id="resTenant"></code></div>
+                <button id="copyTenantBtn" class="copy-btn" type="button">复制编号</button>
+              </div>
+              <div class="copy-row">
+                <div class="copy-val"><span class="cred-key">远程接入 URL</span><code id="resUrl"></code></div>
+                <button id="copyUrlBtn" class="copy-btn" type="button">复制 URL</button>
+              </div>
+              <div class="copy-row">
+                <div class="copy-val"><span class="cred-key">Authorization 请求头值</span><code id="resAuth"></code></div>
+                <button id="copyAuthBtn" class="copy-btn" type="button">复制 Bearer</button>
+              </div>
+            </div>
+            <div class="mcp-steps">
+              1. 类型选择「远程 HTTPS」<br>
+              2. 服务器 URL 填写上面的远程接入 URL<br>
+              3. HTTP 标头：键填 <code>Authorization</code>，值填上面的 <code>Bearer …</code>
+            </div>
+          </div>
+        </div>
+      </details>
     </div>
     <button id="backBtn" class="btn secondary" type="button">返回套餐页</button>
   </div>
@@ -987,15 +1013,25 @@ body {{
 <script nonce="{nonce}">
 (function() {{
   'use strict';
+  const ORDER_STORAGE_KEY = 'pa_pay_active_order_v1';
+  const TENANT_ID_PATTERN = /^[a-z0-9](?!.*--)[a-z0-9-]{{1,30}}[a-z0-9]$/;
+  const ORDER_ID_PATTERN = /^[A-Za-z0-9_-]{{8,64}}$/;
+  const OFFICIAL_ALIPAY_QR_RE = /^https:\\/\\/qr\\.alipay\\.com\\/[^\\s]+$/;
+
   let catalog = null;
   let orderType = 'new_tenant';
   let selectedPlanId = '';
-  // Kept STRICTLY in JS memory — NEVER persisted to URL or browser storage.
+  // Minimal active-order handle (order_id + order_secret ONLY) persisted in same-tab sessionStorage
+  // so mobile app-switching to Alipay survives refresh; cleared immediately on claim/complete/cancel/expiry.
+  // NEVER persists MCP token, WeChat bind token, bind secret, PIN, or QR to any storage.
   let activeOrder = null;
   let activeSecret = '';
   let orderClaimed = false;
+  let wxTokenClaimed = false;
   let creatingOrder = false;
   let pollTimer = null;
+  let countdownTimer = null;
+  let orderReqGen = 0;
   let notifySubmitting = false;
   let activeBindSession = null;
   let activeBindSecret = '';
@@ -1006,6 +1042,121 @@ body {{
   let bindMutating = false;
 
   const $ = (id) => document.getElementById(id);
+
+  function saveOrderSession(orderId, orderSecret) {{
+    if (!orderId || !orderSecret) return false;
+    try {{
+      const raw = JSON.stringify({{
+        order_id: String(orderId),
+        order_secret: String(orderSecret),
+      }});
+      window.sessionStorage.setItem(ORDER_STORAGE_KEY, raw);
+      if (window.sessionStorage.getItem(ORDER_STORAGE_KEY) === raw) return true;
+    }} catch (_e) {{}}
+    clearOrderSession();
+    return false;
+  }}
+
+  function clearOrderSession() {{
+    try {{
+      window.sessionStorage.removeItem(ORDER_STORAGE_KEY);
+    }} catch (_e) {{}}
+  }}
+
+  function loadOrderSession() {{
+    try {{
+      const raw = window.sessionStorage.getItem(ORDER_STORAGE_KEY);
+      if (raw === null) return null;
+      if (!raw || raw.length > 512) {{
+        clearOrderSession();
+        return null;
+      }}
+      const doc = JSON.parse(raw);
+      if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {{
+        clearOrderSession();
+        return null;
+      }}
+      const keys = Object.keys(doc);
+      if (keys.length !== 2 || typeof doc.order_id !== 'string' || typeof doc.order_secret !== 'string') {{
+        clearOrderSession();
+        return null;
+      }}
+      if (!ORDER_ID_PATTERN.test(doc.order_id) || !/^[A-Za-z0-9_-]{{16,256}}$/.test(doc.order_secret)) {{
+        clearOrderSession();
+        return null;
+      }}
+      return {{ order_id: doc.order_id, order_secret: doc.order_secret }};
+    }} catch (_e) {{
+      clearOrderSession();
+      return null;
+    }}
+  }}
+
+  function formatBeijingIso(isoStr) {{
+    if (!isoStr) return '';
+    const d = new Date(isoStr);
+    if (!Number.isFinite(d.getTime())) return String(isoStr);
+    const bj = new Date(d.getTime() + 8 * 3600 * 1000);
+    const y = bj.getUTCFullYear();
+    const m = String(bj.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(bj.getUTCDate()).padStart(2, '0');
+    const hh = String(bj.getUTCHours()).padStart(2, '0');
+    const mm = String(bj.getUTCMinutes()).padStart(2, '0');
+    return y + '-' + m + '-' + day + ' ' + hh + ':' + mm + '（北京时间）';
+  }}
+
+  function formatCountdown(isoStr) {{
+    if (!isoStr) return '';
+    const targetMs = Date.parse(isoStr);
+    if (!Number.isFinite(targetMs)) return '';
+    const sec = Math.floor((targetMs - Date.now()) / 1000);
+    if (sec <= 0) return '已到期';
+    const hrs = Math.floor(sec / 3600);
+    const mins = Math.floor((sec % 3600) / 60);
+    const remS = sec % 60;
+    if (hrs > 0) return '剩余 ' + hrs + ' 小时 ' + mins + ' 分';
+    return '剩余 ' + String(mins).padStart(2, '0') + ':' + String(remS).padStart(2, '0');
+  }}
+
+  const copyTimers = new WeakMap();
+
+  async function copyTextWithFallback(text, btn, defaultLabel) {{
+    if (!text) return;
+    let ok = false;
+    try {{
+      if (navigator.clipboard && navigator.clipboard.writeText) {{
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      }}
+    }} catch (_e) {{}}
+    if (!ok) {{
+      try {{
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', 'readonly');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        ta.remove();
+      }} catch (_e) {{}}
+    }}
+    if (ok && btn) {{
+      const prevTimer = copyTimers.get(btn);
+      if (prevTimer !== undefined) {{
+        clearTimeout(prevTimer);
+      }}
+      btn.textContent = '已复制';
+      btn.classList.add('copied');
+      const tid = setTimeout(() => {{
+        copyTimers.delete(btn);
+        btn.textContent = defaultLabel;
+        btn.classList.remove('copied');
+      }}, 1500);
+      copyTimers.set(btn, tid);
+    }}
+  }}
   const statusLabels = {{
     pending_payment: '等待扫码支付',
     paid_pending_provision: '已付款 · 正在准备私密空间…',
@@ -1102,7 +1253,7 @@ body {{
     if (mode === 'topup') {{
       if (extendDays > 0) {{
         tags.push({{ text: '续期 ' + extendDays + ' 天', credit: false }});
-        tags.push({{ text: '沿用原限额与权限', credit: false }});
+        if (dailyLimit > 0) tags.push({{ text: '高档自动升限额', credit: false }});
       }}
     }} else {{
       if (extendDays > 0 && !(creditMicros > 0 && dailyLimit > 0)) {{
@@ -1126,19 +1277,27 @@ body {{
       if (creditMicros > 0) parts.push('¥' + formatYuanMicros(creditMicros) + ' 对话余额');
       if (hasGrantTokens) parts.push(formatTokenCount(grantTokens) + ' Tokens');
       if (parts.length) {{
-        return '续期 ' + extendDays + ' 天并增加 ' + parts.join(' + ') + '（沿用当前账号日限额与权限）';
+        return '续期 ' + extendDays + ' 天并增加 ' + parts.join(' + ') + '（高档套餐自动上调日限额/RPM，不降级）';
       }}
-      return '续期 ' + extendDays + ' 天（沿用当前账号日限额与权限）';
+      return '续期 ' + extendDays + ' 天（高档套餐自动上调日限额/RPM，不降级）';
     }}
     return (p.description && p.description.trim()) ? p.description : '';
   }}
 
   function updateSubmitLabel(filtered) {{
     const btn = $('submitBtn');
+    const wapBtn = $('submitWapBtn');
     const chosen = filtered.find((p) => p.id === selectedPlanId);
     btn.textContent = chosen && chosen.price_cny
       ? ('前往支付宝扫码付款 · ¥' + chosen.price_cny)
       : '前往支付宝扫码付款';
+    const wapOn = Boolean(catalog && catalog.wap_enabled);
+    wapBtn.classList.toggle('hidden', !wapOn);
+    if (wapOn) {{
+      wapBtn.textContent = chosen && chosen.price_cny
+        ? ('手机支付宝直付（免截屏扫码） · ¥' + chosen.price_cny)
+        : '手机支付宝直付（免截屏扫码）';
+    }}
   }}
 
   function updateOrderSteps(order) {{
@@ -1295,6 +1454,7 @@ body {{
         wxNotice.textContent = '';
         wxNotice.classList.add('hidden');
         $('submitBtn').disabled = true;
+        $('submitWapBtn').disabled = true;
       }} else {{
         cap.classList.add('hidden');
         if (catalog.wechat_bind_available === false) {{
@@ -1305,6 +1465,7 @@ body {{
           wxNotice.classList.add('hidden');
         }}
         $('submitBtn').disabled = !selectedPlanId;
+        $('submitWapBtn').disabled = !selectedPlanId;
       }}
     }} else {{
       $('tenantField').classList.remove('hidden');
@@ -1316,6 +1477,7 @@ body {{
       wxNotice.textContent = '';
       wxNotice.classList.add('hidden');
       $('submitBtn').disabled = !selectedPlanId;
+      $('submitWapBtn').disabled = !selectedPlanId;
     }}
   }}
 
@@ -1360,8 +1522,34 @@ body {{
     wrap.classList.toggle('hidden', !png);
   }}
 
+  function updateOrderCountdowns() {{
+    const cdEl = document.getElementById('orderCountdownCode');
+    if (cdEl && activeOrder && activeOrder.status === 'pending_payment') {{
+      const target = activeOrder.awaiting_review
+        ? (activeOrder.review_expires_at || activeOrder.expires_at)
+        : (activeOrder.payment_expires_at || activeOrder.expires_at);
+      cdEl.textContent = formatBeijingIso(target) + '（' + formatCountdown(target) + '）';
+    }}
+    const wxCdEl = document.getElementById('wxCountdownCode');
+    if (wxCdEl && activeBindSession && !['completed', 'expired', 'failed', 'cancelled', 'unavailable'].includes(activeBindSession.status)) {{
+      wxCdEl.textContent = formatBeijingIso(activeBindSession.expires_at) + '（' + formatCountdown(activeBindSession.expires_at) + '）';
+    }}
+  }}
+
   function showOrder(order, qrPngB64) {{
     activeOrder = order;
+    // Clear sessionStorage as soon as order no longer needs tab recovery.
+    const shouldClearSession = (
+      ['expired', 'cancelled', 'failed'].includes(order.status)
+      || (order.status === 'completed' && order.order_type === 'topup')
+      || (order.status === 'completed' && !order.claimable && !order.wechat_bind_token_claimable && !order.wechat_bind_eligible)
+    );
+    if (shouldClearSession) {{
+      clearOrderSession();
+    }} else if (activeSecret) {{
+      saveOrderSession(order.order_id, activeSecret);
+    }}
+
     $('selectView').classList.add('hidden');
     $('orderView').classList.remove('hidden');
     $('orderTitle').textContent = order.order_type === 'new_tenant' ? '开通专属助手' : '续费与充值';
@@ -1369,47 +1557,86 @@ body {{
     const showClaimWarn = order.order_type === 'new_tenant'
       && !orderClaimed
       && !['expired', 'cancelled', 'failed'].includes(order.status)
-      && !(order.status === 'completed' && order.claimable === false);
+      && !(order.status === 'completed' && order.claimable === false && order.wechat_bind_token_claimable === false);
     $('orderClaimWarn').classList.toggle('hidden', !showClaimWarn);
 
     const pill = $('orderStatusPill');
-    const label = statusLabels[order.status] || order.status;
+    const label = order.awaiting_review ? '待管理员核款（24h 审核期）' : (statusLabels[order.status] || order.status);
     if (pill.textContent !== label) pill.textContent = label;
     pill.className = 'status-pill';
     if (order.status === 'completed') pill.classList.add('ok');
     else if (['expired', 'cancelled', 'failed'].includes(order.status)) pill.classList.add('err');
-    else if (['needs_review', 'paid_late_review'].includes(order.status)) pill.classList.add('warn');
+    else if (['needs_review', 'paid_late_review'].includes(order.status) || order.awaiting_review) pill.classList.add('warn');
 
     const meta = $('orderMeta');
     meta.textContent = '';
-    const addLine = (lbl, val) => {{
+    const addLine = (lbl, val, copyLabel, codeId) => {{
       const d = document.createElement('div');
-      d.className = 'kv-row';
+      d.className = copyLabel ? 'copy-row' : 'kv-row';
+      const wrap = copyLabel ? document.createElement('div') : d;
+      if (copyLabel) wrap.className = 'copy-val';
       const k = document.createElement('span');
-      k.className = 'kv-key';
+      k.className = copyLabel ? 'cred-key' : 'kv-key';
       k.textContent = lbl;
       const c = document.createElement('code');
+      if (codeId) c.id = codeId;
       c.textContent = val;
-      d.appendChild(k);
-      d.appendChild(c);
+      wrap.appendChild(k);
+      wrap.appendChild(c);
+      if (copyLabel) {{
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'copy-btn';
+        btn.textContent = copyLabel;
+        btn.addEventListener('click', () => copyTextWithFallback(val, btn, copyLabel));
+        d.appendChild(wrap);
+        d.appendChild(btn);
+      }}
       meta.appendChild(d);
     }};
-    addLine('订单号', order.order_id);
+    addLine('订单号', order.order_id, '复制订单号');
     addLine('所选方案', order.plan_name + '（应付 ¥' + order.price_cny + '）');
-    if (order.target_tenant_id) addLine('助手编号', order.target_tenant_id);
-    addLine('订单有效期至', order.expires_at);
+    if (order.target_tenant_id) addLine('助手编号', order.target_tenant_id, '复制编号');
+    const expIso = order.awaiting_review
+      ? (order.review_expires_at || order.expires_at)
+      : (order.payment_expires_at || order.expires_at);
+    const expTitle = order.awaiting_review ? '人工核款有效至' : '订单有效期至';
+    const expText = order.status === 'pending_payment'
+      ? (formatBeijingIso(expIso) + (expIso ? ('（' + formatCountdown(expIso) + '）') : ''))
+      : formatBeijingIso(expIso);
+    addLine(expTitle, expText, '', 'orderCountdownCode');
+    if (order.status === 'pending_payment' && expIso) {{
+      if (!countdownTimer) countdownTimer = setInterval(updateOrderCountdowns, 1000);
+    }} else if (countdownTimer && !activeBindSession) {{
+      clearInterval(countdownTimer);
+      countdownTimer = null;
+    }}
 
     const manualNote = $('manualNote');
     if (order.provider_mode === 'manual_qr' && order.status === 'pending_payment') {{
       const payee = catalog && catalog.manual_payee_name ? ('收款人：' + catalog.manual_payee_name + ' · ') : '';
-      manualNote.textContent = payee + '转账备注请务必填写订单号：' + order.order_id + '。' + ((catalog && catalog.manual_notice) || '');
+      manualNote.textContent = order.awaiting_review
+        ? (payee + '已提交核款申请并进入 24 小时审核期，请勿重复转账；管理员确认后本页自动开通。')
+        : (payee + '转账备注请务必填写订单号：' + order.order_id + '（可点上方「复制订单号」）。' + ((catalog && catalog.manual_notice) || ''));
       manualNote.classList.remove('hidden');
     }} else {{
       manualNote.classList.add('hidden');
     }}
 
-    // A notify-paid acknowledgement updates the existing order without a new QR image.
-    if (order.status !== 'pending_payment' || qrPngB64 !== undefined) {{
+    // Official Alipay mobile deep-link ONLY for verified qr.alipay.com URLs (NEVER manual_qr).
+    const alipayLink = $('openAlipayBtn');
+    if (order.status === 'pending_payment' && order.official_alipay_qr && OFFICIAL_ALIPAY_QR_RE.test(order.qr_payload || '')) {{
+      alipayLink.href = 'alipays://platformapi/startapp?saId=10000007&qrcode=' + encodeURIComponent(order.qr_payload);
+      alipayLink.classList.remove('hidden');
+    }} else {{
+      alipayLink.href = '#';
+      alipayLink.classList.add('hidden');
+    }}
+
+    // Hide payment QR once manual_qr entered 24h review window so user does not pay twice.
+    if (order.awaiting_review) {{
+      showQr('', order.provider_mode);
+    }} else if (order.status !== 'pending_payment' || qrPngB64 !== undefined) {{
       showQr(order.status === 'pending_payment' && qrPngB64, order.provider_mode);
     }}
 
@@ -1447,11 +1674,19 @@ body {{
 
     const msg = $('orderMsg');
     msg.className = 'notice hidden';
+    const recheckBtn = $('recheckOrderBtn');
+    recheckBtn.classList.add('hidden');
     if (order.status === 'completed' && order.order_type === 'topup') {{
       msg.className = 'notice ok';
+      const hasApplied = order.applied_extend_days !== undefined && order.applied_extend_days !== null;
+      const appliedDays = hasApplied ? Number(order.applied_extend_days) : NaN;
       const hasExt = order.extend_days !== undefined && order.extend_days !== null && order.extend_days !== '';
       const extDays = hasExt ? Number(order.extend_days) : NaN;
-      if (Number.isFinite(extDays) && extDays > 0) {{
+      if (Number.isFinite(appliedDays) && appliedDays > 0) {{
+        msg.textContent = '续费已即时到账（已延长 ' + Math.trunc(appliedDays) + ' 天有效期）！原有微信连接与密钥无需重新配置，下一条消息即可继续使用。';
+      }} else if (Number.isFinite(appliedDays) && appliedDays === 0 && Number.isFinite(extDays) && extDays > 0) {{
+        msg.textContent = '余额已即时到账！你的账号本身为长期有效，已保持长期有效不变；原有连接无需重新配置。';
+      }} else if (Number.isFinite(extDays) && extDays > 0) {{
         msg.textContent = '续费已即时到账（已延长 ' + Math.trunc(extDays) + ' 天有效期）！原有微信连接与密钥无需重新配置，下一条消息即可继续使用。';
       }} else if (Number.isFinite(extDays) && extDays === 0) {{
         msg.textContent = '余额已即时到账！本次仅补充额度、不延长有效期；原有连接无需重新配置，如账号已到期请另购含有效期的续期套餐。';
@@ -1460,45 +1695,63 @@ body {{
       }}
     }} else if (order.status === 'paid_pending_provision' || order.status === 'provisioning') {{
       msg.className = 'notice info';
-      msg.textContent = '已收到付款！正在为你准备独立私密空间并开通访问，通常需 10–30 秒，请保持本页打开…';
+      msg.textContent = '已收到付款！正在为你准备独立私密空间并开通访问，通常需 5–15 秒，请保持本页打开…';
     }} else if (order.status === 'expired' || order.status === 'cancelled' || order.status === 'failed') {{
       msg.className = 'notice err';
-      msg.textContent = '订单未在有效期内完成支付。若你已转账，请保留订单号联系管理员核查。';
+      msg.textContent = '订单未在有效期内完成支付。若你已转账，请保留订单号联系管理员补开通或核查。';
+      if (order.status === 'expired' && order.provider_mode === 'manual_qr') recheckBtn.classList.remove('hidden');
     }} else if (order.status === 'needs_review' || order.status === 'paid_late_review') {{
       msg.className = 'notice';
-      msg.textContent = '系统已记录你的收款凭证，当前转入管理员核实处理，请保留订单号联系管理员。';
+      msg.textContent = '系统已记录你的收款凭证，当前转入管理员核实或补开通处理。管理员处理完成后可点击下方「重新查询处理结果」继续。';
+      recheckBtn.classList.remove('hidden');
     }}
 
+    const advMcp = $('advancedMcpBox');
+    const showMcpArea = Boolean(order.claimable || orderClaimed);
+    advMcp.classList.toggle('hidden', !showMcpArea);
     if (order.claimable) {{
       $('claimBtn').classList.remove('hidden');
     }} else {{
       $('claimBtn').classList.add('hidden');
     }}
-    if (order.wechat_bind_eligible) {{
+    $('claimWxTokBtn').classList.toggle('hidden', !order.wechat_bind_token_claimable || wxTokenClaimed);
+    if (order.wechat_bind_eligible || order.wechat_bind_token_claimable || wxTokenClaimed) {{
       $('orderWechatCard').classList.remove('hidden');
+      $('orderWechatStartBtn').classList.toggle('hidden', !order.wechat_bind_eligible);
     }} else {{
       $('orderWechatCard').classList.add('hidden');
     }}
   }}
 
-  async function pollOnce() {{
+  async function pollOnce(forceRefresh) {{
     if (!activeOrder || !activeSecret || notifySubmitting) return;
-    if (['completed', 'expired', 'cancelled', 'failed', 'needs_review', 'paid_late_review'].includes(activeOrder.status)) {{
+    if (!forceRefresh && ['completed', 'expired', 'cancelled', 'failed', 'needs_review', 'paid_late_review'].includes(activeOrder.status)) {{
       if (pollTimer) {{ clearInterval(pollTimer); pollTimer = null; }}
       return;
     }}
     const polledOrder = activeOrder;
+    const reqGen = orderReqGen;
     try {{
       const res = await fetch('/pay/api/orders/' + encodeURIComponent(polledOrder.order_id), {{
         headers: {{ 'X-Order-Secret': activeSecret }},
         cache: 'no-store',
       }});
       const data = await res.json();
+      if (reqGen !== orderReqGen) return;
+      if ([403, 404].includes(res.status)) {{
+        clearOrderSession();
+        return;
+      }}
       if (res.ok && data.ok && data.order && activeOrder === polledOrder && !notifySubmitting) {{
         showOrder(data.order, data.qr_png_base64 || '');
+        if (!['completed', 'expired', 'cancelled', 'failed', 'needs_review', 'paid_late_review'].includes(data.order.status) && !pollTimer) {{
+          pollTimer = setInterval(() => pollOnce(false), 3000);
+        }}
       }}
     }} catch (_e) {{}}
   }}
+
+  $('recheckOrderBtn').addEventListener('click', () => pollOnce(true));
 
   function renderWechatAvailability() {{
     const notice = $('wxTabNotice');
@@ -1535,10 +1788,11 @@ body {{
   $('tabTopup').addEventListener('click', () => setOrderType('topup'));
   $('tabWechat').addEventListener('click', () => setOrderType('wechat'));
 
-  $('submitBtn').addEventListener('click', async () => {{
+  async function createOrderFlow(paymentChannel) {{
     if (creatingOrder || orderType === 'wechat') return;
     setErr('');
     const body = {{ order_type: orderType, plan_id: selectedPlanId }};
+    if (paymentChannel === 'wap') body.payment_channel = 'wap';
     if (orderType === 'topup') {{
       body.target_tenant_id = ($('tenantInput').value || '').trim();
       if (!body.target_tenant_id) {{ setErr('请先填写需要续费或充值的助手编号'); return; }}
@@ -1547,6 +1801,7 @@ body {{
     const tabs = [$('tabNew'), $('tabTopup'), $('tabWechat')];
     for (const tab of tabs) tab.disabled = true;
     $('submitBtn').disabled = true;
+    $('submitWapBtn').disabled = true;
     try {{
       const res = await fetch('/pay/api/orders', {{
         method: 'POST',
@@ -1558,22 +1813,36 @@ body {{
       if (!res.ok || !data.ok) {{
         throw new Error((data.error && data.error.message) || '创建订单失败');
       }}
+      orderReqGen += 1;
       activeSecret = data.order_secret;
       orderClaimed = false;
+      wxTokenClaimed = false;
       notifySubmitting = false;
       $('payerNoteInput').value = '';
       $('claimedBox').classList.add('hidden');
+      $('claimedWxTokBox').classList.add('hidden');
+      if (paymentChannel === 'wap') {{
+        if (!saveOrderSession(data.order.order_id, activeSecret)) {{
+          setErr('浏览器未能存储当前订单，已停止跳转。请启用会话存储或改用扫码付款。');
+          return;
+        }}
+        window.location.assign('/pay/wap');
+        return;
+      }}
       showOrder(data.order, data.qr_png_base64 || '');
       if (pollTimer) clearInterval(pollTimer);
-      pollTimer = setInterval(pollOnce, 3000);
+      pollTimer = setInterval(() => pollOnce(false), 3000);
     }} catch (e) {{
       setErr(e.message || '下单失败');
     }} finally {{
       creatingOrder = false;
       for (const tab of tabs) tab.disabled = false;
       $('submitBtn').disabled = false;
+      $('submitWapBtn').disabled = false;
     }}
-  }});
+  }}
+  $('submitBtn').addEventListener('click', () => createOrderFlow('qr'));
+  $('submitWapBtn').addEventListener('click', () => createOrderFlow('wap'));
 
   $('notifyPaidBtn').addEventListener('click', async () => {{
     if (!activeOrder || !activeSecret || notifySubmitting) return;
@@ -1615,10 +1884,16 @@ body {{
     }}
   }});
 
+  function setClaimPending(pending) {{
+    for (const id of ['backBtn', 'claimBtn', 'claimWxTokBtn', 'orderWechatStartBtn']) {{
+      $(id).disabled = pending;
+    }}
+  }}
+
   $('claimBtn').addEventListener('click', async () => {{
     if (!activeOrder || !activeSecret) return;
-    $('backBtn').disabled = true;
-    $('claimBtn').disabled = true;
+    const generation = orderReqGen;
+    setClaimPending(true);
     try {{
       const res = await fetch('/pay/api/orders/' + encodeURIComponent(activeOrder.order_id) + '/claim', {{
         method: 'POST',
@@ -1627,6 +1902,7 @@ body {{
         cache: 'no-store',
       }});
       const data = await res.json();
+      if (generation !== orderReqGen) return;
       if (!res.ok || !data.ok) {{
         throw new Error((data.error && data.error.message) || '领取失败');
       }}
@@ -1638,36 +1914,57 @@ body {{
       $('resAuth').textContent = 'Bearer ' + data.mcp_token;
       $('claimedBox').classList.remove('hidden');
     }} catch (e) {{
+      if (generation !== orderReqGen) return;
       const msg = $('orderMsg');
       msg.className = 'notice err';
       msg.textContent = e.message || '领取失败';
     }} finally {{
-      $('backBtn').disabled = false;
-      $('claimBtn').disabled = false;
+      setClaimPending(false);
+    }}
+  }});
+
+  $('claimWxTokBtn').addEventListener('click', async () => {{
+    if (!activeOrder || !activeSecret) return;
+    const generation = orderReqGen;
+    setClaimPending(true);
+    try {{
+      const res = await fetch('/pay/api/orders/' + encodeURIComponent(activeOrder.order_id) + '/claim-wechat-token', {{
+        method: 'POST',
+        headers: {{ 'X-Order-Secret': activeSecret, 'Content-Type': 'application/json' }},
+        body: '{{}}',
+        cache: 'no-store',
+      }});
+      const data = await res.json();
+      if (generation !== orderReqGen) return;
+      if (!res.ok || !data.ok) {{
+        throw new Error((data.error && data.error.message) || '领取微信重连凭据失败');
+      }}
+      wxTokenClaimed = true;
+      $('claimWxTokBtn').classList.add('hidden');
+      $('resWxTenant').textContent = data.tenant_id;
+      $('resWxTok').textContent = data.wechat_bind_token;
+      $('claimedWxTokBox').classList.remove('hidden');
+    }} catch (e) {{
+      if (generation !== orderReqGen) return;
+      const errEl = $('orderWechatErr');
+      errEl.textContent = e.message || '领取失败';
+      errEl.classList.remove('hidden');
+    }} finally {{
+      setClaimPending(false);
     }}
   }});
 
   function wireCopy(btnId, textElId) {{
     const btn = $(btnId);
+    if (!btn) return;
     const label = btn.textContent;
-    let resetTimer;
-    btn.addEventListener('click', async () => {{
-      const text = $(textElId).textContent || '';
-      if (!text) return;
-      try {{
-        await navigator.clipboard.writeText(text);
-        clearTimeout(resetTimer);
-        btn.textContent = '已复制';
-        btn.classList.add('copied');
-        resetTimer = setTimeout(() => {{
-          btn.textContent = label;
-          btn.classList.remove('copied');
-        }}, 1500);
-      }} catch (_e) {{}}
-    }});
+    btn.addEventListener('click', () => copyTextWithFallback($(textElId).textContent || '', btn, label));
   }}
+  wireCopy('copyTenantBtn', 'resTenant');
   wireCopy('copyUrlBtn', 'resUrl');
   wireCopy('copyAuthBtn', 'resAuth');
+  wireCopy('copyWxTenantBtn', 'resWxTenant');
+  wireCopy('copyWxTokBtn', 'resWxTok');
 
   const wxStatusLabels = {{
     requested: '正在申请二维码…',
@@ -1743,7 +2040,18 @@ body {{
       meta.appendChild(d);
     }};
     addM('助手编号', sess.tenant_id);
-    addM('会话有效至', sess.expires_at);
+    const expRow = document.createElement('div');
+    expRow.className = 'kv-row';
+    const expK = document.createElement('span');
+    expK.className = 'kv-key';
+    expK.textContent = '会话有效至';
+    const expC = document.createElement('code');
+    expC.id = 'wxCountdownCode';
+    expC.textContent = formatBeijingIso(sess.expires_at) + (sess.expires_at ? ('（' + formatCountdown(sess.expires_at) + '）') : '');
+    expRow.appendChild(expK);
+    expRow.appendChild(expC);
+    meta.appendChild(expRow);
+    if (sess.expires_at && !countdownTimer) countdownTimer = setInterval(updateOrderCountdowns, 1000);
 
     showWxQr((sess.status === 'qr_ready' || sess.status === 'scanned') ? (sess.qr_png_base64 || '') : '');
 
@@ -1854,19 +2162,19 @@ body {{
     if (mode === 'order') {{
       if (!activeOrder || !activeSecret) return;
       headers['X-Order-Secret'] = activeSecret;
-      body = {{ auth_mode: 'order', order_id: activeOrder.order_id }};
+      body = {{ auth_mode: 'order', order_id: activeOrder.order_id, restart: true }};
     }} else {{
       const tid = ($('wxTenantInput').value || '').trim();
       let tok = ($('wxTokenInput').value || '').trim();
       if (/^Bearer\\s+/i.test(tok)) tok = tok.replace(/^Bearer\\s+/i, '').trim();
       if (!tid || !tok) {{
-        errEl.textContent = '请填写你的助手编号和专属密钥';
+        errEl.textContent = '请填写你的助手编号和微信重连凭据';
         errEl.classList.remove('hidden');
         return;
       }}
       headers['X-Tenant-Token'] = tok;
       $('wxTokenInput').value = '';
-      body = {{ auth_mode: 'tenant', tenant_id: tid }};
+      body = {{ auth_mode: 'tenant', tenant_id: tid, restart: true }};
     }}
     btnEl.disabled = true;
     const reqGen = ++bindReqGen;
@@ -1985,20 +2293,29 @@ body {{
 
   $('backBtn').addEventListener('click', () => {{
     clearBindSessionUi();
+    clearOrderSession();
+    orderReqGen += 1;
     if (pollTimer) {{ clearInterval(pollTimer); pollTimer = null; }}
+    if (countdownTimer) {{ clearInterval(countdownTimer); countdownTimer = null; }}
     activeOrder = null;
     activeSecret = '';
     orderClaimed = false;
+    wxTokenClaimed = false;
     notifySubmitting = false;
     $('orderClaimWarn').classList.add('hidden');
     $('payerNoteInput').value = '';
     $('payerNoteInput').disabled = false;
     $('manualPaidBox').classList.add('hidden');
     $('orderWechatCard').classList.add('hidden');
+    $('advancedMcpBox').classList.add('hidden');
+    $('claimedWxTokBox').classList.add('hidden');
+    $('recheckOrderBtn').classList.add('hidden');
     $('wxTokenInput').value = '';
     $('resTenant').textContent = '';
     $('resUrl').textContent = '';
     $('resAuth').textContent = '';
+    $('resWxTenant').textContent = '';
+    $('resWxTok').textContent = '';
     showQr('');
     $('claimedBox').classList.add('hidden');
     $('wxSessionView').classList.add('hidden');
@@ -2007,7 +2324,70 @@ body {{
     loadCatalog();
   }});
 
-  loadCatalog();
+  function applyUrlPrefill() {{
+    try {{
+      const params = new URLSearchParams(window.location.search || '');
+      const tabVals = params.getAll('tab');
+      const tenantVals = params.getAll('tenant');
+      if (tabVals.length === 1) {{
+        const t = tabVals[0].trim().toLowerCase();
+        if (t === 'topup') setOrderType('topup');
+        else if (t === 'wechat') setOrderType('wechat');
+        else if (t === 'new' || t === 'new_tenant') setOrderType('new_tenant');
+      }}
+      if (tenantVals.length === 1) {{
+        const tid = tenantVals[0].trim();
+        if (TENANT_ID_PATTERN.test(tid)) {{
+          $('tenantInput').value = tid;
+          $('wxTenantInput').value = tid;
+        }}
+      }}
+    }} catch (_e) {{}}
+  }}
+
+  async function maybeRestoreOrderSession() {{
+    const saved = loadOrderSession();
+    if (!saved) return;
+    const reqGen = ++orderReqGen;
+    try {{
+      const res = await fetch('/pay/api/orders/' + encodeURIComponent(saved.order_id), {{
+        headers: {{ 'X-Order-Secret': saved.order_secret }},
+        cache: 'no-store',
+      }});
+      const data = await res.json();
+      if (reqGen !== orderReqGen) return;
+      if (!res.ok || !data.ok || !data.order) {{
+        if ([403, 404, 410].includes(res.status)) clearOrderSession();
+        else setErr('暂时无法恢复订单，请稍后刷新本页，避免重复付款。');
+        return;
+      }}
+      activeSecret = saved.order_secret;
+      showOrder(data.order, data.qr_png_base64 || '');
+      if (!['completed', 'expired', 'cancelled', 'failed', 'needs_review', 'paid_late_review'].includes(data.order.status)) {{
+        if (pollTimer) clearInterval(pollTimer);
+        pollTimer = setInterval(() => pollOnce(false), 3000);
+      }}
+    }} catch (_e) {{
+      if (reqGen === orderReqGen) setErr('暂时无法恢复订单，请稍后刷新本页，避免重复付款。');
+    }}
+  }}
+
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {{
+    document.addEventListener('visibilitychange', () => {{
+      if (!document.hidden) {{
+        updateOrderCountdowns();
+        if (activeOrder && activeSecret) pollOnce(false);
+      }}
+    }});
+  }}
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {{
+    window.addEventListener('focus', () => {{
+      updateOrderCountdowns();
+    }});
+  }}
+
+  applyUrlPrefill();
+  loadCatalog().then(() => maybeRestoreOrderSession());
 }})();
 </script>
 </body>
@@ -2429,6 +2809,83 @@ body {{
     return html.encode('utf-8')
 
 
+def _render_wap_redirect_html(nonce: str, *, expected_gateway_url: str) -> bytes:
+    """Isolated CSP-hardened Alipay WAP submitter page (strict form-action pinned to official Alipay origin)."""
+    gw_json = json.dumps(expected_gateway_url)
+    html = f'''<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex,nofollow">
+<title>正在前往支付宝 · 个人助手</title>
+<style nonce="{nonce}">
+body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F8F4EC;color:#231F1B;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;padding:20px}}
+.card{{max-width:420px;width:100%;background:#fff;border:1px solid #E4DCD0;border-radius:16px;padding:24px;text-align:center}}
+.err{{color:#A83226;margin-top:12px;font-size:14px}}
+a{{display:inline-block;margin-top:16px;color:#B85D3B;text-decoration:none;font-weight:600}}
+</style>
+</head>
+<body>
+<div class="card">
+  <h2 id="title">正在安全前往支付宝…</h2>
+  <p id="msg">付款完成后会自动返回订单页核验到账，请勿关闭当前标签页。</p>
+  <div id="err" class="err"></div>
+  <a href="/pay">返回订单页</a>
+</div>
+<script nonce="{nonce}">
+(async function() {{
+  'use strict';
+  const EXPECTED_GW = {gw_json};
+  const showErr = (text) => {{
+    document.getElementById('title').textContent = '无法发起支付宝跳转';
+    document.getElementById('err').textContent = text;
+  }};
+  let saved = null;
+  try {{
+    const raw = window.sessionStorage.getItem('pa_pay_active_order_v1');
+    saved = raw && raw.length <= 512 ? JSON.parse(raw) : null;
+  }} catch (_e) {{}}
+  if (!saved || Object.keys(saved).length !== 2 || typeof saved.order_id !== 'string' || typeof saved.order_secret !== 'string'
+      || !/^[A-Za-z0-9_-]{{8,64}}$/.test(saved.order_id) || !/^[A-Za-z0-9_-]{{16,256}}$/.test(saved.order_secret)) {{
+    showErr('未找到有效的待支付订单会话，请返回订单页重新下单。');
+    return;
+  }}
+  try {{
+    const res = await fetch('/pay/api/orders/' + encodeURIComponent(saved.order_id) + '/wap-launch', {{
+      method: 'POST',
+      headers: {{ 'X-Order-Secret': saved.order_secret, 'Content-Type': 'application/json' }},
+      body: '{{}}',
+      cache: 'no-store',
+    }});
+    const data = await res.json();
+    if (!res.ok || !data.ok || !data.gateway_url || !data.params || data.gateway_url !== EXPECTED_GW) {{
+      throw new Error((data.error && data.error.message) || '支付宝跳转参数校验失败');
+    }}
+    const form = document.createElement('form');
+    form.method = 'POST';
+    form.action = data.gateway_url;
+    for (const [k, v] of Object.entries(data.params)) {{
+      const inp = document.createElement('input');
+      inp.type = 'hidden';
+      inp.name = k;
+      inp.value = String(v);
+      form.appendChild(inp);
+    }}
+    document.body.appendChild(form);
+    form.submit();
+  }} catch (e) {{
+    showErr(e.message || '网络异常，请返回订单页重试。');
+  }}
+}})();
+</script>
+</body>
+</html>
+'''
+    return html.encode('utf-8')
+
+
 class PayPortalApp:
     """Public payment portal & Alipay callback application (strictly isolated to port 8791)."""
 
@@ -2438,6 +2895,7 @@ class PayPortalApp:
         *,
         trusted_proxy_cidrs: tuple[str, ...] = (),
         enforce_trusted_peer: bool = False,
+        expected_payment_mode: str = '',
         query_min_interval_s: float = DEFAULT_QUERY_MIN_INTERVAL_S,
         alipay_transport=None,
         clock_mono=time.monotonic,
@@ -2445,10 +2903,12 @@ class PayPortalApp:
         self.store = store
         self.dir = store.dir
         self.enforce_trusted_peer = bool(enforce_trusted_peer)
+        self.expected_payment_mode = str(expected_payment_mode or '').strip().lower()
         self.query_min_interval_s = max(0.5, float(query_min_interval_s))
         self.alipay_transport = alipay_transport
         self._clock_mono = clock_mono
         self._limiter = _SlidingRateLimiter(clock_mono=clock_mono)
+        self._alipay_sem = threading.BoundedSemaphore(DEFAULT_ALIPAY_UPSTREAM_CONCURRENCY)
         self._qr_cache_lock = threading.Lock()
         self._qr_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._query_lock = threading.Lock()
@@ -2464,6 +2924,32 @@ class PayPortalApp:
             if cleaned:
                 nets.append(ipaddress.ip_network(cleaned, strict=False))
         self._trusted_nets = tuple(nets)
+
+    def readiness_check(self) -> tuple[bool, dict[str, Any]]:
+        """Verify alipay.json, plans.json, claim_seal.key, and billing.sqlite3 readability without side effects."""
+        try:
+            cfg = load_alipay_config(self.dir)
+            if self.expected_payment_mode and cfg['mode'] != self.expected_payment_mode:
+                raise AlipayError(f'支付模式不匹配（期望 {self.expected_payment_mode}，实际 {cfg["mode"]}）')
+            plans = load_plans(self.dir)
+            if not plans:
+                raise PaymentError('套餐列表为空')
+            load_claim_seal_key(self.dir)
+            with self.store.billing._lock, closing(self.store.billing._connect()) as conn:
+                conn.execute('SELECT 1 FROM payment_orders LIMIT 1').fetchone()
+            return True, {
+                'ok': True,
+                'service': 'billing-pay-portal',
+                'payment_mode': cfg['mode'],
+                'wap_enabled': bool(cfg.get('wap_enabled', False)),
+            }
+        except (AlipayError, PaymentError, BillingError, OSError, Exception) as exc:
+            return False, {
+                'ok': False,
+                'service': 'billing-pay-portal',
+                'payment_mode': 'unconfigured',
+                'error': str(exc)[:120],
+            }
 
     def is_trusted_peer(self, peer_ip: str) -> bool:
         ip = _parse_ip(peer_ip)
@@ -2529,6 +3015,8 @@ class PayPortalApp:
                 return
             if oid in self._query_last_mono or len(self._query_last_mono) >= self.store.max_global_pending:
                 return
+            if not self._alipay_sem.acquire(blocking=False):
+                return
             self._query_inflight.add(oid)
             self._query_last_mono[oid] = now_m
         try:
@@ -2551,6 +3039,7 @@ class PayPortalApp:
             # Best-effort fallback poll; never break client status view on transient Alipay outage.
             return
         finally:
+            self._alipay_sem.release()
             with self._query_lock:
                 self._query_inflight.discard(oid)
 
@@ -2564,18 +3053,27 @@ class PayPortalApp:
             return 429, {'error': {'code': 'rate_limit_exceeded', 'message': '下单过于频繁，请稍后再试'}}
         if not isinstance(payload, dict):
             return 400, {'error': {'code': 'invalid_request', 'message': '请求体必须为 JSON 对象'}}
-        extra = set(payload) - {'order_type', 'plan_id', 'target_tenant_id'}
+        extra = set(payload) - {'order_type', 'plan_id', 'target_tenant_id', 'payment_channel'}
         if extra:
             return 400, {'error': {'code': 'invalid_request', 'message': '请求包含不支持的字段'}}
         cfg = load_alipay_config(self.dir)
+        channel = str(payload.get('payment_channel') or 'qr').strip().lower()
+        need_upstream = cfg['mode'] in ('alipay_prod', 'alipay_sandbox') and channel == 'qr'
         client = self._build_alipay_client(cfg) if cfg['mode'] in ('alipay_prod', 'alipay_sandbox') else None
-        order, secret = self.store.create_order(
-            order_type=str(payload.get('order_type') or ''),
-            plan_id=str(payload.get('plan_id') or ''),
-            target_tenant_id=str(payload.get('target_tenant_id') or ''),
-            client_ip=client_ip,
-            alipay_client=client,
-        )
+        if need_upstream and not self._alipay_sem.acquire(blocking=False):
+            return 503, {'error': {'code': 'alipay_busy', 'message': '当前支付通道繁忙，请稍候片刻再试'}}
+        try:
+            order, secret = self.store.create_order(
+                order_type=str(payload.get('order_type') or ''),
+                plan_id=str(payload.get('plan_id') or ''),
+                target_tenant_id=str(payload.get('target_tenant_id') or ''),
+                payment_channel=channel,
+                client_ip=client_ip,
+                alipay_client=client,
+            )
+        finally:
+            if need_upstream:
+                self._alipay_sem.release()
         qr_b64 = self.render_order_qr_b64(order)
         return 201, {
             'ok': True,
@@ -2583,6 +3081,35 @@ class PayPortalApp:
             'order_secret': secret,
             'qr_png_base64': qr_b64,
         }
+
+    def handle_wap_launch(self, client_ip: str, order_id: str, order_secret: str) -> tuple[int, dict[str, Any]]:
+        if not self._limiter.allow('wap_launch', client_ip, limit=20, window_s=600.0):
+            return 429, {'error': {'code': 'rate_limit_exceeded', 'message': '请求过于频繁，请稍后再试'}}
+        order = self.store.get_order_for_client(order_id, order_secret=order_secret)
+        if order.get('status') != 'pending_payment':
+            return 409, {'error': {'code': 'order_not_pending', 'message': '当前订单已不在待支付状态'}}
+        if order.get('payment_channel') != 'wap':
+            return 409, {'error': {'code': 'channel_mismatch', 'message': '该订单不是手机网站支付（WAP）渠道'}}
+        cfg = load_alipay_config(self.dir)
+        if cfg['mode'] != order.get('provider_mode') or not cfg.get('wap_enabled'):
+            return 409, {'error': {'code': 'wap_not_enabled', 'message': '当前未启用官方支付宝手机网站支付'}}
+        client = self._build_alipay_client(cfg)
+        from server.billing_gateway import parse_utc_iso
+        exp_dt = parse_utc_iso(order.get('payment_expires_at') or order.get('expires_at'))
+        signed = client.build_wap_pay_params(
+            out_trade_no=order['order_id'],
+            amount_cents=int(order['price_cents']),
+            subject=f'个人助手-{order["plan_name"]}',
+            expires_at=exp_dt,
+            timeout_express=f'{max(1, self.store.order_ttl_seconds // 60)}m',
+        )
+        return 200, {'ok': True, **signed}
+
+    def handle_claim_wechat_token(self, client_ip: str, order_id: str, order_secret: str) -> tuple[int, dict[str, Any]]:
+        if not self._limiter.allow('claim', client_ip, limit=12, window_s=60.0):
+            return 429, {'error': {'code': 'rate_limit_exceeded', 'message': '请求过于频繁，请稍后再试'}}
+        res = self.store.claim_wechat_bind_token(order_id, order_secret=order_secret)
+        return 200, res
 
     def handle_get_order(self, client_ip: str, order_id: str, order_secret: str) -> tuple[int, dict[str, Any]]:
         if not self._limiter.allow('poll', client_ip, limit=60, window_s=60.0):
@@ -2676,38 +3203,57 @@ class PayPortalApp:
         *,
         order_secret: str = '',
         tenant_token: str = '',
+        wechat_bind_token: str = '',
     ) -> tuple[int, dict[str, Any]]:
         if not self._limiter.allow('wechat_bind_create', client_ip, limit=18, window_s=600.0):
             return 429, {'error': {'code': 'rate_limit_exceeded', 'message': '请求过于频繁，请稍后再试'}}
         if not isinstance(payload, dict):
             return 400, {'error': {'code': 'invalid_request', 'message': '请求体必须为 JSON 对象'}}
+        raw_restart = payload.get('restart', False)
+        if type(raw_restart) is not bool:
+            return 400, {'error': {'code': 'invalid_request', 'message': 'restart 必须为布尔值'}}
         mode = str(payload.get('auth_mode') or '').strip()
         if mode == 'order':
-            extra = set(payload) - {'auth_mode', 'order_id'}
+            extra = set(payload) - {'auth_mode', 'order_id', 'restart'}
             if extra:
                 return 400, {'error': {'code': 'invalid_request', 'message': '请求包含不支持的字段'}}
-            if tenant_token or not order_secret:
+            if tenant_token or wechat_bind_token or not order_secret:
                 return 400, {'error': {'code': 'invalid_auth_headers', 'message': '订单认证仅允许携带 X-Order-Secret 请求头'}}
             session, secret = self.store.create_wechat_bind_session(
                 auth_mode='order',
                 order_id=str(payload.get('order_id') or ''),
                 order_secret=order_secret,
+                restart=raw_restart,
                 client_ip=client_ip,
             )
         elif mode == 'tenant':
-            extra = set(payload) - {'auth_mode', 'tenant_id'}
+            extra = set(payload) - {'auth_mode', 'tenant_id', 'restart'}
             if extra:
                 return 400, {'error': {'code': 'invalid_request', 'message': '请求包含不支持的字段'}}
-            if order_secret or not tenant_token:
+            if order_secret or wechat_bind_token or not tenant_token:
                 return 400, {'error': {'code': 'invalid_auth_headers', 'message': '租户认证仅允许携带 X-Tenant-Token 请求头'}}
             session, secret = self.store.create_wechat_bind_session(
                 auth_mode='tenant',
                 tenant_id=str(payload.get('tenant_id') or ''),
                 tenant_token=tenant_token,
+                restart=raw_restart,
+                client_ip=client_ip,
+            )
+        elif mode == 'wechat_bind':
+            extra = set(payload) - {'auth_mode', 'tenant_id', 'restart'}
+            if extra:
+                return 400, {'error': {'code': 'invalid_request', 'message': '请求包含不支持的字段'}}
+            if order_secret or tenant_token or not wechat_bind_token:
+                return 400, {'error': {'code': 'invalid_auth_headers', 'message': '独立重连认证仅允许携带 X-WeChat-Bind-Token 请求头'}}
+            session, secret = self.store.create_wechat_bind_session(
+                auth_mode='wechat_bind',
+                tenant_id=str(payload.get('tenant_id') or ''),
+                wechat_bind_token=wechat_bind_token,
+                restart=raw_restart,
                 client_ip=client_ip,
             )
         else:
-            return 400, {'error': {'code': 'invalid_auth_mode', 'message': '认证方式无效（仅支持 order / tenant）'}}
+            return 400, {'error': {'code': 'invalid_auth_mode', 'message': '认证方式无效（仅支持 order / tenant / wechat_bind）'}}
         return 201, {
             'ok': True,
             'session': session,
@@ -2880,7 +3426,7 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
         # Pre-body strict route + method allowlist (NEVER expose /v1/* on 8791!).
         if self.command == 'GET':
             allowed = (
-                raw_path in ('/health', '/pay', '/pay/', '/pay/api/catalog', '/pay/review', '/pay/review/')
+                raw_path in ('/health', '/pay', '/pay/', '/pay/wap', '/pay/api/catalog', '/pay/review', '/pay/review/')
                 or ORDER_STATUS_PATH_RE.fullmatch(raw_path) is not None
                 or REVIEW_PAGE_PATH_RE.fullmatch(raw_path) is not None
                 or WECHAT_BIND_SESSION_PATH_RE.fullmatch(raw_path) is not None
@@ -2899,6 +3445,8 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
                     '/pay/api/wechat-bind/sessions',
                 )
                 or ORDER_CLAIM_PATH_RE.fullmatch(raw_path) is not None
+                or ORDER_CLAIM_WX_TOKEN_PATH_RE.fullmatch(raw_path) is not None
+                or ORDER_WAP_LAUNCH_PATH_RE.fullmatch(raw_path) is not None
                 or ORDER_NOTIFY_PAID_PATH_RE.fullmatch(raw_path) is not None
                 or WECHAT_BIND_PIN_PATH_RE.fullmatch(raw_path) is not None
                 or WECHAT_BIND_CANCEL_PATH_RE.fullmatch(raw_path) is not None
@@ -2913,9 +3461,12 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
             if urlsplit(self.path).query:
                 self._send_json(400, {'error': {'code': 'query_not_allowed', 'message': '微信绑定接口不允许在 URL 查询参数中传递数据'}})
                 return False
-            allowed_auth = (('X-Order-Secret', 'X-Tenant-Token') if raw_path == '/pay/api/wechat-bind/sessions'
-                            else ('X-Bind-Secret',))
-            auth_headers = ('X-Order-Secret', 'X-Tenant-Token', 'X-Bind-Secret', 'X-Review-Token', 'Authorization')
+            allowed_auth = (
+                ('X-Order-Secret', 'X-Tenant-Token', 'X-WeChat-Bind-Token')
+                if raw_path == '/pay/api/wechat-bind/sessions'
+                else ('X-Bind-Secret',)
+            )
+            auth_headers = ('X-Order-Secret', 'X-Tenant-Token', 'X-WeChat-Bind-Token', 'X-Bind-Secret', 'X-Review-Token', 'Authorization')
             supplied = [name for name in auth_headers for _ in _header_values(self.headers, name)]
             if len(supplied) > 1 or any(name not in allowed_auth for name in supplied):
                 self._send_json(400, {'error': {'code': 'invalid_header', 'message': '微信绑定接口只接受对应的单一认证请求头'}})
@@ -2926,16 +3477,8 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
         app: PayPortalApp = self.server.app  # type: ignore[attr-defined]
         path = urlsplit(self.path).path
         if path == '/health':
-            mode = ''
-            try:
-                mode = load_alipay_config(app.dir)['mode']
-            except AlipayError:
-                mode = 'unconfigured'
-            self._send_json(200, {
-                'ok': True,
-                'service': 'billing-pay-portal',
-                'payment_mode': mode,
-            }, ignore_disconnect=True)
+            ok, health_doc = app.readiness_check()
+            self._send_json(200 if ok else 503, health_doc, ignore_disconnect=True)
             return
         try:
             client_ip = app.resolve_client_ip(self._peer_ip(), self.headers)
@@ -2950,6 +3493,25 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
                 f"img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
             )
             self._send_bytes(200, 'text/html; charset=utf-8', _render_pay_html(nonce), csp=csp)
+            return
+
+        if path == '/pay/wap':
+            try:
+                cfg = load_alipay_config(app.dir)
+            except AlipayError:
+                self._send_json(503, {'error': {'code': 'pay_unavailable', 'message': '支付配置未就绪'}})
+                return
+            if cfg['mode'] not in ALIPAY_GATEWAY_ENDPOINTS or not cfg.get('wap_enabled'):
+                self._send_json(404, {'error': {'code': 'wap_not_enabled', 'message': '当前未启用手机网站支付'}})
+                return
+            gw_url = ALIPAY_GATEWAY_ENDPOINTS[cfg['mode']]
+            gw_origin = urlsplit(gw_url).scheme + '://' + urlsplit(gw_url).netloc
+            nonce = secrets.token_urlsafe(18)
+            csp = (
+                f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; "
+                f"connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action {gw_origin}"
+            )
+            self._send_bytes(200, 'text/html; charset=utf-8', _render_wap_redirect_html(nonce, expected_gateway_url=gw_url), csp=csp)
             return
 
         if path in ('/pay/review', '/pay/review/') or REVIEW_PAGE_PATH_RE.fullmatch(path) is not None:
@@ -3072,6 +3634,40 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
             self._send_json(status, body)
             return
 
+        m_wx_tok = ORDER_CLAIM_WX_TOKEN_PATH_RE.fullmatch(path)
+        if m_wx_tok:
+            try:
+                secret = _single_header(self.headers, 'X-Order-Secret', '') or ''
+            except ValueError as exc:
+                self._send_json(400, {'error': {'code': 'invalid_header', 'message': str(exc)}})
+                return
+            try:
+                status, body = app.handle_claim_wechat_token(client_ip, m_wx_tok.group(1), secret)
+            except (PaymentError, BillingError) as exc:
+                st = getattr(exc, 'status', 400)
+                code = getattr(exc, 'code', 'claim_error')
+                self._send_json(st, {'error': {'code': code, 'message': str(exc)}})
+                return
+            self._send_json(status, body)
+            return
+
+        m_wap = ORDER_WAP_LAUNCH_PATH_RE.fullmatch(path)
+        if m_wap:
+            try:
+                secret = _single_header(self.headers, 'X-Order-Secret', '') or ''
+            except ValueError as exc:
+                self._send_json(400, {'error': {'code': 'invalid_header', 'message': str(exc)}})
+                return
+            try:
+                status, body = app.handle_wap_launch(client_ip, m_wap.group(1), secret)
+            except (PaymentError, AlipayError, BillingError) as exc:
+                st = getattr(exc, 'status', 400)
+                code = getattr(exc, 'code', 'wap_launch_error')
+                self._send_json(st, {'error': {'code': code, 'message': str(exc)}})
+                return
+            self._send_json(status, body)
+            return
+
         m_paid = ORDER_NOTIFY_PAID_PATH_RE.fullmatch(path)
         if m_paid:
             try:
@@ -3126,6 +3722,7 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
         if path == '/pay/api/wechat-bind/sessions':
             order_secret = self.headers.get('X-Order-Secret', '').strip()
             tenant_token = self.headers.get('X-Tenant-Token', '').strip()
+            wechat_bind_token = self.headers.get('X-WeChat-Bind-Token', '').strip()
             try:
                 payload = json.loads(raw.decode('utf-8')) if raw else {}
             except (ValueError, RecursionError):
@@ -3137,6 +3734,7 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
                     payload,
                     order_secret=order_secret or '',
                     tenant_token=tenant_token or '',
+                    wechat_bind_token=wechat_bind_token or '',
                 )
             except (PaymentError, BillingError) as exc:
                 st = getattr(exc, 'status', 400)
@@ -3172,10 +3770,13 @@ class _PayPortalHandler(BaseHTTPRequestHandler):
         self._send_json(404, {'error': {'code': 'not_found', 'message': '接口不存在'}})
 
 
-class PayPortalServer(ThreadingHTTPServer):
-    allow_reuse_address = True
-    daemon_threads = True
-
-    def __init__(self, address: tuple[str, int], app: PayPortalApp):
+class PayPortalServer(BoundedThreadingHTTPServer):
+    def __init__(
+        self,
+        address: tuple[str, int],
+        app: PayPortalApp,
+        *,
+        max_connections: int = DEFAULT_PAY_MAX_CONNECTIONS,
+    ):
         self.app = app
-        super().__init__(address, _PayPortalHandler)
+        super().__init__(address, _PayPortalHandler, max_connections=max_connections)

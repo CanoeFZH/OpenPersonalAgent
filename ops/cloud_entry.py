@@ -20,6 +20,8 @@ from server.mcp_server import ALL_GRANTS
 from server.tenant_boundary import (
     preflight_state_dir_tenant,
     resolve_tenant_billing_env,
+    resolve_tenant_config_dir_env,
+    resolve_tenant_public_pay_url_env,
     resolve_tenant_runtime_env,
     resolve_tenant_wechat_env,
     validate_tenant_id,
@@ -38,6 +40,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=('serve', 'pair', 'metrics-token', 'runner-token', 'mcp-token', 'init-tenant'))
     parser.add_argument('--state-dir', type=Path, default=Path('/data/runtime'))
+    parser.add_argument('--config-dir', type=Path, default=None, help='租户只读控制面配置目录（默认读取 OPA_TENANT_CONFIG_DIR / PA_TENANT_CONFIG_DIR 或与 state-dir 相同）')
     parser.add_argument('--tenant-id', default=None, help='仅 init-tenant 使用：要初始化的租户 ID')
     parser.add_argument('--grants', help='仅 init-tenant 使用：逗号分隔的 MCP 授权范围（默认 chat）')
     parser.add_argument('--host', default='0.0.0.0')
@@ -51,6 +54,11 @@ def main(argv=None):
     tenant_mode, expected_tenant_id = resolve_tenant_runtime_env()
     tenant_wechat_enabled = resolve_tenant_wechat_env(tenant_mode=tenant_mode)
     tenant_billing = resolve_tenant_billing_env(tenant_mode=tenant_mode)
+    env_config_dir = resolve_tenant_config_dir_env(tenant_mode=tenant_mode)
+    if not tenant_mode and args.config_dir is not None and args.config_dir.resolve() != args.state_dir.resolve():
+        parser.error('非租户模式下 --config-dir 必须与 --state-dir 指向同一目录')
+    public_pay_url = resolve_tenant_public_pay_url_env(tenant_mode=tenant_mode)
+    eff_config_dir = args.config_dir if args.config_dir is not None else (env_config_dir if env_config_dir is not None else args.state_dir)
     if args.command == 'init-tenant':
         if tenant_wechat_enabled:
             parser.exit(1, 'init-tenant 阶段不支持同时启用 PA_TENANT_WECHAT。\n')
@@ -64,13 +72,19 @@ def main(argv=None):
         if not grants or (set(grants) - ALL_GRANTS):
             parser.exit(2, f'未知的 MCP 授权范围：{sorted(set(grants) - ALL_GRANTS)}\n')
         sdir = args.state_dir
-        if sdir.is_symlink():
-            parser.exit(1, 'state-dir 不能是符号链接。\n')
+        cdir = eff_config_dir
+        if sdir.is_symlink() or cdir.is_symlink():
+            parser.exit(1, 'state-dir 或 config-dir 不能是符号链接。\n')
         sdir.mkdir(parents=True, mode=0o700, exist_ok=True)
         if any(sdir.iterdir()):
             parser.exit(1, 'init-tenant 仅用于初始化全新空租户目录。\n')
         os.chmod(sdir, 0o700)
-        policy_path = sdir / 'mcp_policy.json'
+        if cdir.resolve() != sdir.resolve():
+            cdir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            if any(cdir.iterdir()):
+                parser.exit(1, 'init-tenant 仅用于初始化全新空配置目录。\n')
+            os.chmod(cdir, 0o700)
+        policy_path = cdir / 'mcp_policy.json'
         policy_doc = {
             'grants': grants,
             'allowed_origins': [],
@@ -85,7 +99,8 @@ def main(argv=None):
             stream.flush()
             os.fsync(stream.fileno())
         app = Application(
-            sdir, demo=True, tenant_id=tid, tenant_mode=True, allow_tenant_bootstrap=True,
+            sdir, demo=True, tenant_id=tid, tenant_mode=True,
+            config_dir=cdir, allow_tenant_bootstrap=True,
         )
         try:
             app.ensure_mcp_token()
@@ -103,12 +118,15 @@ def main(argv=None):
         print(f'隔离 runner 令牌{action}并保存在：{rpath}（0600，长度 {len(tok)}）', flush=True)
         return
     if args.command == 'mcp-token':
-        mpath, tok, created = provision_mcp_token(args.state_dir, tenant_mode=tenant_mode)
+        mpath, tok, created = provision_mcp_token(
+            eff_config_dir, tenant_mode=tenant_mode, state_dir_for_db=args.state_dir,
+        )
         action = '已新建' if created else '已校验现有'
         print(f'隔离 MCP / GrokBot 令牌{action}并保存在：{mpath}（0600，长度 {len(tok)}）', flush=True)
         return
-    for name in ('state.sqlite3', 'admin.token'):
-        path = args.state_dir / name
+    db_path = args.state_dir / 'state.sqlite3'
+    admin_path = eff_config_dir / 'admin.token'
+    for path in (db_path, admin_path):
         if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
             parser.exit(1, '请先恢复原后端的数据和令牌，再启动云端服务。\n')
     app = Application(
@@ -118,6 +136,8 @@ def main(argv=None):
         tenant_mode=tenant_mode,
         tenant_wechat_enabled=tenant_wechat_enabled,
         tenant_billing=tenant_billing,
+        config_dir=(eff_config_dir if tenant_mode else None),
+        public_pay_url=public_pay_url,
     )
     metrics_server = None
     try:

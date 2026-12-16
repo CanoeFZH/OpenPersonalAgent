@@ -43,6 +43,7 @@ from server.alipay_client import (
     ORDER_ID_RE,
     TRADE_NO_RE,
     cents_to_cny_str,
+    is_official_alipay_qr_url,
     load_alipay_config,
     mode_to_provider_env,
     sanitize_alipay_config,
@@ -75,12 +76,16 @@ WECHAT_BIND_ACTIVE_STATUSES = ('requested', 'qr_ready', 'scanned', 'need_pin', '
 WECHAT_BIND_PRECOMMIT_STATUSES = ('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted')
 
 DEFAULT_ORDER_TTL_SECONDS = 900         # 15 minutes local payment reservation
+DEFAULT_REVIEW_GRACE_SECONDS = 86400    # 24 hours independent admin review window after manual_qr notify-paid
 DEFAULT_CLAIM_TTL_SECONDS = 1800        # 30 minutes one-time activation claim TTL
 DEFAULT_CAPACITY_MAX_AGE_SECONDS = 180
 DEFAULT_HEARTBEAT_MAX_AGE_SECONDS = 180
 DEFAULT_MAX_PENDING_PER_IP = 3
 DEFAULT_MAX_ORDERS_PER_IP_10M = 6
 DEFAULT_MAX_GLOBAL_PENDING = 30
+DEFAULT_MAX_PENDING_REVIEW_PER_IP = 2
+DEFAULT_MAX_GLOBAL_PENDING_REVIEW = 12
+VALID_PAYMENT_CHANNELS = frozenset({'qr', 'wap'})
 MAX_BUYER_NOTE_CHARS = 80
 MAX_REVIEW_NOTIFY_ATTEMPTS = 5
 DEFAULT_WECHAT_BIND_TTL_SECONDS = 240
@@ -395,7 +400,9 @@ def _ensure_claim_seal_key_conn(conn: sqlite3.Connection, bdir: Path, *, clock) 
     key_path = bdir / 'claim_seal.key'
     if key_path.exists():
         return load_claim_seal_key(bdir)
-    if conn.execute("SELECT 1 FROM payment_orders WHERE activation_ciphertext_b64 != '' LIMIT 1").fetchone():
+    if conn.execute(
+        "SELECT 1 FROM payment_orders WHERE activation_ciphertext_b64 != '' OR wechat_bind_ciphertext_b64 != '' LIMIT 1"
+    ).fetchone():
         raise PaymentError('未领取凭据的密封密钥缺失，请恢复原密钥或先吊销旧领取件')
     if conn.execute(
         "SELECT 1 FROM payment_review_requests WHERE review_token_hash != '' AND review_token_consumed_at = '' LIMIT 1"
@@ -434,6 +441,21 @@ def load_claim_seal_key(billing_dir: Path) -> tuple[int, bytes]:
 def _activation_aad(*, order_id: str, tenant_id: str, instance_id: str, expires_at: str, key_version: int) -> bytes:
     return json.dumps(
         {
+            'order_id': order_id,
+            'tenant_id': tenant_id,
+            'instance_id': instance_id,
+            'expires_at': expires_at,
+            'key_version': int(key_version),
+        },
+        sort_keys=True,
+        separators=(',', ':'),
+    ).encode('utf-8')
+
+
+def _wechat_bind_token_claim_aad(*, order_id: str, tenant_id: str, instance_id: str, expires_at: str, key_version: int) -> bytes:
+    return json.dumps(
+        {
+            'purpose': 'wechat_bind_token_claim',
             'order_id': order_id,
             'tenant_id': tenant_id,
             'instance_id': instance_id,
@@ -567,23 +589,29 @@ class PaymentStore:
         billing_store: BillingStore,
         *,
         order_ttl_seconds: int = DEFAULT_ORDER_TTL_SECONDS,
+        review_grace_seconds: int = DEFAULT_REVIEW_GRACE_SECONDS,
         claim_ttl_seconds: int = DEFAULT_CLAIM_TTL_SECONDS,
         max_capacity_age_seconds: int = DEFAULT_CAPACITY_MAX_AGE_SECONDS,
         max_heartbeat_age_seconds: int = DEFAULT_HEARTBEAT_MAX_AGE_SECONDS,
         max_pending_per_ip: int = DEFAULT_MAX_PENDING_PER_IP,
         max_orders_per_ip_10m: int = DEFAULT_MAX_ORDERS_PER_IP_10M,
         max_global_pending: int = DEFAULT_MAX_GLOBAL_PENDING,
+        max_pending_review_per_ip: int = DEFAULT_MAX_PENDING_REVIEW_PER_IP,
+        max_global_pending_review: int = DEFAULT_MAX_GLOBAL_PENDING_REVIEW,
     ):
         self.billing = billing_store
         self.dir = billing_store.dir
         self.clock = billing_store.clock
         self.order_ttl_seconds = max(30, int(order_ttl_seconds))
+        self.review_grace_seconds = max(60, int(review_grace_seconds))
         self.claim_ttl_seconds = max(60, int(claim_ttl_seconds))
         self.max_capacity_age_seconds = max(10, int(max_capacity_age_seconds))
         self.max_heartbeat_age_seconds = max(10, int(max_heartbeat_age_seconds))
         self.max_pending_per_ip = max(1, int(max_pending_per_ip))
         self.max_orders_per_ip_10m = max(1, int(max_orders_per_ip_10m))
         self.max_global_pending = max(1, int(max_global_pending))
+        self.max_pending_review_per_ip = max(1, int(max_pending_review_per_ip))
+        self.max_global_pending_review = max(1, int(max_global_pending_review))
 
     def _close_review_request_conn(
         self,
@@ -639,8 +667,10 @@ class PaymentStore:
             (now_s, now_s),
         )
         cur_act = conn.execute(
-            "UPDATE payment_orders SET activation_ciphertext_b64='', activation_nonce_b64='', updated_at=? "
-            "WHERE activation_ciphertext_b64 != '' AND activation_expires_at != '' AND activation_expires_at <= ?",
+            "UPDATE payment_orders SET activation_ciphertext_b64='', activation_nonce_b64='', "
+            "wechat_bind_ciphertext_b64='', wechat_bind_nonce_b64='', updated_at=? "
+            "WHERE (activation_ciphertext_b64 != '' OR wechat_bind_ciphertext_b64 != '') "
+            "AND activation_expires_at != '' AND activation_expires_at <= ?",
             (now_s, now_s),
         )
         # Expire non-committing WeChat bind sessions; NEVER clear an active `committing` session prematurely.
@@ -755,14 +785,19 @@ class PaymentStore:
             used -= 1
         avail = max(0, snap['max_active_tenants'] - used)
         active_binds, reserved_backends = self._host_reservations_conn(conn)
-        if avail and active_binds:
-            # An admitted binder already owns helper RAM. Reserve the next backend
-            # when taking an order, since settling a paid order must honor its slot.
-            ram = snap.get('ram_available_mib')
+        ram = snap.get('ram_available_mib')
+        # Enforce actual RAM budget for ALL new-tenant slots whenever host RAM is reported (fixes R6 oversell),
+        # and fail-closed whenever active WeChat binds exist with unknown RAM.
+        if avail and (active_binds or type(ram) is int):
             spare = ram - OWNER_RESERVE_RAM_MIB - active_binds * WECHAT_SIDECAR_RAM_MIB if type(ram) is int else 0
             backend_slots = spare // NEW_TENANT_BACKEND_RAM_MIB - reserved_backends
             if backend_slots < 1:
-                return {'available': False, 'available_slots': 0, 'reason': '微信绑定与在途开通已预留内存，请稍后再试'}
+                reason = (
+                    '微信绑定与在途开通已预留内存，请稍后再试'
+                    if active_binds
+                    else '宿主机剩余可用内存不足以承接新租户，请稍后再试（已有租户可正常续费）'
+                )
+                return {'available': False, 'available_slots': 0, 'reason': reason}
             avail = min(avail, backend_slots)
         if avail <= 0:
             return {
@@ -802,6 +837,7 @@ class PaymentStore:
             'payment_mode': cfg['mode'],
             'provider_env': cfg['provider_env'],
             'public_domain': cfg['public_domain'],
+            'wap_enabled': bool(cfg.get('wap_enabled', False)),
             'manual_payee_name': cfg.get('manual_payee_name', ''),
             'manual_notice': cfg.get('manual_notice', ''),
             'new_tenant_available': bool(cap['available']),
@@ -812,16 +848,22 @@ class PaymentStore:
             'wechat_bind_reason': wx_cap.get('reason', ''),
             'plans': [_public_plan_view(p) for p in plans],
             'order_ttl_seconds': self.order_ttl_seconds,
+            'review_grace_seconds': self.review_grace_seconds,
             'claim_ttl_seconds': self.claim_ttl_seconds,
         }
 
     def _format_order_operator(self, row: sqlite3.Row) -> dict[str, Any]:
         snap = json.loads(row['plan_snapshot_json'])
+        keys = row.keys()
+        pay_ch = str(row['payment_channel'] or 'qr') if 'payment_channel' in keys else 'qr'
+        pay_exp = str(row['payment_expires_at'] or '') if 'payment_expires_at' in keys else ''
+        rev_exp = str(row['review_expires_at'] or '') if 'review_expires_at' in keys else ''
         return {
             'order_id': row['order_id'],
             'order_type': row['order_type'],
             'provider_mode': row['provider_mode'],
             'provider_env': row['provider_env'],
+            'payment_channel': pay_ch,
             'status': row['status'],
             'plan_id': row['plan_id'],
             'plan_name': snap.get('name', ''),
@@ -846,9 +888,17 @@ class PaymentStore:
                 and row['activation_ciphertext_b64'] != ''
                 and row['activation_claimed_at'] == ''
             ),
+            'wechat_bind_token_claimable': bool(
+                'wechat_bind_ciphertext_b64' in keys
+                and row['order_type'] == 'new_tenant'
+                and row['status'] == 'completed'
+                and row['wechat_bind_ciphertext_b64'] != ''
+            ),
             'activation_claimed_at': row['activation_claimed_at'],
             'activation_expires_at': row['activation_expires_at'],
             'created_at': row['created_at'],
+            'payment_expires_at': pay_exp or row['expires_at'],
+            'review_expires_at': rev_exp,
             'expires_at': row['expires_at'],
             'updated_at': row['updated_at'],
         }
@@ -860,8 +910,13 @@ class PaymentStore:
         *,
         review_row: sqlite3.Row | None = None,
         wechat_bind_eligible: bool = False,
+        applied_extend_days: int | None = None,
     ) -> dict[str, Any]:
         snap = json.loads(row['plan_snapshot_json'])
+        keys = row.keys()
+        pay_ch = str(row['payment_channel'] or 'qr') if 'payment_channel' in keys else 'qr'
+        pay_exp = (str(row['payment_expires_at'] or '') if 'payment_expires_at' in keys else '') or row['expires_at']
+        rev_exp = str(row['review_expires_at'] or '') if 'review_expires_at' in keys else ''
         claimable = bool(
             row['order_type'] == 'new_tenant'
             and row['status'] == 'completed'
@@ -869,11 +924,26 @@ class PaymentStore:
             and row['activation_claimed_at'] == ''
             and (not row['activation_expires_at'] or row['activation_expires_at'] > now_s)
         )
+        wx_tok_claimable = bool(
+            'wechat_bind_ciphertext_b64' in keys
+            and row['order_type'] == 'new_tenant'
+            and row['status'] == 'completed'
+            and row['wechat_bind_ciphertext_b64'] != ''
+            and (not row['activation_expires_at'] or row['activation_expires_at'] > now_s)
+        )
+        qr_val = row['qr_payload'] if row['status'] == 'pending_payment' else ''
+        awaiting_review = bool(
+            row['status'] == 'pending_payment'
+            and row['provider_mode'] == 'manual_qr'
+            and review_row is not None
+            and str(review_row['review_decision'] or '') == ''
+        )
         out: dict[str, Any] = {
             'order_id': row['order_id'],
             'order_type': row['order_type'],
             'provider_mode': row['provider_mode'],
             'provider_env': row['provider_env'],
+            'payment_channel': pay_ch,
             'status': row['status'],
             'plan_id': row['plan_id'],
             'plan_name': snap.get('name', ''),
@@ -882,14 +952,24 @@ class PaymentStore:
             'price_cny': cents_to_cny_str(int(row['price_cents'])),
             'credit_amount': microcredits_to_amount(int(snap.get('credit_microcredits') or 0)),
             'extend_days': int(snap.get('extend_days') or 0),
-            'qr_payload': row['qr_payload'] if row['status'] == 'pending_payment' else '',
+            'applied_extend_days': applied_extend_days,
+            'qr_payload': qr_val,
+            'official_alipay_qr': bool(
+                row['provider_mode'] in ('alipay_prod', 'alipay_sandbox')
+                and pay_ch == 'qr'
+                and is_official_alipay_qr_url(qr_val)
+            ),
             'claimable': claimable,
+            'wechat_bind_token_claimable': wx_tok_claimable,
             'activation_claimed': bool(row['activation_claimed_at']),
             'activation_expires_at': row['activation_expires_at'] if row['order_type'] == 'new_tenant' else '',
             'wechat_bind_eligible': bool(wechat_bind_eligible),
             'created_at': row['created_at'],
+            'payment_expires_at': pay_exp,
+            'review_expires_at': rev_exp,
             'expires_at': row['expires_at'],
             'paid_at': row['paid_at'],
+            'awaiting_review': awaiting_review,
             'manual_review_requested': bool(review_row is not None),
             'manual_review_status': str(review_row['notify_status']) if review_row is not None else '',
             'manual_review_requested_at': str(review_row['requested_at']) if review_row is not None else '',
@@ -938,6 +1018,7 @@ class PaymentStore:
         order_type: str,
         plan_id: str,
         target_tenant_id: str = '',
+        payment_channel: str = 'qr',
         client_ip: str = '',
         alipay_client: AlipayClient | None = None,
     ) -> tuple[dict[str, Any], str]:
@@ -948,10 +1029,16 @@ class PaymentStore:
         pid = str(plan_id or '').strip()
         if not PLAN_ID_RE.fullmatch(pid):
             raise PaymentError('无效套餐 ID', status=400, code='invalid_plan')
+        eff_channel = str(payment_channel or 'qr').strip().lower()
+        if eff_channel not in VALID_PAYMENT_CHANNELS:
+            raise PaymentError('无效的支付渠道（仅支持 qr / wap）', status=400, code='invalid_payment_channel')
 
         cfg = load_alipay_config(self.dir)
         mode = cfg['mode']
         prov_env = cfg['provider_env']
+        if eff_channel == 'wap':
+            if mode not in ('alipay_prod', 'alipay_sandbox') or not cfg.get('wap_enabled'):
+                raise PaymentError('当前未启用官方支付宝手机网站支付（WAP）', status=400, code='wap_not_enabled')
         plans = {p['id']: p for p in load_plans(self.dir) if p['enabled']}
         plan = plans.get(pid)
         if plan is None or otype not in plan['order_types']:
@@ -1016,26 +1103,35 @@ class PaymentStore:
                         (order_id, now_s, exp_s, now_s),
                     )
                 else:
-                    acct = conn.execute('SELECT status, instance_id FROM billing_accounts WHERE tenant_id=?', (tid,)).fetchone()
+                    acct = conn.execute(
+                        'SELECT status, instance_id, expires_at FROM billing_accounts WHERE tenant_id=?', (tid,)
+                    ).fetchone()
                     if acct is None or acct['status'] != 'active':
                         # Do not leak whether a tenant exists vs frozen.
                         raise PaymentError('无法为该租户创建续费订单，请核对租户 ID 或联系管理员', status=400, code='tenant_unavailable')
                     target_iid = str(acct['instance_id'] or '')
                     if not target_iid:
                         raise PaymentError('该租户尚未完成实例代次绑定，请联系管理员同步后再续费', status=409, code='instance_unmapped')
+                    # Block purchasing pure balance packs (extend_days=0) on an already-expired account (fixes R5).
+                    if int(plan.get('extend_days') or 0) <= 0 and acct['expires_at'] and str(acct['expires_at']) <= now_s:
+                        raise PaymentError(
+                            '当前账号套餐已到期，纯余额加油包无法恢复使用；请先选择含有效期的套餐（如 30 天标准版或畅聊版）续费。',
+                            status=400,
+                            code='renewal_required',
+                        )
 
                 conn.execute(
                     '''INSERT INTO payment_orders(
-                        order_id, order_type, provider_mode, provider_env, status,
+                        order_id, order_type, provider_mode, provider_env, payment_channel, status,
                         plan_id, plan_snapshot_json, currency, price_cents,
                         target_tenant_id, target_instance_id, order_secret_hash, qr_payload,
-                        client_ip_hash, created_at, expires_at, updated_at
-                    ) VALUES (?, ?, ?, ?, 'pending_payment', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                        client_ip_hash, created_at, payment_expires_at, review_expires_at, expires_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'pending_payment', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)''',
                     (
-                        order_id, otype, mode, prov_env,
+                        order_id, otype, mode, prov_env, eff_channel,
                         plan['id'], plan_snapshot, plan['currency'], int(plan['price_cents']),
                         tid, target_iid, secret_hash, initial_qr,
-                        ip_hash, now_s, exp_s, now_s,
+                        ip_hash, now_s, exp_s, exp_s, now_s,
                     ),
                 )
                 row = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (order_id,)).fetchone()
@@ -1045,7 +1141,8 @@ class PaymentStore:
                 raise
 
         # Outbound Alipay precreate executes STRICTLY OUTSIDE any SQLite write transaction!
-        if mode in ('alipay_prod', 'alipay_sandbox'):
+        # WAP orders use signed browser form redirect (alipay.trade.wap.pay) and NEVER call precreate.
+        if mode in ('alipay_prod', 'alipay_sandbox') and eff_channel == 'qr':
             client = alipay_client if alipay_client is not None else AlipayClient(cfg, clock=self.clock)
             subj = f'个人助手-{plan["name"]}'
             try:
@@ -1238,12 +1335,16 @@ class PaymentStore:
 
             plan = json.loads(order['plan_snapshot_json'])
             ext_days = int(plan.get('extend_days') or 0)
+            up_daily = plan.get('daily_token_limit') if ext_days > 0 else None
+            up_rpm = int(plan['rpm_limit']) if (ext_days > 0 and plan.get('rpm_limit') is not None) else None
             acct_after = self.billing._apply_topup_conn(
                 conn,
                 tid,
                 delta_microcredits=int(plan.get('credit_microcredits') or 0),
                 delta_tokens=int(plan.get('grant_tokens') or 0),
                 extend_days=ext_days if ext_days > 0 else None,
+                upgrade_daily_token_limit=int(up_daily) if up_daily is not None else None,
+                upgrade_rpm_limit=up_rpm,
                 note=f'自助续费 {oid} ({plan.get("id", "")})',
                 expected_instance_id=expected_iid,
                 require_active=True,
@@ -1429,6 +1530,193 @@ class PaymentStore:
                 conn.execute('ROLLBACK')
                 raise
 
+    def fulfill_late_order(
+        self,
+        order_id: str,
+        *,
+        receipt_ref: str = '',
+        amount_cents: int | None = None,
+        operator_note: str = '',
+    ) -> dict[str, Any]:
+        """Explicit operator recovery for paid_late_review (or expired manual_qr) orders with strict re-checks."""
+        oid = str(order_id or '').strip()
+        if not ORDER_ID_RE.fullmatch(oid):
+            raise PaymentError('订单号格式无效', status=400, code='invalid_order_id')
+        clean_ref = str(receipt_ref or '').strip()
+        if clean_ref and not TRADE_NO_RE.fullmatch(clean_ref):
+            raise PaymentError('收款流水号格式无效', status=400, code='invalid_trade_no')
+        clean_note = _sanitize_single_line_text(operator_note, field_name='补开通备注', max_chars=180)
+        if amount_cents is not None and (type(amount_cents) is not int or not 1 <= amount_cents <= MAX_ORDER_CENTS):
+            raise PaymentError('确认金额格式无效', status=400, code='invalid_amount')
+
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                now_dt = self.clock()
+                now_s = utc_now_iso(now_dt)
+                self._reap_expired_conn(conn, now_s)
+
+                order = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+                if order is None:
+                    raise PaymentError(f'订单不存在：{oid}', status=404, code='order_not_found')
+
+                cur_status = str(order['status'])
+                if cur_status not in ('paid_late_review', 'expired'):
+                    raise PaymentConflictError(
+                        f'仅 paid_late_review 或已过期 manual_qr 订单支持补开通（当前状态：{cur_status}）',
+                        code='late_fulfill_status_invalid',
+                    )
+                if conn.execute('SELECT 1 FROM entitlement_grants WHERE order_id=?', (oid,)).fetchone() is not None:
+                    raise PaymentConflictError('该订单已发放权益凭证，拒绝重复补开通', code='already_granted')
+                if order['activation_claimed_at'] != '':
+                    raise PaymentConflictError('该订单已领取激活凭据，拒绝重复补开通', code='already_claimed')
+
+                expected_cents = int(order['price_cents'])
+                mode = str(order['provider_mode'])
+                prov_env = str(order['provider_env'])
+
+                if cur_status == 'paid_late_review':
+                    existing_trade = str(order['provider_trade_no'] or '').strip()
+                    if not existing_trade:
+                        raise PaymentConflictError('迟付订单缺少已登记收款流水号，无法补开通', code='missing_receipt')
+                    if clean_ref and not hmac.compare_digest(existing_trade, clean_ref):
+                        raise PaymentConflictError(
+                            '传入的流水号与迟付订单已登记流水不一致，拒绝重复记账',
+                            code='receipt_mismatch',
+                        )
+                    rec = conn.execute(
+                        'SELECT * FROM payment_receipts WHERE provider_mode=? AND provider_trade_no=?',
+                        (mode, existing_trade),
+                    ).fetchone()
+                    if rec is None or rec['order_id'] != oid:
+                        raise PaymentConflictError('迟付收款流水归属核验失败', code='receipt_mismatch')
+                    if int(order['paid_amount_cents']) != expected_cents or int(rec['amount_cents']) != expected_cents:
+                        raise PaymentConflictError('迟付实收金额与订单金额不一致，请人工退款核对', code='amount_mismatch')
+                    if amount_cents is not None and amount_cents != expected_cents:
+                        raise PaymentError('确认金额与订单金额不一致', status=400, code='amount_mismatch')
+                    eff_trade = existing_trade
+                else:
+                    # status == 'expired': ONLY manual_qr can be verified offline with real bank/Alipay receipt.
+                    if mode != 'manual_qr' or prov_env != 'manual':
+                        raise PaymentConflictError(
+                            '官方支付宝已过期订单必须先通过真实签名通知/查单入账至 paid_late_review 后再补开通',
+                            code='official_receipt_required',
+                        )
+                    if not clean_ref:
+                        raise PaymentError('补开已过期个人码订单必须提供真实收款流水号 --receipt-ref', status=400, code='receipt_required')
+                    if amount_cents is None or amount_cents != expected_cents:
+                        raise PaymentError('实收金额必须与订单金额精确一致（分）', status=400, code='amount_mismatch')
+                    dup = conn.execute(
+                        'SELECT order_id FROM payment_receipts WHERE provider_mode=? AND provider_trade_no=?',
+                        (mode, clean_ref),
+                    ).fetchone()
+                    if dup is not None:
+                        raise PaymentConflictError(
+                            f'收款流水 {clean_ref} 已被订单 {dup["order_id"]} 登记，拒绝重复入账',
+                            code='duplicate_receipt_conflict',
+                        )
+                    conn.execute(
+                        '''INSERT INTO payment_receipts(
+                            provider_mode, provider_trade_no, provider_env, order_id,
+                            amount_cents, source, operator_note, received_at
+                        ) VALUES (?, ?, ?, ?, ?, 'manual_fulfill_late', ?, ?)''',
+                        (mode, clean_ref, prov_env, oid, expected_cents, clean_note or 'late_fulfill', now_s),
+                    )
+                    eff_trade = clean_ref
+
+                audit_detail = {
+                    'previous_status': cur_status,
+                    'receipt_ref': eff_trade,
+                    'amount_cents': expected_cents,
+                    'note': clean_note,
+                }
+                if order['order_type'] == 'topup':
+                    tid = str(order['target_tenant_id'])
+                    expected_iid = str(order['target_instance_id'])
+                    plan = json.loads(order['plan_snapshot_json'])
+                    ext_days = int(plan.get('extend_days') or 0)
+                    up_daily = plan.get('daily_token_limit') if ext_days > 0 else None
+                    up_rpm = int(plan['rpm_limit']) if (ext_days > 0 and plan.get('rpm_limit') is not None) else None
+                    acct_after = self.billing._apply_topup_conn(
+                        conn,
+                        tid,
+                        delta_microcredits=int(plan.get('credit_microcredits') or 0),
+                        delta_tokens=int(plan.get('grant_tokens') or 0),
+                        extend_days=ext_days if ext_days > 0 else None,
+                        upgrade_daily_token_limit=int(up_daily) if up_daily is not None else None,
+                        upgrade_rpm_limit=up_rpm,
+                        note=f'迟付补入账 {oid} ({plan.get("id", "")})',
+                        expected_instance_id=expected_iid,
+                        require_active=True,
+                        preserve_unlimited=True,
+                        grant_order_id=oid,
+                        grant_type='topup',
+                        now_dt=now_dt,
+                    )
+                    conn.execute(
+                        '''UPDATE payment_orders
+                           SET status='completed', review_reason='', provider_trade_no=?,
+                               paid_amount_cents=?, paid_at=CASE WHEN paid_at='' THEN ? ELSE paid_at END,
+                               confirm_source=CASE WHEN confirm_source='' THEN 'manual_fulfill_late' ELSE confirm_source END,
+                               updated_at=?
+                           WHERE order_id=? AND status IN ('paid_late_review', 'expired')''',
+                        (eff_trade, expected_cents, now_s, now_s, oid),
+                    )
+                    self._close_review_request_conn(conn, oid, decision='approved', now_s=now_s)
+                    conn.execute(
+                        'INSERT INTO payment_audit_events(id, order_id, action, detail_json, created_at) VALUES (?,?,?,?,?)',
+                        (secrets.token_hex(12), oid, 'fulfill_late_topup', json.dumps(audit_detail, ensure_ascii=False), now_s),
+                    )
+                    updated = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+                    conn.execute('COMMIT')
+                    return {
+                        'ok': True,
+                        'fulfilled_late': True,
+                        'order': self._format_order_operator(updated),
+                        'account': self.billing._format_account(acct_after),
+                    }
+
+                # New-tenant late recovery: re-evaluate live capacity atomically and reclaim slot_key=order_id.
+                cap = self._evaluate_capacity_conn(conn, now_dt)
+                if not cap['available']:
+                    raise CapacityFullError(cap.get('reason') or '当前容量名额或内存不足，暂无法补开通新租户')
+                conn.execute(
+                    '''INSERT INTO capacity_reservations(
+                        slot_key, kind, status, tenant_id, instance_id, created_at, expires_at, updated_at
+                    ) VALUES (?, 'order', 'reserved', '', '', ?, '', ?)
+                    ON CONFLICT(slot_key) DO UPDATE SET
+                        status='reserved', tenant_id='', instance_id='', expires_at='', updated_at=excluded.updated_at''',
+                    (oid, now_s, now_s),
+                )
+                changed = conn.execute(
+                    '''UPDATE payment_orders
+                       SET status='paid_pending_provision', review_reason='',
+                           provider_trade_no=?, paid_amount_cents=?,
+                           paid_at=CASE WHEN paid_at='' THEN ? ELSE paid_at END,
+                           confirm_source=CASE WHEN confirm_source='' THEN 'manual_fulfill_late' ELSE confirm_source END,
+                           provision_stage='', provision_worker_id='', provision_lease_until='',
+                           provision_error='', updated_at=?
+                       WHERE order_id=? AND status IN ('paid_late_review', 'expired')''',
+                    (eff_trade, expected_cents, now_s, now_s, oid),
+                ).rowcount
+                if changed != 1:
+                    raise PaymentConflictError('订单状态已变化，拒绝补开通', code='state_race')
+                self._close_review_request_conn(conn, oid, decision='approved', now_s=now_s)
+                conn.execute(
+                    'INSERT INTO payment_audit_events(id, order_id, action, detail_json, created_at) VALUES (?,?,?,?,?)',
+                    (secrets.token_hex(12), oid, 'fulfill_late_new_tenant', json.dumps(audit_detail, ensure_ascii=False), now_s),
+                )
+                updated = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+                conn.execute('COMMIT')
+                return {
+                    'ok': True,
+                    'fulfilled_late': True,
+                    'order': self._format_order_operator(updated),
+                }
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+
     # -----------------------------------------------------------------------
     # Manual-QR Buyer Review Trigger & One-Tap Mobile Review Token Lifecycle
     # -----------------------------------------------------------------------
@@ -1439,7 +1727,7 @@ class PaymentStore:
         order_secret: str,
         buyer_note: str = '',
     ) -> dict[str, Any]:
-        """Buyer-triggered review notification request for a pending manual_qr order (idempotent, frozen note)."""
+        """Buyer-triggered review notification request for a pending manual_qr order (opens fixed 24h review grace)."""
         oid = str(order_id or '').strip()
         if not ORDER_ID_RE.fullmatch(oid):
             raise PaymentError('订单号格式无效', status=400, code='invalid_order_id')
@@ -1450,18 +1738,17 @@ class PaymentStore:
         with self.billing._lock, closing(self.billing._connect()) as conn:
             conn.execute('BEGIN IMMEDIATE')
             try:
-                now_s = utc_now_iso(self.clock())
+                now_dt = self.clock()
+                now_s = utc_now_iso(now_dt)
                 row = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
                 if row is None or not hmac.compare_digest(row['order_secret_hash'], supplied_hash):
                     raise PaymentError('订单不存在或访问密钥无效', status=403, code='forbidden')
                 if row['provider_mode'] != 'manual_qr' or row['provider_env'] != 'manual':
                     raise PaymentConflictError('仅个人收款码订单支持人工核款提醒', code='not_manual_order')
-                if row['status'] != 'pending_payment' or row['expires_at'] <= now_s:
-                    raise PaymentConflictError('仅未过期的待支付订单可发起核款提醒', code='order_not_pending')
-
-                clean_note = _sanitize_single_line_text(buyer_note, field_name='付款说明', max_chars=MAX_BUYER_NOTE_CHARS)
                 existing = conn.execute('SELECT * FROM payment_review_requests WHERE order_id=?', (oid,)).fetchone()
                 if existing is not None:
+                    if row['status'] != 'pending_payment' or row['expires_at'] <= now_s:
+                        raise PaymentConflictError('仅未过期的待支付订单可发起核款提醒', code='order_not_pending')
                     conn.execute('COMMIT')
                     return {
                         'ok': True,
@@ -1469,12 +1756,54 @@ class PaymentStore:
                         'order': self._format_order_client(row, now_s, review_row=existing),
                     }
 
+                # First legitimate notify-paid must occur BEFORE the original 15-minute payment cutoff!
+                pay_cutoff = str(row['payment_expires_at'] or '') if 'payment_expires_at' in row.keys() else ''
+                eff_pay_cutoff = pay_cutoff or str(row['expires_at'])
+                if row['status'] != 'pending_payment' or eff_pay_cutoff <= now_s or row['expires_at'] <= now_s:
+                    raise PaymentConflictError('仅未过期的待支付订单可发起核款提醒', code='order_not_pending')
+
+                # Bound 24-hour review slot hoarding globally and per buyer IP.
+                global_rev = int(conn.execute(
+                    "SELECT COUNT(*) FROM payment_review_requests r "
+                    "JOIN payment_orders o ON o.order_id = r.order_id "
+                    "WHERE o.status='pending_payment' AND r.review_decision='' AND o.expires_at > ?",
+                    (now_s,),
+                ).fetchone()[0])
+                if global_rev >= self.max_global_pending_review:
+                    raise RateLimitError('当前待人工核款订单较多，请稍后再试或联系管理员')
+                ip_hash = str(row['client_ip_hash'] or '')
+                if ip_hash:
+                    ip_rev = int(conn.execute(
+                        "SELECT COUNT(*) FROM payment_review_requests r "
+                        "JOIN payment_orders o ON o.order_id = r.order_id "
+                        "WHERE o.client_ip_hash=? AND o.status='pending_payment' AND r.review_decision='' AND o.expires_at > ?",
+                        (ip_hash, now_s),
+                    ).fetchone()[0])
+                    if ip_rev >= self.max_pending_review_per_ip:
+                        raise RateLimitError('您已有待核款订单正在处理，请等待管理员确认后再提交新单')
+
+                clean_note = _sanitize_single_line_text(buyer_note, field_name='付款说明', max_chars=MAX_BUYER_NOTE_CHARS)
                 _, seal_key = _ensure_claim_seal_key_conn(conn, self.dir, clock=self.clock)
                 salt = secrets.token_hex(16)
                 token = _derive_review_token(seal_key, order_id=oid, salt=salt)
                 token_hash = sha256_text(token)
-                # Cap review token expiry strictly at order expiry (never extends reservation).
-                token_expires_at = row['expires_at']
+                # Open fixed 24-hour admin review window decoupled from the original 15-minute payment deadline!
+                review_exp_s = utc_now_iso(now_dt + timedelta(seconds=self.review_grace_seconds))
+                if review_exp_s < row['expires_at']:
+                    review_exp_s = row['expires_at']
+                conn.execute(
+                    '''UPDATE payment_orders
+                       SET payment_expires_at = CASE WHEN payment_expires_at='' THEN expires_at ELSE payment_expires_at END,
+                           review_expires_at = ?,
+                           expires_at = ?,
+                           updated_at = ?
+                       WHERE order_id = ? AND status = 'pending_payment' ''',
+                    (review_exp_s, review_exp_s, now_s, oid),
+                )
+                conn.execute(
+                    "UPDATE capacity_reservations SET expires_at=?, updated_at=? WHERE slot_key=? AND status='reserved'",
+                    (review_exp_s, now_s, oid),
+                )
                 conn.execute(
                     '''INSERT INTO payment_review_requests(
                         order_id, buyer_note, requested_at, notify_status, notify_attempts,
@@ -1483,8 +1812,9 @@ class PaymentStore:
                         review_token_salt, review_token_hash, review_token_expires_at,
                         review_token_consumed_at, review_decision, updated_at
                     ) VALUES (?, ?, ?, 'pending', 0, ?, '', 0, '', '', '', '', ?, ?, ?, '', '', ?)''',
-                    (oid, clean_note, now_s, now_s, salt, token_hash, token_expires_at, now_s),
+                    (oid, clean_note, now_s, now_s, salt, token_hash, review_exp_s, now_s),
                 )
+                row = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
                 rev_row = conn.execute('SELECT * FROM payment_review_requests WHERE order_id=?', (oid,)).fetchone()
                 conn.execute('COMMIT')
                 return {
@@ -1726,7 +2056,10 @@ class PaymentStore:
 
                 row = conn.execute(
                     '''SELECT r.*, o.order_type, o.plan_snapshot_json, o.currency, o.price_cents,
-                              o.target_tenant_id, o.expires_at AS order_expires_at, o.created_at AS order_created_at
+                              o.target_tenant_id, o.expires_at AS order_expires_at,
+                              o.payment_expires_at AS order_payment_expires_at,
+                              o.review_expires_at AS order_review_expires_at,
+                              o.created_at AS order_created_at
                        FROM payment_review_requests r
                        JOIN payment_orders o ON o.order_id = r.order_id
                        WHERE o.provider_mode = 'manual_qr'
@@ -1793,6 +2126,8 @@ class PaymentStore:
                         'target_tenant_id': row['target_tenant_id'] if row['order_type'] == 'topup' else '',
                         'has_buyer_note': bool(row['buyer_note']),
                         'created_at': row['order_created_at'],
+                        'payment_expires_at': row['order_payment_expires_at'] or row['order_expires_at'],
+                        'review_expires_at': row['order_review_expires_at'] or row['order_expires_at'],
                         'expires_at': row['order_expires_at'],
                         'public_domain': cfg['public_domain'],
                         'review_token': derived,
@@ -1884,12 +2219,19 @@ class PaymentStore:
                 self._reap_expired_conn(conn, now_s)
                 row = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
                 rev_row = conn.execute('SELECT * FROM payment_review_requests WHERE order_id=?', (oid,)).fetchone()
+                grant_row = conn.execute(
+                    'SELECT extend_days FROM entitlement_grants WHERE order_id=?', (oid,)
+                ).fetchone()
+                applied_days = int(grant_row['extend_days']) if grant_row is not None else None
                 wx_eligible = self._is_order_wechat_bind_eligible_conn(conn, row, now_s)
                 conn.execute('COMMIT')
             except BaseException:
                 conn.execute('ROLLBACK')
                 raise
-        return self._format_order_client(row, now_s, review_row=rev_row, wechat_bind_eligible=wx_eligible)
+        return self._format_order_client(
+            row, now_s, review_row=rev_row, wechat_bind_eligible=wx_eligible,
+            applied_extend_days=applied_days,
+        )
 
     def mark_order_queried(self, order_id: str) -> None:
         now_s = utc_now_iso(self.clock())
@@ -2043,8 +2385,10 @@ class PaymentStore:
         instance_id: str,
         mcp_url: str,
         mcp_token: str,
+        wechat_bind_token: str = '',
+        legacy_mcp_bind_allowed: bool | None = None,
     ) -> dict[str, Any]:
-        """Seal one-time mcp_token with AES-256-GCM + AAD and mark order completed (cannot resurrect claimed/expired)."""
+        """Seal one-time mcp_token (and optional dedicated wechat_bind_token) with AES-256-GCM + AAD."""
         oid = str(order_id or '').strip()
         wid = str(worker_id or '').strip()
         tid = validate_tenant_id(tenant_id)
@@ -2057,6 +2401,13 @@ class PaymentStore:
         tok_clean = str(mcp_token or '').strip()
         if len(tok_clean) < 24 or len(tok_clean) > 512 or not tok_clean.isascii() or any(c.isspace() for c in tok_clean):
             raise PaymentError('无效的 MCP Token')
+        wb_clean = str(wechat_bind_token or '').strip()
+        if wb_clean:
+            if len(wb_clean) < 24 or len(wb_clean) > 512 or not wb_clean.isascii() or any(c.isspace() for c in wb_clean):
+                raise PaymentError('无效的微信独立重连凭据')
+            if hmac.compare_digest(wb_clean, tok_clean):
+                raise PaymentError('微信独立重连凭据不能与 MCP 令牌相同')
+        eff_legacy_mcp = (not bool(wb_clean)) if legacy_mcp_bind_allowed is None else bool(legacy_mcp_bind_allowed)
 
         with self.billing._lock, closing(self.billing._connect()) as conn:
             conn.execute('BEGIN IMMEDIATE')
@@ -2104,20 +2455,43 @@ class PaymentStore:
                 nonce_b64 = base64.b64encode(nonce).decode('ascii')
                 ct_b64 = base64.b64encode(ct).decode('ascii')
 
+                wb_nonce_b64 = ''
+                wb_ct_b64 = ''
+                wb_key_ver = 0
+                wb_hash = ''
+                if wb_clean:
+                    wb_hash = sha256_text(wb_clean)
+                    if self._bind_hash_revoked_conn(conn, tid, iid, wb_hash):
+                        raise PaymentConflictError('该实例的微信重连凭据已轮换，拒绝发布旧授权', code='bind_auth_revoked')
+                    wb_nonce = secrets.token_bytes(12)
+                    wb_aad = _wechat_bind_token_claim_aad(
+                        order_id=oid, tenant_id=tid, instance_id=iid,
+                        expires_at=claim_exp_s, key_version=key_ver,
+                    )
+                    wb_ct = AESGCM(key_bytes).encrypt(wb_nonce, wb_clean.encode('utf-8'), wb_aad)
+                    wb_nonce_b64 = base64.b64encode(wb_nonce).decode('ascii')
+                    wb_ct_b64 = base64.b64encode(wb_ct).decode('ascii')
+                    wb_key_ver = key_ver
+
                 conn.execute(
                     '''UPDATE payment_orders
                        SET status='completed', provision_stage='completed', provision_error='',
                            activation_nonce_b64=?, activation_ciphertext_b64=?,
                            activation_key_version=?, activation_expires_at=?,
-                           activation_mcp_url=?, updated_at=?
+                           activation_mcp_url=?,
+                           wechat_bind_nonce_b64=?, wechat_bind_ciphertext_b64=?,
+                           wechat_bind_key_version=?, updated_at=?
                        WHERE order_id=?''',
-                    (nonce_b64, ct_b64, key_ver, claim_exp_s, url_clean, now_s, oid),
+                    (
+                        nonce_b64, ct_b64, key_ver, claim_exp_s, url_clean,
+                        wb_nonce_b64, wb_ct_b64, wb_key_ver, now_s, oid,
+                    ),
                 )
                 conn.execute(
                     "UPDATE capacity_reservations SET status='committed', tenant_id=?, instance_id=?, expires_at='', updated_at=? WHERE slot_key=?",
                     (tid, iid, now_s, oid),
                 )
-                # Publish initial MCP token hash & fixed-deadline order WeChat bind grant atomically.
+                # Publish initial MCP token hash, dedicated wechat_bind hash & fixed-deadline order WeChat bind grant atomically.
                 tok_hash = sha256_text(tok_clean)
                 if self._mcp_hash_revoked_conn(conn, tid, iid, tok_hash):
                     raise PaymentConflictError('该实例的 MCP 令牌已轮换，拒绝发布旧授权', code='bind_auth_revoked')
@@ -2130,13 +2504,16 @@ class PaymentStore:
                 sync_seq = int(existing_auth['host_sync_seq']) if existing_auth is not None else 0
                 conn.execute(
                     '''INSERT INTO tenant_auth_hashes(
-                           tenant_id, instance_id, mcp_token_hash, bind_auth_gen, host_sync_seq,
+                           tenant_id, instance_id, mcp_token_hash, wechat_bind_token_hash,
+                           legacy_mcp_bind_allowed, bind_auth_gen, host_sync_seq,
                            applied, managed_billing, wechat_enabled, wechat_sidecar_running,
                            wechat_disabled_by_admin, updated_at, verified_at
-                       ) VALUES (?, ?, ?, ?, ?, 1, 1, 0, 0, 0, ?, ?)
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, 0, 0, 0, ?, ?)
                        ON CONFLICT(tenant_id) DO UPDATE SET
                            instance_id=excluded.instance_id,
                            mcp_token_hash=excluded.mcp_token_hash,
+                           wechat_bind_token_hash=excluded.wechat_bind_token_hash,
+                           legacy_mcp_bind_allowed=excluded.legacy_mcp_bind_allowed,
                            bind_auth_gen=excluded.bind_auth_gen,
                            applied=1,
                            managed_billing=1,
@@ -2148,7 +2525,7 @@ class PaymentStore:
                                                          THEN tenant_auth_hashes.wechat_disabled_by_admin ELSE 0 END,
                            verified_at=excluded.verified_at,
                            updated_at=excluded.updated_at''',
-                    (tid, iid, tok_hash, bind_gen, sync_seq, now_s, now_s),
+                    (tid, iid, tok_hash, wb_hash, 1 if eff_legacy_mcp else 0, bind_gen, sync_seq, now_s, now_s),
                 )
                 conn.execute(
                     '''INSERT OR REPLACE INTO order_wechat_bind_grants(
@@ -2283,6 +2660,85 @@ class PaymentStore:
                     'tenant_id': tid,
                     'mcp_url': mcp_url,
                     'mcp_token': plaintext,
+                    'claimed_at': now_s,
+                }
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute('ROLLBACK')
+                raise
+
+    def claim_wechat_bind_token(self, order_id: str, *, order_secret: str) -> dict[str, Any]:
+        """Atomically decrypt & wipe dedicated one-time WeChat reconnect token (independent from MCP token claim)."""
+        oid = str(order_id or '').strip()
+        if not ORDER_ID_RE.fullmatch(oid):
+            raise PaymentError('订单号格式无效', status=400, code='invalid_order_id')
+        if not isinstance(order_secret, str) or len(order_secret) < 16 or not order_secret.isascii():
+            raise PaymentError('缺少有效的订单领取密钥', status=403, code='forbidden')
+        supplied_hash = sha256_text(order_secret)
+        key_ver, key_bytes = load_claim_seal_key(self.dir)
+
+        with self.billing._lock, closing(self.billing._connect()) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                now_s = utc_now_iso(self.clock())
+                self._reap_expired_conn(conn, now_s)
+                row = conn.execute('SELECT * FROM payment_orders WHERE order_id=?', (oid,)).fetchone()
+                if row is None or not hmac.compare_digest(row['order_secret_hash'], supplied_hash):
+                    conn.execute('COMMIT')
+                    raise PaymentError('订单不存在或领取密钥无效', status=403, code='forbidden')
+                if row['order_type'] != 'new_tenant':
+                    conn.execute('COMMIT')
+                    raise PaymentError('续费订单不提供重连凭据领取', status=400, code='not_claimable')
+                if row['status'] != 'completed':
+                    conn.execute('COMMIT')
+                    raise PaymentError('订单尚未完成开通，暂不可领取', status=409, code='not_ready')
+                if not row['wechat_bind_ciphertext_b64'] or not row['wechat_bind_nonce_b64']:
+                    conn.execute('COMMIT')
+                    raise PaymentError('微信重连凭据已被领取、已过期或未启用', status=410, code='wechat_bind_token_unavailable')
+                if row['activation_expires_at'] and row['activation_expires_at'] <= now_s:
+                    conn.execute(
+                        "UPDATE payment_orders SET wechat_bind_ciphertext_b64='', wechat_bind_nonce_b64='', updated_at=? WHERE order_id=?",
+                        (now_s, oid),
+                    )
+                    conn.execute('COMMIT')
+                    raise PaymentError('微信重连凭据已超过领取期限，请联系管理员轮换', status=410, code='activation_expired')
+
+                tid = row['target_tenant_id']
+                iid = row['target_instance_id']
+                acct = conn.execute('SELECT status, instance_id FROM billing_accounts WHERE tenant_id=?', (tid,)).fetchone()
+                if acct is None or acct['status'] != 'active' or not hmac.compare_digest(str(acct['instance_id'] or ''), iid):
+                    conn.execute('COMMIT')
+                    raise PaymentError('目标租户实例状态已变更，已拦截领取', status=409, code='instance_changed')
+                if int(row['wechat_bind_key_version']) != key_ver:
+                    conn.execute('COMMIT')
+                    raise PaymentError('领取密钥版本不匹配，请联系管理员轮换', status=409, code='key_version_mismatch')
+                try:
+                    nonce = base64.b64decode(row['wechat_bind_nonce_b64'].encode('ascii'), validate=True)
+                    ct = base64.b64decode(row['wechat_bind_ciphertext_b64'].encode('ascii'), validate=True)
+                    aad = _wechat_bind_token_claim_aad(
+                        order_id=oid, tenant_id=tid, instance_id=iid,
+                        expires_at=row['activation_expires_at'], key_version=key_ver,
+                    )
+                    plaintext = AESGCM(key_bytes).decrypt(nonce, ct, aad).decode('utf-8')
+                except (InvalidTag, ValueError, UnicodeDecodeError) as exc:
+                    conn.execute('COMMIT')
+                    raise PaymentError('微信重连凭据完整性校验失败，已拒绝领取', status=500, code='claim_decrypt_failed') from exc
+
+                cur = conn.execute(
+                    '''UPDATE payment_orders
+                       SET wechat_bind_ciphertext_b64='', wechat_bind_nonce_b64='', updated_at=?
+                       WHERE order_id=? AND wechat_bind_ciphertext_b64 != '' ''',
+                    (now_s, oid),
+                )
+                if int(cur.rowcount or 0) != 1:
+                    conn.execute('ROLLBACK')
+                    raise PaymentError('微信重连凭据已被领取', status=410, code='wechat_bind_token_unavailable')
+                conn.execute('COMMIT')
+                return {
+                    'ok': True,
+                    'order_id': oid,
+                    'tenant_id': tid,
+                    'wechat_bind_token': plaintext,
                     'claimed_at': now_s,
                 }
             except BaseException:
@@ -2533,6 +2989,13 @@ class PaymentStore:
             (tid, iid, digest),
         ).fetchone() is not None
 
+    @staticmethod
+    def _bind_hash_revoked_conn(conn: sqlite3.Connection, tid: str, iid: str, digest: str) -> bool:
+        return conn.execute(
+            'SELECT 1 FROM wechat_revoked_bind_hashes WHERE tenant_id=? AND instance_id=? AND token_hash=?',
+            (tid, iid, digest),
+        ).fetchone() is not None
+
     def _is_order_wechat_bind_eligible_conn(self, conn: sqlite3.Connection, order_row: sqlite3.Row | None, now_s: str) -> bool:
         if order_row is None or order_row['order_type'] != 'new_tenant' or order_row['status'] != 'completed':
             return False
@@ -2584,6 +3047,22 @@ class PaymentStore:
             out['qr_png_base64'] = ''
         return out
 
+    @staticmethod
+    def _discard_rotated_claim(conn, tid, iid, now_s, *, wechat):
+        # Never return a retired credential from an unclaimed order. Each
+        # credential is independent and scoped to a single tenant generation.
+        if wechat:
+            fields = "wechat_bind_ciphertext_b64='', wechat_bind_nonce_b64=''"
+            ciphertext = 'wechat_bind_ciphertext_b64'
+        else:
+            fields = "activation_ciphertext_b64='', activation_nonce_b64=''"
+            ciphertext = 'activation_ciphertext_b64'
+        conn.execute(
+            f"UPDATE payment_orders SET {fields}, updated_at=? "
+            f"WHERE target_tenant_id=? AND target_instance_id=? AND {ciphertext} != ''",
+            (now_s, tid, iid),
+        )
+
     def sync_tenant_auth_hashes(
         self,
         *,
@@ -2611,10 +3090,21 @@ class PaymentStore:
             thash = str(raw.get('mcp_token_hash') or '').strip().lower()
             if not re.fullmatch(r'[0-9a-f]{64}', thash):
                 raise PaymentError(f'租户 {tid} 的 mcp_token_hash 格式无效')
+            wb_hash = str(raw.get('wechat_bind_token_hash') or '').strip().lower()
+            if wb_hash and not re.fullmatch(r'[0-9a-f]{64}', wb_hash):
+                raise PaymentError(f'租户 {tid} 的 wechat_bind_token_hash 格式无效')
+            if wb_hash and hmac.compare_digest(wb_hash, thash):
+                raise PaymentError(f'租户 {tid} 的 wechat_bind_token_hash 不能与 mcp_token_hash 相同')
+            legacy_allowed_raw = raw.get('legacy_mcp_bind_allowed')
+            if legacy_allowed_raw is not None and type(legacy_allowed_raw) is not bool:
+                raise PaymentError(f'租户 {tid} 的 legacy_mcp_bind_allowed 必须为布尔值')
+            legacy_allowed = (1 if not wb_hash else 0) if legacy_allowed_raw is None else (1 if legacy_allowed_raw else 0)
             validated.append({
                 'tenant_id': tid,
                 'instance_id': iid,
                 'mcp_token_hash': thash,
+                'wechat_bind_token_hash': wb_hash,
+                'legacy_mcp_bind_allowed': legacy_allowed,
                 'applied': 1 if raw.get('applied') else 0,
                 'managed_billing': 1 if raw.get('managed_billing', True) else 0,
                 'wechat_enabled': 1 if raw.get('wechat_enabled') else 0,
@@ -2643,18 +3133,31 @@ class PaymentStore:
                     if existing is not None and host_sync_seq <= int(existing['host_sync_seq']):
                         skipped_stale += 1
                         continue
+                    old_wb_hash = str(existing['wechat_bind_token_hash'] or '') if existing is not None else ''
                     changed_secret_or_inst = existing is not None and (
                         not hmac.compare_digest(str(existing['mcp_token_hash']), item['mcp_token_hash'])
+                        or not hmac.compare_digest(old_wb_hash, item['wechat_bind_token_hash'])
                         or not hmac.compare_digest(str(existing['instance_id']), item['instance_id'])
                     )
                     if self._mcp_hash_revoked_conn(conn, tid, item['instance_id'], item['mcp_token_hash']):
                         item['applied'] = 0
+                    elif (item['wechat_bind_token_hash']
+                          and self._bind_hash_revoked_conn(conn, tid, item['instance_id'], item['wechat_bind_token_hash'])):
+                        item['applied'] = 0
                     elif (changed_secret_or_inst and existing['instance_id'] == item['instance_id']
                           and item['applied'] and item['managed_billing']):
-                        conn.execute(
-                            'INSERT OR IGNORE INTO wechat_revoked_mcp_hashes(tenant_id, instance_id, token_hash) '
-                            'VALUES (?, ?, ?)', (tid, item['instance_id'], existing['mcp_token_hash']),
-                        )
+                        if not hmac.compare_digest(str(existing['mcp_token_hash']), item['mcp_token_hash']):
+                            self._discard_rotated_claim(conn, tid, item['instance_id'], now_s, wechat=False)
+                            conn.execute(
+                                'INSERT OR IGNORE INTO wechat_revoked_mcp_hashes(tenant_id, instance_id, token_hash) '
+                                'VALUES (?, ?, ?)', (tid, item['instance_id'], existing['mcp_token_hash']),
+                            )
+                        if old_wb_hash and not hmac.compare_digest(old_wb_hash, item['wechat_bind_token_hash']):
+                            self._discard_rotated_claim(conn, tid, item['instance_id'], now_s, wechat=True)
+                            conn.execute(
+                                'INSERT OR IGNORE INTO wechat_revoked_bind_hashes(tenant_id, instance_id, token_hash) '
+                                'VALUES (?, ?, ?)', (tid, item['instance_id'], old_wb_hash),
+                            )
                     need_revoke = bool(
                         item['revoke_auth']
                         or changed_secret_or_inst
@@ -2668,13 +3171,16 @@ class PaymentStore:
                         bind_gen = int(existing['bind_auth_gen']) + (1 if need_revoke else 0)
                     conn.execute(
                         '''INSERT INTO tenant_auth_hashes(
-                               tenant_id, instance_id, mcp_token_hash, bind_auth_gen, host_sync_seq,
+                               tenant_id, instance_id, mcp_token_hash, wechat_bind_token_hash,
+                               legacy_mcp_bind_allowed, bind_auth_gen, host_sync_seq,
                                applied, managed_billing, wechat_enabled, wechat_sidecar_running,
                                wechat_disabled_by_admin, updated_at, verified_at
-                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                            ON CONFLICT(tenant_id) DO UPDATE SET
                                instance_id=excluded.instance_id,
                                mcp_token_hash=excluded.mcp_token_hash,
+                               wechat_bind_token_hash=excluded.wechat_bind_token_hash,
+                               legacy_mcp_bind_allowed=excluded.legacy_mcp_bind_allowed,
                                bind_auth_gen=excluded.bind_auth_gen,
                                host_sync_seq=excluded.host_sync_seq,
                                applied=excluded.applied,
@@ -2685,12 +3191,25 @@ class PaymentStore:
                                verified_at=excluded.verified_at,
                                updated_at=excluded.updated_at''',
                         (
-                            tid, item['instance_id'], item['mcp_token_hash'], bind_gen, host_sync_seq,
+                            tid, item['instance_id'], item['mcp_token_hash'], item['wechat_bind_token_hash'],
+                            item['legacy_mcp_bind_allowed'], bind_gen, host_sync_seq,
                             item['applied'], item['managed_billing'], item['wechat_enabled'],
                             item['wechat_sidecar_running'], item['wechat_disabled_by_admin'], now_s, now_s,
                         ),
                     )
                     synced += 1
+                    # Disabling MCP fallback does not change the token hashes.
+                    # Fence leases granted by that credential without revoking
+                    # independent order grants or dedicated reconnect sessions.
+                    if not item['legacy_mcp_bind_allowed'] and not need_revoke:
+                        conn.execute(
+                            "UPDATE wechat_bind_sessions SET status='cancelled', qr_png_b64='', "
+                            "pin_ciphertext_b64='', pin_nonce_b64='', worker_id='', lease_until='', "
+                            "error_code='auth_revoked', error_message='旧版重连授权已关闭', updated_at=? "
+                            "WHERE tenant_id=? AND auth_source='mcp_token' "
+                            "AND status IN ('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted')",
+                            (now_s, tid),
+                        )
                     if need_revoke:
                         revoked += 1
                         conn.execute(
@@ -2764,10 +3283,22 @@ class PaymentStore:
                     "WHERE tenant_id=? AND status IN ('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted')",
                     (safe_reason, now_s, tid),
                 )
+                if reason in ('mcp_token_rotated', 'wechat_bind_token_rotated'):
+                    auth = conn.execute('SELECT instance_id FROM tenant_auth_hashes WHERE tenant_id=?', (tid,)).fetchone()
+                    if auth is not None:
+                        self._discard_rotated_claim(conn, tid, auth['instance_id'], now_s,
+                                                    wechat=reason == 'wechat_bind_token_rotated')
                 if reason == 'mcp_token_rotated':
                     conn.execute(
                         "INSERT OR IGNORE INTO wechat_revoked_mcp_hashes(tenant_id, instance_id, token_hash) "
                         "SELECT tenant_id, instance_id, mcp_token_hash FROM tenant_auth_hashes WHERE tenant_id=?",
+                        (tid,),
+                    )
+                if reason == 'wechat_bind_token_rotated':
+                    conn.execute(
+                        "INSERT OR IGNORE INTO wechat_revoked_bind_hashes(tenant_id, instance_id, token_hash) "
+                        "SELECT tenant_id, instance_id, wechat_bind_token_hash FROM tenant_auth_hashes "
+                        "WHERE tenant_id=? AND wechat_bind_token_hash != ''",
                         (tid,),
                     )
                 conn.execute(
@@ -2777,7 +3308,10 @@ class PaymentStore:
                     "    wechat_enabled=CASE WHEN ? THEN 0 ELSE wechat_enabled END, "
                     "    wechat_sidecar_running=CASE WHEN ? THEN 0 ELSE wechat_sidecar_running END, "
                     "    updated_at=? WHERE tenant_id=?",
-                    (clear_auth or reason == 'mcp_token_rotated', disable_by_admin, disable_by_admin, disable_by_admin, now_s, tid),
+                    (
+                        clear_auth or reason in ('mcp_token_rotated', 'wechat_bind_token_rotated'),
+                        disable_by_admin, disable_by_admin, disable_by_admin, now_s, tid,
+                    ),
                 )
                 conn.execute('COMMIT')
                 return {
@@ -2798,13 +3332,15 @@ class PaymentStore:
         order_secret: str = '',
         tenant_id: str = '',
         tenant_token: str = '',
+        wechat_bind_token: str = '',
+        restart: bool = False,
         client_ip: str = '',
         ttl_seconds: int = DEFAULT_WECHAT_BIND_TTL_SECONDS,
     ) -> tuple[dict[str, Any], str]:
         """Atomically authenticate caller, enforce quotas & RAM headroom, and create a self-serve WeChat QR bind session."""
         mode = str(auth_mode or '').strip()
-        if mode not in ('order', 'tenant'):
-            raise PaymentError('无效的认证方式（仅支持 order / tenant）', status=400, code='invalid_auth_mode')
+        if mode not in ('order', 'tenant', 'wechat_bind'):
+            raise PaymentError('无效的认证方式（仅支持 order / tenant / wechat_bind）', status=400, code='invalid_auth_mode')
         ttl = max(30, min(300, int(ttl_seconds)))
         ip_hash = sha256_text(str(client_ip or 'unknown'))
 
@@ -2822,15 +3358,16 @@ class PaymentStore:
                 supplied_tid = validate_tenant_id(tenant_id)
             except BillingError as exc:
                 raise PaymentError('租户 ID 格式无效', status=400, code='invalid_tenant_id') from exc
+            raw_tok = wechat_bind_token if mode == 'wechat_bind' else tenant_token
             if (
-                not isinstance(tenant_token, str)
-                or len(tenant_token) < 32
-                or len(tenant_token) > 512
-                or not tenant_token.isascii()
-                or any(ch.isspace() for ch in tenant_token)
+                not isinstance(raw_tok, str)
+                or len(raw_tok) < 32
+                or len(raw_tok) > 512
+                or not raw_tok.isascii()
+                or any(ch.isspace() for ch in raw_tok)
             ):
-                raise PaymentError('租户 MCP 令牌无效', status=403, code='forbidden')
-            supplied_secret_hash = sha256_text(tenant_token)
+                raise PaymentError('微信重连凭据或租户令牌无效', status=403, code='forbidden')
+            supplied_secret_hash = sha256_text(raw_tok)
 
         with self.billing._lock, closing(self.billing._connect()) as conn:
             conn.execute('BEGIN IMMEDIATE')
@@ -2844,12 +3381,12 @@ class PaymentStore:
                     if ord_row is None or not hmac.compare_digest(ord_row['order_secret_hash'], supplied_secret_hash):
                         raise PaymentError('订单不存在或访问密钥无效', status=403, code='forbidden')
                     if ord_row['order_type'] != 'new_tenant':
-                        raise PaymentConflictError('仅新购独立助手订单支持通过订单密钥绑定微信，已有租户请使用租户令牌入口', code='not_new_tenant_order')
+                        raise PaymentConflictError('仅新购独立助手订单支持通过订单密钥绑定微信，已有租户请使用「连接微信」入口', code='not_new_tenant_order')
                     if ord_row['status'] != 'completed':
                         raise PaymentConflictError('订单尚未开通完成，请等待独立实例就绪后再绑定微信', code='order_not_completed')
                     grant = conn.execute('SELECT * FROM order_wechat_bind_grants WHERE order_id=?', (oid,)).fetchone()
                     if grant is None or grant['revoked_at'] != '' or grant['expires_at'] <= now_s:
-                        raise PaymentError('该订单的微信快捷绑定窗口已过期或已撤销，请切换至「微信绑定 / 重连」使用租户 ID 与 MCP 令牌绑定', status=403, code='order_bind_expired')
+                        raise PaymentError('该订单的微信快捷绑定窗口已过期或已撤销，请切换至「连接微信」使用助手编号与重连凭据绑定', status=403, code='order_bind_expired')
                     target_tid = str(grant['tenant_id'])
                     target_iid = str(grant['instance_id'])
                     auth_row = conn.execute('SELECT * FROM tenant_auth_hashes WHERE tenant_id=?', (target_tid,)).fetchone()
@@ -2862,7 +3399,7 @@ class PaymentStore:
                         or not hmac.compare_digest(str(auth_row['instance_id']), target_iid)
                         or int(auth_row['bind_auth_gen']) != int(grant['bind_auth_gen'])
                     ):
-                        raise PaymentError('租户微信绑定授权已失效，请使用最新 MCP 令牌重试', status=403, code='bind_auth_revoked')
+                        raise PaymentError('租户微信绑定授权已失效，请使用最新重连凭据重试', status=403, code='bind_auth_revoked')
                     if not self._is_account_bind_eligible_conn(conn, target_tid, target_iid, now_s):
                         raise PaymentError('租户计费账户不可用或已到期，无法绑定微信', status=403, code='account_ineligible')
                     auth_source = 'order_secret'
@@ -2870,11 +3407,23 @@ class PaymentStore:
                     need_new_sidecar = not bool(int(auth_row['wechat_sidecar_running']))
                 else:
                     auth_row = conn.execute('SELECT * FROM tenant_auth_hashes WHERE tenant_id=?', (supplied_tid,)).fetchone()
-                    if (
-                        auth_row is None
-                        or not hmac.compare_digest(str(auth_row['mcp_token_hash']), supplied_secret_hash)
-                    ):
-                        raise PaymentError('租户 ID 或 MCP 令牌无效', status=403, code='forbidden')
+                    if auth_row is None:
+                        raise PaymentError('助手编号或重连凭据无效', status=403, code='forbidden')
+                    wb_hash_stored = str(auth_row['wechat_bind_token_hash'] or '')
+                    mcp_hash_stored = str(auth_row['mcp_token_hash'] or '')
+                    legacy_mcp_ok = bool(int(auth_row['legacy_mcp_bind_allowed']))
+                    matched_source = ''
+                    if mode == 'wechat_bind':
+                        if wb_hash_stored and hmac.compare_digest(wb_hash_stored, supplied_secret_hash):
+                            matched_source = 'wechat_bind_token'
+                    else:
+                        # mode == 'tenant': prefer dedicated wechat_bind_token; allow legacy MCP token ONLY when explicitly permitted.
+                        if wb_hash_stored and hmac.compare_digest(wb_hash_stored, supplied_secret_hash):
+                            matched_source = 'wechat_bind_token'
+                        elif legacy_mcp_ok and mcp_hash_stored and hmac.compare_digest(mcp_hash_stored, supplied_secret_hash):
+                            matched_source = 'mcp_token'
+                    if not matched_source:
+                        raise PaymentError('助手编号或微信重连凭据无效', status=403, code='forbidden')
                     if int(auth_row['wechat_disabled_by_admin']):
                         raise PaymentError('管理员已暂停该租户的微信通道绑定，请联系管理员恢复', status=403, code='wechat_disabled_by_admin')
                     if not int(auth_row['applied']) or not int(auth_row['managed_billing']) or not self._fresh_bind_auth(auth_row, now_s):
@@ -2883,9 +3432,11 @@ class PaymentStore:
                     target_iid = str(auth_row['instance_id'] or '')
                     if not self._is_account_bind_eligible_conn(conn, target_tid, target_iid, now_s):
                         raise PaymentError('租户计费账户已被冻结或已过期，请续费或联系管理员后再绑定微信', status=403, code='account_ineligible')
-                    auth_source = 'mcp_token'
+                    auth_source = matched_source
                     bind_auth_gen = int(auth_row['bind_auth_gen'])
                     need_new_sidecar = not bool(int(auth_row['wechat_sidecar_running']))
+
+                principal_hash = sha256_text(f'{auth_source}:{target_tid}:{target_iid}:{supplied_secret_hash}')
 
                 # 2. Reap expired non-committing sessions inside the same transaction.
                 self._reap_expired_conn(conn, now_s)
@@ -2899,21 +3450,38 @@ class PaymentStore:
                 if recent_ip >= DEFAULT_WECHAT_BIND_MAX_PER_IP_10M:
                     raise RateLimitError('同一来源生成微信二维码过于频繁，请 10 分钟后再试')
 
-                # 4. Enforce single active session per tenant (prevents parallel conflicting login challenges).
+                # 4. Enforce single active session per tenant; allow same authenticated principal to restart pre-commit session!
                 active_same = conn.execute(
-                    "SELECT session_id, status, expires_at FROM wechat_bind_sessions "
+                    "SELECT session_id, status, expires_at, auth_principal_hash, bind_auth_gen FROM wechat_bind_sessions "
                     "WHERE tenant_id=? AND status IN ('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted', 'committing')",
                     (target_tid,),
                 ).fetchone()
                 if active_same is not None:
                     if active_same['status'] == 'committing':
                         raise PaymentConflictError('该租户的微信绑定正在最后生效中，请稍候片刻', code='bind_committing')
-                    exp_dt = parse_utc_iso(str(active_same['expires_at'] or ''))
-                    wait_s = max(1, int((exp_dt - now_dt).total_seconds())) if exp_dt is not None else ttl
-                    raise PaymentConflictError(
-                        f'该租户已有进行中的微信扫码会话（若已刷新页面，请等待约 {wait_s} 秒原会话超时后再重新生成二维码）',
-                        code='bind_already_active',
+                    old_principal = str(active_same['auth_principal_hash'] or '')
+                    same_owner_restart = bool(
+                        restart
+                        and old_principal
+                        and hmac.compare_digest(old_principal, principal_hash)
+                        and int(active_same['bind_auth_gen']) == bind_auth_gen
                     )
+                    if same_owner_restart:
+                        conn.execute(
+                            "UPDATE wechat_bind_sessions "
+                            "SET status='cancelled', qr_png_b64='', pin_ciphertext_b64='', pin_nonce_b64='', "
+                            "    worker_id='', lease_until='', error_code='restarted_by_owner', "
+                            "    error_message='已由同一授权主体重新发起扫码', updated_at=? "
+                            "WHERE session_id=? AND status IN ('requested', 'qr_ready', 'scanned', 'need_pin', 'pin_submitted')",
+                            (now_s, active_same['session_id']),
+                        )
+                    else:
+                        exp_dt = parse_utc_iso(str(active_same['expires_at'] or ''))
+                        wait_s = max(1, int((exp_dt - now_dt).total_seconds())) if exp_dt is not None else ttl
+                        raise PaymentConflictError(
+                            f'该租户已有进行中的微信扫码会话（若已刷新页面，可点击重新生成或等待约 {wait_s} 秒）',
+                            code='bind_already_active',
+                        )
 
                 # 5. Enforce global active limit & host RAM/disk/heartbeat headroom (independent of new-tenant slot cap!).
                 headroom = self._evaluate_wechat_bind_headroom_conn(conn, now_dt, need_new_sidecar=need_new_sidecar)
@@ -2929,13 +3497,13 @@ class PaymentStore:
                     exp_s = min(exp_s, grant['expires_at'])
                 conn.execute(
                     '''INSERT INTO wechat_bind_sessions(
-                           session_id, tenant_id, instance_id, order_id, auth_source, bind_auth_gen,
+                           session_id, tenant_id, instance_id, order_id, auth_source, auth_principal_hash, bind_auth_gen,
                            session_secret_hash, status, challenge_id, qr_png_b64,
                            pin_ciphertext_b64, pin_nonce_b64, pin_key_version, pin_attempts,
                            worker_id, lease_gen, lease_until, error_code, error_message,
                            client_ip_hash, created_at, expires_at, updated_at
-                       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'requested', '', '', '', '', 0, 0, '', 0, '', '', '', ?, ?, ?, ?)''',
-                    (sid, target_tid, target_iid, oid, auth_source, bind_auth_gen, sec_hash, ip_hash, now_s, exp_s, now_s),
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'requested', '', '', '', '', 0, 0, '', 0, '', '', '', ?, ?, ?, ?)''',
+                    (sid, target_tid, target_iid, oid, auth_source, principal_hash, bind_auth_gen, sec_hash, ip_hash, now_s, exp_s, now_s),
                 )
                 row = conn.execute('SELECT * FROM wechat_bind_sessions WHERE session_id=?', (sid,)).fetchone()
                 conn.execute('COMMIT')
@@ -3297,6 +3865,7 @@ class PaymentStore:
                     or not self._fresh_bind_auth(auth, now_s)
                     or not int(auth['managed_billing'])
                     or int(auth['wechat_disabled_by_admin'])
+                    or (row['auth_source'] == 'mcp_token' and not int(auth['legacy_mcp_bind_allowed']))
                     or not hmac.compare_digest(str(auth['instance_id']), iid)
                     or int(auth['bind_auth_gen']) != int(row['bind_auth_gen'])
                     or not self._is_account_bind_eligible_conn(conn, tid, iid, now_s)

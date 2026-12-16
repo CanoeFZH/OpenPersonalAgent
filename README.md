@@ -4,7 +4,7 @@
 
 Connect **WeChat**, **Telegram**, **Slack**, **Discord**, **Feishu/Lark**, **DingTalk**, **WhatsApp**, **CLI**, or any custom IM to **one shared personal brain** — unified bi-temporal memory, tasks, reminders, recurring routines, Material Inbox (16 MiB PDF page index), 20-minute resumable async downloads, multimodal vision & voice ASR, web research, multi-model harnesses, MOA delegation, and bounded self-evolution.
 
-> **Cost.** Self-hosting requires no payment or subscription to OpenPersonalAgent. The local rules demo runs without a model account. If you connect a provider, its billing terms apply.
+> **Cost & Hosting.** Self-hosting OpenPersonalAgent is free and requires no payment or subscription to the project; the local rules demo runs without any model account, and connecting your own model provider follows that provider's billing terms. The repository also includes optional multi-tenant and prepaid-billing infrastructure (`ops/tenants.py`) for independent operators who wish to host isolated instances for others on their own servers. OpenPersonalAgent itself does not operate a centralized paid service and makes no guarantees about third-party operator pricing, availability, refunds, or data retention.
 
 ---
 
@@ -153,7 +153,8 @@ Once a model is connected, you can use natural language for most daily interacti
 | **Proactive restraint** | `/proactive`<br>`/proactive config level quiet`<br>`/proactive config max_l2 2`<br>`/proactive undo` | Controls `off` / `quiet` / `balanced` levels, `<= 2/day` L2 cap, quiet hours, confirm/dismiss drafts, and undo of recent automatic memory writes. |
 | **Async download jobs** | `/downloads` (or `/下载`)<br>`/downloads status D-001`<br>`/downloads cancel D-001`<br>`/downloads retry D-001`<br>`/downloads help` | Manage jobs in their originating channel. Ask about a URL in ordinary chat to start a fetch. The command list is under `/downloads help`. Neither `/help downloads` nor `/downloads <URL>` is supported. |
 | **Host-only self-improvement (RSI)** | `/rsi status`<br>`/rsi report`<br>`/rsi mode confirm`<br>`/rsi rollback baseline` | Host-only and strictly requires an already-bound owner sending **standalone text** through a host IM connector (Web Dashboard chat, tenants, voice, forwards, and quoted replies do not qualify). |
-| **Help discovery** | `/help` · `/帮助`<br>`/help daily` · `/help memory` | Works after owner binding; automatically hides host-only topics (`moa`, `feature`, `rsi`, `harness`, `feedback`) in tenant mode. |
+| **Help discovery** | `/help` · `/帮助`<br>`/help daily` · `/help memory` | Works after owner binding; hides host-only topics (`moa`, `feature`, `rsi`, `harness`, `feedback`) in tenant mode. On managed-billing tenants, `/help` remains readable (with zero DB writes) even when balance is exhausted or paused, and lists `/余额`. |
+| **Managed account status** *(optional)* | `/余额` · `/balance`<br>`/account` · `/额度` | On managed accounts this command returns the assistant ID, current status, balance, expiry in Beijing time, daily token usage (resets daily at `00:00 UTC` / `08:00` Beijing time), and renewal link when applicable. Send it as a standalone text for a read-only check with zero model cost. Self-hosted and BYOK instances treat it as ordinary chat. |
 
 ### WeChat Media, Files & Attachment Limits
 
@@ -255,7 +256,17 @@ Then open `http://127.0.0.1:8765` to see the created task under **正在跟进**
 - **Multi-Engine MOA, GrokBot Bidirectional Integration & Optional Multi-Tenant Operator Infrastructure**:
   - Stock `/moa` engines (`antigravity`, `codex`, `deepseekharness`) with custom engine hooks in [docs/MOA_ARCHITECTURE.md](docs/MOA_ARCHITECTURE.md).
   - Bidirectional GrokBot / Streamable HTTP MCP (`POST /api/v1/mcp`) + OpenAI-compatible endpoint + Standard Webhooks in [docs/GROKBOT_INTEGRATION.md](docs/GROKBOT_INTEGRATION.md).
-  - Optional operator-deployed multi-tenant isolation, Caddy routing, optional self-hosted `/pay` checkout portal for tenant operators, and `PABAK01` AES-256-GCM encrypted backups with offline restore drills in [docs/MULTI_TENANT.md](docs/MULTI_TENANT.md) and [docs/OPERATIONS_AND_SECURITY.md](docs/OPERATIONS_AND_SECURITY.md).
+  - Optional operator-deployed multi-tenant isolation with split read-only `config/` + writable `runtime/` mounts, physically separated `pa-pay-portal` (public `/pay/*`, zero upstream API keys or tenant bridges) and `pa-billing-gateway` (internal `/v1/*` accounting + `:ro` upstream secrets), unconditional Linux egress firewall + IPv6-disabled bridges, PA-202 non-destructive bridge upgrades, and `PABAK01` AES-256-GCM encrypted backups with offline restore drills in [docs/MULTI_TENANT.md](docs/MULTI_TENANT.md) and [docs/OPERATIONS_AND_SECURITY.md](docs/OPERATIONS_AND_SECURITY.md).
+
+### Using an Operator-Managed Instance (Optional)
+
+If you use an instance hosted by an independent operator running OpenPersonalAgent's optional managed-billing stack:
+
+1. **Checkout & activation**: Open the operator's `/pay` page, choose a plan, and complete payment. Refreshing the same browser tab restores active checkout progress via strictly scoped same-tab `sessionStorage` (`order_id` and `order_secret` only). The page keeps MCP and WeChat reconnect tokens out of browser storage.
+2. **Connect WeChat**: Once provisioning completes, scan the pairing QR code directly from the completion card (WeChat `8.0.70+` with **微信ClawBot**). After scanning, send `你好` as a standalone text message to lock your owner identity.
+3. **Save your credentials**: Record your **assistant ID** (`tenant_id`). Use the separate buttons on the completion card to claim your **WeChat reconnect credential** (`wechat_bind.token`) and, if needed, your MCP/GrokBot token (`mcp.token`). Each appears once. The default claim window is 30 minutes.
+4. **Check status & renew**: Send `/余额` (or `/balance`, `/account`, `/额度`) in private chat at any time to check balance, daily token usage (`00:00 UTC` / `08:00` Beijing reset), and expiry, or open the prefilled renewal link (`/pay?tab=topup&tenant=<tenant_id>`). Upgrading to a higher tier raises daily token and RPM limits monotonically; expired subscriptions require a plan with validity days rather than a balance-only top-up.
+5. **Troubleshooting**: If chat stops with an exhausted/expired notice, follow the link in the reply or run `/余额`. Accounts frozen by an operator cannot be unfrozen by self-service payment—contact your operator directly. For WeChat disconnects, use the `/pay` **微信绑定 / 重连** tab with your assistant ID and `wechat_bind.token` (locked to your original WeChat identity).
 
 ---
 
@@ -376,7 +387,8 @@ python3 -m tests.eval_proactive --strict-safety --no-write
 
 ```text
 OpenPersonalAgent/
-├── server/                 # Core HTTP server, 7-domain WAL SQLite store, IM Gateway, Proactive/Watch, RSI, SSE, Async Downloads
+├── server/                 # Core HTTP server, 7-domain WAL SQLite store, IM Gateway, Proactive/Watch, RSI, SSE, Async Downloads,
+│                           # bounded HTTP/billing gateway, payment portal, managed-billing policy & privacy policy
 ├── connectors/
 │   ├── sdk/                # Zero-dependency Python Client (JSON + SSE) + IMConnector ABC + HMAC helpers
 │   ├── wechat/             # Full production WeChat Showcase running on /api/v1/im/*
@@ -386,7 +398,7 @@ OpenPersonalAgent/
 │   └── cli/                # Interactive terminal IM connector
 ├── bridge/                 # WeChat iLink transport & audio/file codecs (#!OPUS_RAW_V1, #!SILK_V3, Range resume)
 ├── web/                    # Local-first Web Management Dashboard (Tasks, Memory, Inbox, Settings, SSE chat)
-├── ops/                    # Container entrypoint, harnesses, MOA runner, multi-tenant Caddy/billing, AES-256-GCM backups
+├── ops/                    # Container entrypoint, harnesses, MOA runner, multi-tenant Caddy/split billing & health probe, AES-256-GCM backups
 ├── docs/
 │   ├── IM_CONNECTOR_SPEC.md
 │   ├── MOA_ARCHITECTURE.md
@@ -397,7 +409,8 @@ OpenPersonalAgent/
 ├── tests/
 │   ├── eval_proactive.py   # Offline Proactive benchmark runner & Base-vs-Head L3 metric gate
 │   ├── proactive_eval/     # 44 golden cases, 8 external dataset adapters, SHA-256 pins & strict offline guard
-│   └── test_*.py           # Store, IM Gateway, Proactive/Watch, RSI, Downloads/SSE, MOA, GrokBot, Multi-Tenant & Backup tests
+│   └── test_*.py           # Store, IM Gateway, Proactive/Watch, RSI, Downloads/SSE, MOA, GrokBot, Multi-Tenant,
+│                           # Billing Hardening, Pay-Portal Split, Managed IM Billing & Backup tests
 ├── compose.yaml            # Docker Compose with --profile wechat|telegram|webhook|grokbot|moa
 └── Dockerfile
 ```

@@ -527,6 +527,8 @@ class AsyncDownloadManager:
         web_factory=None,
         summarizer=None,
         tenant_mode=False,
+        tenant_wechat_enabled=False,
+        billing_access_checker=None,
         ddl_seconds=None,
         min_disk_free_bytes=MIN_DISK_FREE_BYTES,
         slice_timeout=DEFAULT_SLICE_TIMEOUT,
@@ -546,6 +548,8 @@ class AsyncDownloadManager:
 
         self.enabled = resolve_async_download_enabled() if enabled is None else bool(enabled)
         self.tenant_mode = bool(tenant_mode)
+        self.tenant_wechat_enabled = bool(tenant_wechat_enabled)
+        self.billing_access_checker = billing_access_checker
         self.max_active = TENANT_MAX_ACTIVE if self.tenant_mode else HOST_MAX_ACTIVE
         self.max_pdf_bytes = web_access.MAX_PDF_BYTES if self.tenant_mode else web_access.ASYNC_MAX_PDF_BYTES
         self.max_doc_bytes = web_access.ASYNC_MAX_DOC_BYTES
@@ -1136,6 +1140,8 @@ class AsyncDownloadManager:
     def _maybe_enqueue_wechat_notification_in_tx(self, job_id: str, channel: str, text: str, *, dedupe_key: str) -> None:
         if not isinstance(channel, str):
             return
+        if channel.startswith('wechat:') and self.tenant_mode and not self.tenant_wechat_enabled:
+            return
         if channel.startswith('wechat:'):
             cid = 'wechat'
             sender_hash = channel[len('wechat:'):]
@@ -1499,6 +1505,61 @@ class AsyncDownloadManager:
             deadline_dt = _to_utc_dt(job['deadline_at'])
             part_p, meta_p = self._part_paths(job)
 
+            # Enforce managed-billing access BEFORE streaming, parsing, or summarizing.
+            if self.billing_access_checker is not None:
+                try:
+                    self.billing_access_checker()
+                except Exception as exc:
+                    now2 = self._now_dt()
+                    now2_s = _fmt_utc(now2)
+                    nxt_s = _fmt_utc(min(now2 + timedelta(seconds=60), deadline_dt)) if now2 < deadline_dt else now2_s
+                    b_msg = str(exc)[:300] or '计费账户暂停或额度不足，已暂停后台下载'
+                    with self.store.transaction():
+                        self.store.db.execute(
+                            """UPDATE download_jobs
+                               SET status='queued', attempts=MAX(0, attempts - 1),
+                                   last_error_code='billing_blocked', last_error_origin='policy',
+                                   last_error_stage='billing', last_error_message=?,
+                                   next_retry_at=?, updated_at=?
+                               WHERE id=? AND status='downloading'""",
+                            (b_msg, nxt_s, now2_s, jid),
+                        )
+                        paused_j = self._row_to_dict(
+                            self.store.db.execute('SELECT * FROM download_jobs WHERE id=?', (jid,)).fetchone()
+                        )
+                    return paused_j
+
+            # Enforce tenant 64 MiB shared inbox + 32 MiB temp download quota BEFORE network streaming.
+            eff_max_bytes = int(job['max_bytes'])
+            if self.tenant_mode and hasattr(self.inbox, 'check_tenant_download_quota'):
+                try:
+                    planned_min = int(job['total_bytes'] or 1)
+                    allowed_cap = self.inbox.check_tenant_download_quota(
+                        current_part_path=part_p,
+                        min_needed_bytes=max(1, min(planned_min, eff_max_bytes)),
+                    )
+                    eff_max_bytes = min(eff_max_bytes, allowed_cap)
+                except (OverflowError, ValueError) as exc:
+                    now2_s = self._now_iso()
+                    with self.store.transaction():
+                        done_j = self._finalize_failed_in_tx(
+                            job,
+                            code='size_limit',
+                            origin='policy',
+                            stage='quota',
+                            message=str(exc),
+                            http_status=None,
+                            downloaded_bytes=int(job['downloaded_bytes'] or 0),
+                            total_bytes=job['total_bytes'],
+                            resumed_count=int(job['resumed_count'] or 0),
+                            range_supported=bool(job['range_supported']),
+                            when_utc=now2_s,
+                            expired=False,
+                        )
+                    self._cleanup_part(done_j)
+                    self._observe('pa_async_download_total', 'failed')
+                    return done_j
+
             # Check local disk headroom before network streaming.
             try:
                 disk_free = shutil.disk_usage(str(self.dir)).free
@@ -1579,8 +1640,8 @@ class AsyncDownloadManager:
                     job['url'],
                     part_p,
                     meta_path=meta_p,
-                    max_bytes=int(job['max_bytes']),
-                    non_pdf_max_bytes=self.max_doc_bytes,
+                    max_bytes=eff_max_bytes,
+                    non_pdf_max_bytes=min(self.max_doc_bytes, eff_max_bytes),
                     slice_timeout=eff_slice,
                     reject_secret_query=True,
                     on_progress=_on_progress,
@@ -1849,6 +1910,9 @@ class AsyncDownloadManager:
                     self._cleanup_part(done_j)
                     self._observe('pa_async_download_total', 'failed')
                     return done_j
+
+                # Free temporary .part/.meta immediately after durable import so tenant 64 MiB headroom recovers before summarizing.
+                self._cleanup_part(job)
 
                 # Honor cancellation requested during import before optional retry-parse or summarizing.
                 if self._is_cancel_requested(jid):

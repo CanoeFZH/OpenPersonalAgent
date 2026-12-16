@@ -65,7 +65,7 @@ LABEL_ALLOWLISTS = {
         '/v1/messages', '/v1beta/generate', '/v1/gemini-api/health', '/v1/gemini-api/chat',
         '/v1/gemini-api/media', '/v1/gemini-api/tool', '/static', '/other',
     },
-    'status': {'200', '202', '304', '400', '401', '403', '404', '405', '406', '408', '409', '413', '415', '422', '429', '500', '502', '503', '504', 'none', 'unknown', 'other'},
+    'status': {'200', '202', '304', '400', '401', '402', '403', '404', '405', '406', '408', '409', '413', '415', '422', '429', '500', '502', '503', '504', 'none', 'unknown', 'other'},
     'status_class': {'2xx', '3xx', '4xx', '5xx', 'err'},
     'stage': {
         'dedup_wait', 'rule', 'web_search', 'web_fetch', 'weather_geo', 'weather_forecast',
@@ -88,7 +88,7 @@ LABEL_ALLOWLISTS = {
         'backend_auth', 'invalid_input', 'remember_auto', 'remember_draft', 'memory_hygiene', 'research', 'followup_draft',
         'watch_alert', 'watch_suggest', 'baseline', 'incremental', 'editorial', 'fallback', 'unknown', 'other',
     },
-    'result': {'ok', 'error', 'degraded', 'replayed', 'rejected', 'timeout', 'blocked', 'failed', 'other'},
+    'result': {'ok', 'error', 'degraded', 'replayed', 'rejected', 'timeout', 'blocked', 'billing_blocked', 'failed', 'other'},
     'media_kind': {'image', 'voice_transcript', 'voice_audio', 'video', 'other'},
     'queue': {'inbox', 'outbox', 'other'},
     'state': {'pending', 'ready', 'sending', 'sent', 'failed', 'blocked', 'uncertain', 'failed_input', 'failed_backend', 'queued', 'l0', 'l1', 'l2', 'other'},

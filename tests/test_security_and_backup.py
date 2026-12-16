@@ -774,6 +774,10 @@ class TestIMAgnosticEncryptedBackup(unittest.TestCase):
             tenants.create_tenant(troot, 'alice', grants=['chat'], owner_state_dir=owner, offline_bootstrap=True)
             tdir = troot / 'tenants' / 'alice'
             rt = tdir / 'runtime'
+            cfg = tdir / 'config'
+            self.assertTrue(cfg.is_dir())
+            (cfg / 'billing.key').write_text('pa-vk-' + 'x' * 40 + '\n', encoding='utf-8')
+            os.chmod(cfg / 'billing.key', 0o600)
             wdir = tdir / 'wechat'
             wdir.mkdir(mode=0o700)
             (wdir / 'state.json').write_text('{"version":1,"account":{"bot_token":"secret-wx-tok"}}', encoding='utf-8')
@@ -786,9 +790,33 @@ class TestIMAgnosticEncryptedBackup(unittest.TestCase):
             bdir.mkdir(mode=0o700)
             (bdir / 'billing.sqlite3').write_text('fake-billing-db', encoding='utf-8')
             (bdir / 'claim_seal.key').write_text('fake-seal-key', encoding='utf-8')
+            bpriv = troot / 'billing-private'
+            bpriv.mkdir(mode=0o700)
+            (bpriv / 'upstream.json').write_text('{"api_key":"secret-upstream"}\n', encoding='utf-8')
+            os.chmod(bpriv / 'upstream.json', 0o600)
+
+            # Seed an unfinished download job in SQLite to verify quarantine on tenant restore.
+            now_s = '2026-12-01T00:00:00+00:00'
+            with sqlite3.connect(rt / 'state.sqlite3') as db:
+                db.execute(
+                    """INSERT INTO download_jobs(
+                         id, seq, request_key, channel, url, url_hash, status, max_bytes,
+                         deadline_at, next_retry_at, created_at, updated_at
+                       ) VALUES ('dl-1', 1, 'rk-dl-1', 'wechat:owner', 'https://example.org/a.pdf', 'hash-a',
+                                 'queued', 16777216, ?, ?, ?, ?)""",
+                    (now_s, now_s, now_s, now_s),
+                )
+                db.commit()
 
             key = base / 'tenant-backup.key'
             cloud_backup.generate_key_file(key)
+            # Billing-private directory MUST be rejected as backup destination!
+            with self.assertRaises(cloud_backup.BackupError):
+                cloud_backup.run_backup(
+                    runtime_dir=rt, tenant_id='alice',
+                    backup_dir=bpriv / 'archives', meta_dir=base / 'meta-priv',
+                    key_file=key, update_lock_path=None,
+                )
             bk = cloud_backup.run_backup(
                 runtime_dir=rt, tenant_id='alice',
                 backup_dir=base / 'archives', meta_dir=base / 'meta',
@@ -801,9 +829,30 @@ class TestIMAgnosticEncryptedBackup(unittest.TestCase):
                 active_state_dir=rt, expected_tenant_id='alice', revoked_token_hashes=[],
             )
             self.assertTrue(res['wechat_channel_disabled_until_reverified'])
+            self.assertEqual(res['quarantined_deliveries'].get('download_jobs'), 1)
+            # Restored tenant lands in split config/ + runtime/ layout with zero excluded secrets!
+            self.assertTrue((dest / 'config' / 'admin.token').is_file())
+            self.assertTrue((dest / 'config' / 'mcp.token').is_file())
+            self.assertTrue((dest / 'config' / 'mcp_policy.json').is_file())
+            self.assertFalse((dest / 'runtime' / 'mcp.token').exists())
+            with sqlite3.connect(dest / 'runtime' / 'state.sqlite3') as rdb:
+                self.assertEqual(rdb.execute("SELECT status FROM download_jobs WHERE id='dl-1'").fetchone()[0], 'cancelled')
             restored_files = [str(p.relative_to(dest)) for p in dest.rglob('*')]
-            for forbidden in ('wechat', '.wechat-login', '.wechat-commit-intent', 'billing.sqlite3', 'claim_seal.key', 'bridge.token'):
+            for forbidden in (
+                'wechat', '.wechat-login', '.wechat-commit-intent', 'billing.sqlite3',
+                'claim_seal.key', 'bridge.token', 'billing.key', 'wechat_bind.token', 'upstream.json',
+            ):
                 self.assertFalse(any(forbidden in f for f in restored_files), f'unexpected {forbidden} in {restored_files}')
+
+            # Rotating mcp.token invalidates restoring the older archive with stale revoked token hash!
+            tenants.rotate_tenant_mcp_token(troot, 'alice', owner_state_dir=owner, restart_if_running=False)
+            revoked = list(tenants.load_registry(troot)['tenants']['alice'].get('revoked_token_hashes') or ())
+            self.assertTrue(revoked)
+            with self.assertRaises(cloud_backup.BackupError):
+                cloud_backup.restore_archive(
+                    Path(bk['archive_path']), base / 'restored-stale', ring,
+                    active_state_dir=rt, expected_tenant_id='alice', revoked_token_hashes=revoked,
+                )
 
 
 if __name__ == '__main__':

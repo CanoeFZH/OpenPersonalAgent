@@ -24,16 +24,14 @@ import stat
 import threading
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
-from .service_tokens import _read_token_file
+from .service_tokens import _ROLE_FILES, _read_token_file
 
 COMMERCIAL_PROVIDERS = ('tavily', 'brave', 'serper', 'bocha', 'exa')
 SEARCH_PROVIDER_CONFIG_FILE = 'search_provider.json'
 MAX_SEARCH_CONFIG_BYTES = 4096
 SEARCH_KEY_FILENAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
-_DISK_ROLE_TOKEN_FILES = ('admin.token', 'metrics.token', 'runner.token', 'mcp.token', 'bridge.token')
 _RESERVED_SEARCH_KEY_NAMES = frozenset({
-    *_DISK_ROLE_TOKEN_FILES,
-    'billing.key',
+    *_ROLE_FILES,
     'backup.key',
     'claim_seal.key',
     'mcp_policy.json',
@@ -150,7 +148,7 @@ def validate_search_key_filename(key_file):
 
 
 def _check_disk_role_tokens(directory, key):
-    for role_name in _DISK_ROLE_TOKEN_FILES:
+    for role_name in _ROLE_FILES:
         try:
             role_raw, _ = _read_token_file(directory / role_name)
         except FileNotFoundError:

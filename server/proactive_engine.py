@@ -815,7 +815,7 @@ class ProactiveEngine:
     """Orchestrates behavior synthesis, bounded research/capture, selective delivery, and opt-in scheduling."""
 
     def __init__(self, store, *, agent=None, web=None, harnesses=None, gemini_api=None, now=None,
-                 metrics=None, summarizer=None):
+                 metrics=None, summarizer=None, billing_access_checker=None):
         self.store = store
         self.agent = agent
         self.web = web
@@ -824,6 +824,7 @@ class ProactiveEngine:
         self.now = now or (lambda: datetime.now(policy.SHANGHAI))
         self.metrics = metrics
         self._summarizer = summarizer
+        self.billing_access_checker = billing_access_checker
         self.watch = None
         self.rsi = None
         self._local_lock = threading.Lock()
@@ -987,6 +988,12 @@ class ProactiveEngine:
         """Execute one lease-protected, transaction-safe proactive reflection cycle."""
         now_dt = self._current_time()
         now_iso = _utc_iso(now_dt)
+        if self.billing_access_checker is not None:
+            try:
+                self.billing_access_checker()
+            except Exception:
+                self._inc_metric('pa_proactive_runs_total', {'result': 'billing_blocked'})
+                return {'ok': True, 'ran': False, 'reason': 'billing_blocked', 'actions': []}
         cfg = self.store.proactive_config()
         if cfg['level'] == 'off':
             self.store.record_proactive_run_result(now_iso, 'level_off', trigger=trigger)

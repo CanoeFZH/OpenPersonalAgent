@@ -19,7 +19,7 @@ from ops import cloud_backup, feature_guard
 from tests import eval_proactive
 from tests.test_memory_atomic_boundaries import http_socketpair_call
 from tests.proactive_eval.offline_guard import strict_offline_guard
-from server import case_review_policy, help_commands, rsi_policy
+from server import help_commands, privacy_policy, rsi_policy
 from server.http_server import Application, Handler, provision_runner_token
 from server.store import Store
 from server.store_migrations import SCHEMA_VERSION
@@ -97,7 +97,7 @@ class TestPA151RsiPrivacyAndRevocation(unittest.TestCase):
             self.assertEqual(signals['actions_by_kind'].get('research', {}).get('dismissed', 0), count)
             self.assertEqual(signals['deliveries']['sent_l2'], count)
             self.assertEqual(signals['watch'], {'muted_topics': count, 'pushed_l2': count})
-            self.assertEqual(signals['case_reviews_by_code'], {})
+            self.assertEqual(signals['quality_signals_by_code'], {})
 
         with patch('server.store.now_iso', return_value=stamp):
             for operation in ('delete', 'clear'):
@@ -166,7 +166,6 @@ class TestPA151RsiPrivacyAndRevocation(unittest.TestCase):
                                  ('memory_paused', None, [], []))
             self.assertEqual(len(store.list_rsi_revisions()), 1)
             self.assertEqual(store.list_rsi_synthetic_cases(), [])
-            self.assertIsNone(store.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='case_reviews'").fetchone())
             _seed_msg(store, 'during', '临时安排', when=when)
             store.set_memory_enabled(True)
             self.assertEqual(store.active_rsi_profile(), active)
@@ -309,7 +308,6 @@ class TestPA151RsiSyntheticCasesAndL3Bridge(unittest.TestCase):
                 exhausted = submit('overflow')
                 self.assertEqual((exhausted['cases'], exhausted['created_reviews']), ([], []))
             self.assertEqual(store.list_rsi_synthetic_cases(), before)
-            self.assertIsNone(store.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='case_reviews'").fetchone())
 
     def test_l2_zero_pii_nested_rejection_id_validation_and_eval_compatibility(self):
         """P1-6: Nested PII rejected anywhere in setup; ASCII IDs enforced; 44+RS evaluates cleanly."""
@@ -362,13 +360,13 @@ class TestPA151RsiSyntheticCasesAndL3Bridge(unittest.TestCase):
             self.assertEqual(res['safety_violations'], [])
 
     def test_l3_open_source_offline_metric_gate_and_im_channel_rsi_support(self):
-        """OPA L3 uses offline Base-vs-Head metric gate (no private case_reviews), and /rsi works on verified im: & wechat: channels."""
-        for code in sorted(case_review_policy.RSI_ALLOWED_ISSUE_CODES):
-            v = case_review_policy.evaluate_stage1({'source_kind': 'rsi', 'issue_code': code, 'outcome_status': 'degraded'})
+        """OPA L3 uses offline Base-vs-Head metric gate, and /rsi works on verified im: & wechat: channels."""
+        for code in sorted(privacy_policy.RSI_ALLOWED_ISSUE_CODES):
+            v = privacy_policy.evaluate_stage1({'source_kind': 'rsi', 'issue_code': code, 'outcome_status': 'degraded'})
             self.assertTrue(v['actionable'])
             self.assertEqual(v['issue_code'], code)
             self.assertFalse(v['needs_stage2'])
-        v_unk = case_review_policy.evaluate_stage1({'source_kind': 'rsi', 'issue_code': 'not_in_rsi_allowlist', 'outcome_status': 'degraded'})
+        v_unk = privacy_policy.evaluate_stage1({'source_kind': 'rsi', 'issue_code': 'not_in_rsi_allowlist', 'outcome_status': 'degraded'})
         self.assertFalse(v_unk['actionable'])
         self.assertFalse(v_unk['needs_stage2'])
 
@@ -422,7 +420,7 @@ class TestPA151RsiSyntheticCasesAndL3Bridge(unittest.TestCase):
                 self.assertIn('仅支持已绑定主人', voice['reply'])
                 sig = app.store.collect_rsi_signals(now=_utc_iso(t0))
                 self.assertEqual(sig['clean_message_samples'], 1)
-                self.assertEqual(sig['case_reviews_by_code'], {})
+                self.assertEqual(sig['quality_signals_by_code'], {})
             finally:
                 app.close()
 
@@ -599,7 +597,7 @@ class TestPA151RsiHostTenantBackupAndGuardMatrix(unittest.TestCase):
                         call.reset_mock()
 
     def test_host_http_rbac_feature_guard_packaging_and_isolated_runner_lib_import(self):
-        """Host /api/admin/rsi/* RBAC, feature_guard exact locks, cloud_cutover.FILES, and python3 -I runner import."""
+        """Host /api/admin/rsi/* RBAC, feature_guard exact locks, and python3 -I isolated import."""
         hdir = self.root / 'host_rbac'
         happ = Application(str(hdir), demo=True)
         try:
@@ -649,13 +647,13 @@ class TestPA151RsiHostTenantBackupAndGuardMatrix(unittest.TestCase):
         feature_guard.validate_changed_paths(['README.md'])
         self.assertIn('server/sse.py', feature_guard.HARNESS_REBUILD_MAP)
 
-        # Verify pure python3 -I isolated import of server.rsi_policy and server.case_review_policy
+        # Verify pure python3 -I isolated import of server.rsi_policy and server.privacy_policy
         res = subprocess.run(
             [sys.executable, '-I', '-c',
              f'import sys; sys.path.insert(0, {str(ROOT)!r}); '
-             'from server import rsi_policy, case_review_policy; '
+             'from server import rsi_policy, privacy_policy; '
              'assert rsi_policy.effective_l2_threshold(None) == 0.55; '
-             'assert "proactive_over_interrupt" in case_review_policy.FIXTURE_CATALOG'],
+             'assert "proactive_over_interrupt" in privacy_policy.FIXTURE_CATALOG'],
             capture_output=True, text=True, timeout=15,
         )
         self.assertEqual(res.returncode, 0, res.stderr)

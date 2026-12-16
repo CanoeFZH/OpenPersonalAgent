@@ -1982,7 +1982,11 @@ class Bridge:
                     return True, None
                 if attempts >= MAX_BACKEND_ATTEMPTS:
                     record.update(input_status="failed_backend", input_error=str(exc), next_retry_at=0)
-                    if exc.failover_state == "peer_run_failed":
+                    if self.disable_media_analysis:
+                        reply = (
+                            "服务暂时未能处理这条消息（HTTP %s），你的原消息已保留，请稍后重发或联系管理员。"
+                        ) % exc.code
+                    elif exc.failover_state == "peer_run_failed":
                         reply = (
                             "已自动尝试当前和备用引擎，本次仍未完成（HTTP %s），你的原消息已保留。\n"
                             "发送 /harness 可查看当前引擎，或稍后重发。"
@@ -2405,8 +2409,8 @@ class Bridge:
                     self.metrics.inc("pa_bridge_ops_total", {"stage": "outbox_revalidate", "result": "ok"})
                     self.metrics.observe("pa_bridge_op_duration_seconds", time.monotonic() - t_rev, {"stage": "outbox_revalidate"})
                     if current.get("active") is not True or current.get("authorized") is not True:
-                        if key.startswith("proact-"):
-                            # Another transport may have won authorization. We own no attempt to settle.
+                        if current.get("retryable") is True or key.startswith("proact-"):
+                            # Admission was deferred or another transport won. No send to settle.
                             del self.state["outbox"][key]
                             self.save()
                             continue

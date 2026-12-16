@@ -70,13 +70,14 @@ class CLIConnector(IMConnector):
         try:
             while True:
                 try:
-                    line = input('You> ').strip()
+                    raw_line = input('You> ')
                 except (EOFError, KeyboardInterrupt):
                     break
-                if not line:
+                if not raw_line.strip():
                     continue
-                if line.lower() in ('/quit', '/exit', 'quit', 'exit'):
+                if raw_line.strip().lower() in ('/quit', '/exit', 'quit', 'exit'):
                     break
+                line = raw_line.strip(' \t') if raw_line.strip() != raw_line.strip(' \t') else raw_line.strip()
                 try:
                     self.send_line(line)
                 except IMGatewayError as exc:

@@ -2,12 +2,14 @@
 Issue a new pairing code: python3 -m server.http_server pair --state-dir ./runtime
 """
 import argparse
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import copy
 from datetime import datetime
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -34,6 +36,7 @@ from .harnesses import Harnesses, HarnessError, PUBLIC_HEALTH_REASONS, TARGETS
 
 MAX_LONG_TURN_CONCURRENCY = 8
 from . import help_commands
+from . import managed_billing
 from . import memory as personal
 from .proactive_commands import normalize_action_id
 from .proactive_engine import ProactiveEngine
@@ -49,12 +52,16 @@ from .mcp_server import MAX_MCP_BODY, McpServer, load_mcp_policy, parse_config_j
 from .grokbot_compat import GrokBotCompatHandler, MAX_COMPAT_BODY, openai_error
 from .media_payload import MAX_MEDIA_BODY
 from .tenant_boundary import (
+    TENANT_CONTROL_PLANE_FILES,
     is_tenant_bridge_route,
     is_tenant_route_allowed,
     preflight_state_dir_tenant,
     resolve_tenant_billing_env,
+    resolve_tenant_config_dir_env,
+    resolve_tenant_public_pay_url_env,
     resolve_tenant_runtime_env,
     resolve_tenant_wechat_env,
+    resolve_trusted_proxy_cidrs_env,
     validate_tenant_id,
 )
 from .telemetry import (
@@ -195,10 +202,11 @@ def _paired_device_uses_token(state_dir, token):
         return bool(db.execute('SELECT 1 FROM devices WHERE token_hash=?', (digest(token),)).fetchone())
 
 
-def _collect_other_tokens(state_dir, exclude_name, *, tenant_mode=False, search_config=UNSET):
+def _collect_other_tokens(state_dir, exclude_name, *, tenant_mode=False, search_config=UNSET, state_dir_for_db=None):
     sdir = Path(state_dir)
+    db_dir = Path(state_dir_for_db) if state_dir_for_db is not None else sdir
     others = set()
-    for name in ('admin.token', 'metrics.token', 'runner.token', 'mcp.token', 'bridge.token', 'billing.key'):
+    for name in ('admin.token', 'metrics.token', 'runner.token', 'mcp.token', 'bridge.token', 'billing.key', 'wechat_bind.token'):
         if name == exclude_name:
             continue
         path = sdir / name
@@ -208,14 +216,14 @@ def _collect_other_tokens(state_dir, exclude_name, *, tenant_mode=False, search_
             if not path.is_file():
                 raise ValueError(f'{name} 必须是普通文件')
             others.add(path.read_text(encoding='utf-8').strip())
-    service_tokens = _referenced_service_tokens(sdir, exclude_name, tenant_mode=tenant_mode)
+    service_tokens = _referenced_service_tokens(db_dir, exclude_name, tenant_mode=tenant_mode)
     if search_config is UNSET:
-        search_config = load_commercial_search_config(state_dir=sdir, tenant_mode=tenant_mode, check_role_tokens=False)
+        search_config = load_commercial_search_config(state_dir=db_dir, tenant_mode=tenant_mode, check_role_tokens=False)
     if search_config is not None:
         key = search_config['api_key']
         if key in others:
             raise ValueError('商业搜索密钥与其他角色令牌冲突')
-        if _paired_device_uses_token(sdir, key):
+        if _paired_device_uses_token(db_dir, key):
             raise ValueError('商业搜索密钥与已配对设备令牌冲突')
         service_tokens.add(key)
     others.update(service_tokens)
@@ -235,22 +243,23 @@ def _fsync_directory(path):
         os.close(fd)
 
 
-def _provision_scoped_role_token(state_dir, filename, *, extra_forbidden_tokens=(), tenant_mode=False):
+def _provision_scoped_role_token(state_dir, filename, *, extra_forbidden_tokens=(), tenant_mode=False, state_dir_for_db=None):
     sdir = Path(state_dir)
+    db_dir = Path(state_dir_for_db) if state_dir_for_db is not None else sdir
     if sdir.is_symlink() or not sdir.is_dir():
         raise ValueError('state_dir 不存在或为符号链接')
     sdir.chmod(0o700)
-    other_tokens = _collect_other_tokens(sdir, filename, tenant_mode=tenant_mode)
+    other_tokens = _collect_other_tokens(sdir, filename, tenant_mode=tenant_mode, state_dir_for_db=db_dir)
     other_tokens.update(tok.strip() for tok in extra_forbidden_tokens if isinstance(tok, str) and tok.strip())
     tpath = sdir / filename
     for _ in range(16):
         existing = _read_strict_role_token(tpath, filename)
         if existing is not None:
-            if existing in other_tokens or _paired_device_uses_token(sdir, existing):
+            if existing in other_tokens or _paired_device_uses_token(db_dir, existing):
                 raise ValueError(f'现有 {filename} 与其他角色、服务或已配对设备令牌冲突')
             return tpath, existing, False
         candidate = secrets.token_urlsafe(32)
-        if candidate in other_tokens or _paired_device_uses_token(sdir, candidate):
+        if candidate in other_tokens or _paired_device_uses_token(db_dir, candidate):
             continue
         with tempfile.NamedTemporaryFile(dir=sdir, prefix=f'.{filename}-', mode='w', encoding='utf-8') as tmp:
             os.fchmod(tmp.fileno(), 0o600)
@@ -272,30 +281,32 @@ def provision_runner_token(state_dir):
     return _provision_scoped_role_token(state_dir, 'runner.token')
 
 
-def provision_mcp_token(state_dir, *, extra_forbidden_tokens=(), tenant_mode=False):
-    """Provision only runtime/mcp.token, without creating or migrating a database."""
+def provision_mcp_token(state_dir, *, extra_forbidden_tokens=(), tenant_mode=False, state_dir_for_db=None):
+    """Provision only mcp.token (inside config_dir or runtime/), without creating or migrating a database."""
     return _provision_scoped_role_token(
-        state_dir, 'mcp.token', extra_forbidden_tokens=extra_forbidden_tokens, tenant_mode=tenant_mode,
+        state_dir, 'mcp.token', extra_forbidden_tokens=extra_forbidden_tokens,
+        tenant_mode=tenant_mode, state_dir_for_db=state_dir_for_db,
     )
 
 
-def rotate_mcp_token(state_dir, *, extra_forbidden_tokens=(), tenant_mode=False):
-    """Atomically rotate runtime/mcp.token to a brand-new credential distinct from old, role, peer, and device tokens."""
+def rotate_mcp_token(state_dir, *, extra_forbidden_tokens=(), tenant_mode=False, state_dir_for_db=None):
+    """Atomically rotate mcp.token to a brand-new credential distinct from old, role, peer, and device tokens."""
     sdir = Path(state_dir)
+    db_dir = Path(state_dir_for_db) if state_dir_for_db is not None else sdir
     if sdir.is_symlink() or not sdir.is_dir():
         raise ValueError('state_dir 不存在或为符号链接')
     sdir.chmod(0o700)
     tpath = sdir / 'mcp.token'
     if tpath.is_symlink():
         raise ValueError('mcp.token 不能是符号链接')
-    forbidden = _collect_other_tokens(sdir, 'mcp.token', tenant_mode=tenant_mode)
+    forbidden = _collect_other_tokens(sdir, 'mcp.token', tenant_mode=tenant_mode, state_dir_for_db=db_dir)
     forbidden.update(tok.strip() for tok in extra_forbidden_tokens if isinstance(tok, str) and tok.strip())
     existing = _read_strict_role_token(tpath, 'mcp.token') if os.path.lexists(tpath) else None
     if existing:
         forbidden.add(existing)
     for _ in range(16):
         candidate = secrets.token_urlsafe(32)
-        if candidate in forbidden or _paired_device_uses_token(sdir, candidate):
+        if candidate in forbidden or _paired_device_uses_token(db_dir, candidate):
             continue
         fd, temporary = tempfile.mkstemp(prefix='.mcp.token-', dir=str(sdir))
         try:
@@ -318,6 +329,8 @@ class Application:
     def __init__(self, state_dir, demo=False, now=None, *, media_target='deepseekharness-local',
                  metrics_token=None, runner_token=None, mcp_token=None, bridge_token=None, proxy_metrics=None,
                  tenant_id=None, tenant_mode=None, tenant_wechat_enabled=None, tenant_billing=None,
+                 config_dir=None, public_pay_url=None, trusted_proxy_cidrs=None,
+                 pair_rate_limit_max=None, pair_rate_limit_window=600,
                  allow_tenant_bootstrap=False):
         if tenant_mode is None and tenant_id is None:
             self.tenant_mode, self.tenant_id = resolve_tenant_runtime_env()
@@ -342,25 +355,62 @@ class Application:
                 raise ValueError('非租户模式禁止启用 tenant_billing')
             self.tenant_billing = dict(tenant_billing)
         self.state_dir = Path(state_dir)
+        if config_dir is not None:
+            if not self.tenant_mode:
+                raise ValueError('非租户模式禁止指定独立 config_dir')
+            self.config_dir = Path(config_dir)
+        elif self.tenant_mode:
+            env_cfg_dir = resolve_tenant_config_dir_env(tenant_mode=True)
+            self.config_dir = env_cfg_dir if env_cfg_dir is not None else self.state_dir
+        else:
+            self.config_dir = self.state_dir
+        if public_pay_url is not None:
+            if not self.tenant_mode:
+                raise ValueError('非租户模式禁止指定 public_pay_url')
+            self.public_pay_url = resolve_tenant_public_pay_url_env(
+                {'PA_PUBLIC_PAY_URL': str(public_pay_url)}, tenant_mode=True,
+            )
+        elif self.tenant_mode:
+            self.public_pay_url = resolve_tenant_public_pay_url_env(tenant_mode=True)
+        else:
+            self.public_pay_url = None
         # Strict read-only DB identity preflight BEFORE any mkdir, chmod, token creation, WAL, or migrations.
         preflight_state_dir_tenant(
             self.state_dir, self.tenant_id, allow_bootstrap=bool(allow_tenant_bootstrap),
         )
+        if self.config_dir.is_symlink():
+            raise ValueError('config_dir 不能是符号链接')
+        self._split_config = bool(
+            self.tenant_mode and self.config_dir.resolve() != self.state_dir.resolve()
+        )
         if self.tenant_mode:
-            for name in ('admin.token', 'bridge.token', 'model.json', 'inbox-files', '.dispatch-locks'):
+            if self._split_config:
+                if allow_tenant_bootstrap:
+                    self.config_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+                    self.config_dir.chmod(0o700)
+                elif not self.config_dir.is_dir():
+                    raise ValueError(f'租户只读控制面配置目录不存在或无效：{self.config_dir}')
+                # Fail-closed anti-shadowing: RW state_dir MUST NOT hold any control-plane copy!
+                for ctrl_name in sorted(TENANT_CONTROL_PLANE_FILES):
+                    if os.path.lexists(self.state_dir / ctrl_name):
+                        raise ValueError(f'租户可写运行目录禁止残留控制面文件：{ctrl_name}')
+            for name in ('model.json', 'inbox-files', '.dispatch-locks'):
                 if (self.state_dir / name).is_symlink():
                     raise ValueError(f'{name} 不能是符号链接')
+            for name in ('admin.token', 'mcp.token', 'mcp_policy.json', 'bridge.token', 'billing.key', 'wechat_bind.token'):
+                if (self.config_dir / name).is_symlink():
+                    raise ValueError(f'{name} 不能是符号链接')
             for forbidden_file in ('harnesses.json', 'gemini_api.json', 'search_provider.json', 'runner.token', 'metrics.token'):
-                if os.path.lexists(self.state_dir / forbidden_file):
+                if os.path.lexists(self.state_dir / forbidden_file) or os.path.lexists(self.config_dir / forbidden_file):
                     raise ValueError(f'租户模式禁止存在宿主配置文件或令牌：{forbidden_file}')
-            if not self.tenant_wechat_enabled and os.path.lexists(self.state_dir / 'bridge.token'):
+            if not self.tenant_wechat_enabled and os.path.lexists(self.config_dir / 'bridge.token'):
                 raise ValueError('未启用租户微信桥接时禁止存在 bridge.token')
             if runner_token is not None or metrics_token is not None:
                 raise ValueError('租户模式禁止启用 runner_token 或 metrics_token')
             if mcp_token is not None:
-                raise ValueError('租户 MCP 凭据必须从运行目录的 mcp.token 加载')
+                raise ValueError('租户 MCP 凭据必须从配置目录的 mcp.token 加载')
             if bridge_token is not None:
-                raise ValueError('租户微信桥接凭据必须从运行目录的 bridge.token 加载')
+                raise ValueError('租户微信桥接凭据必须从配置目录的 bridge.token 加载')
         else:
             if bridge_token is not None:
                 raise ValueError('非租户模式禁止启用 bridge_token')
@@ -369,11 +419,12 @@ class Application:
         self.commercial_search_config = load_commercial_search_config(
             state_dir=self.state_dir, tenant_mode=self.tenant_mode,
         )
-        token_path = self.state_dir / 'admin.token'
+        token_path = self.config_dir / 'admin.token'
         if self.tenant_mode:
             if allow_tenant_bootstrap:
                 _, self.admin_token, _ = _provision_scoped_role_token(
-                    self.state_dir, 'admin.token', tenant_mode=True,
+                    self.config_dir, 'admin.token', tenant_mode=True,
+                    state_dir_for_db=self.state_dir,
                 )
             else:
                 self.admin_token = _read_strict_role_token(token_path, 'admin.token')
@@ -395,7 +446,7 @@ class Application:
                 raise ValueError('admin.token 无效，请恢复安全的管理令牌')
         self.metrics_token = None if self.tenant_mode else self._load_metrics_token(metrics_token)
         self.runner_token = None if self.tenant_mode else self._load_runner_token(runner_token)
-        self.mcp_policy = load_mcp_policy(self.state_dir, tenant_mode=self.tenant_mode)
+        self.mcp_policy = load_mcp_policy(self.config_dir, tenant_mode=self.tenant_mode)
         if self.tenant_mode and self.mcp_policy.external_model_target != 'default':
             raise ValueError('租户模式仅支持 external_model_target=default')
         self.mcp_token = self._load_mcp_token(mcp_token)
@@ -403,7 +454,7 @@ class Application:
             raise ValueError('租户缺少 mcp.token')
         self.bridge_token = None
         if self.tenant_mode and self.tenant_wechat_enabled:
-            btok = _read_strict_role_token(self.state_dir / 'bridge.token', 'bridge.token')
+            btok = _read_strict_role_token(self.config_dir / 'bridge.token', 'bridge.token')
             if btok is None:
                 raise ValueError('启用租户微信桥接时缺少 bridge.token')
             if hmac.compare_digest(btok, self.admin_token):
@@ -411,6 +462,14 @@ class Application:
             if self.mcp_token and hmac.compare_digest(btok, self.mcp_token):
                 raise ValueError('bridge.token 不能与 mcp.token 相同')
             self.bridge_token = btok
+        self._wechat_bind_token_collision_guard = None
+        if self.tenant_mode and os.path.lexists(self.config_dir / 'wechat_bind.token'):
+            wbtok = _read_strict_role_token(self.config_dir / 'wechat_bind.token', 'wechat_bind.token')
+            if wbtok:
+                for role_tok in (self.admin_token, self.mcp_token, self.bridge_token):
+                    if role_tok and hmac.compare_digest(wbtok, role_tok):
+                        raise ValueError('wechat_bind.token 不能与其他角色令牌相同')
+                self._wechat_bind_token_collision_guard = wbtok
         self.metrics = MetricsRegistry('backend')
         self._remote_metrics_lock = threading.Lock()
         self._remote_metrics = {}
@@ -421,11 +480,16 @@ class Application:
         self._status_cache_lock = threading.Lock()
         self._status_cache_ttl = 5.0
         self._status_cache = None
-        self.store = Store(
-            self.state_dir / 'state.sqlite3', OWNER,
-            expected_tenant_id=self.tenant_id,
-            allow_tenant_bootstrap=bool(allow_tenant_bootstrap),
-            tenant_mode=self.tenant_mode,
+        self._pair_rl_lock = threading.Lock()
+        self._pair_rl_buckets = {}
+        self._pair_rl_window = max(30, int(pair_rate_limit_window))
+        self._pair_rl_max = None if pair_rate_limit_max is None else max(1, int(pair_rate_limit_max))
+        raw_trusted = trusted_proxy_cidrs
+        if raw_trusted is None:
+            env_cidrs = resolve_trusted_proxy_cidrs_env()
+            raw_trusted = [c.strip() for c in env_cidrs.split(',') if c.strip()] if env_cidrs else []
+        self._trusted_proxy_nets = tuple(
+            ipaddress.ip_network(str(c).strip(), strict=False) for c in raw_trusted if str(c).strip()
         )
         managed_billing_cfg = None
         if self.tenant_mode and self.tenant_billing is not None and not allow_tenant_bootstrap:
@@ -435,7 +499,7 @@ class Application:
                 bkey = _read_strict_role_token(kpath, 'billing.key')
                 if not bkey:
                     raise ValueError(f'启用托管计费时缺少有效虚拟密钥文件：{kpath}')
-            for role_tok in (self.admin_token, self.mcp_token, self.bridge_token):
+            for role_tok in (self.admin_token, self.mcp_token, self.bridge_token, self._wechat_bind_token_collision_guard):
                 if role_tok and hmac.compare_digest(bkey, role_tok):
                     raise ValueError('billing.key 不能与其他角色令牌相同')
             managed_billing_cfg = {
@@ -444,6 +508,14 @@ class Application:
                 'key': bkey,
             }
         self._managed_billing_cfg = managed_billing_cfg
+        self._managed_denials = OrderedDict()
+        self._managed_denials_lock = threading.Lock()
+        self.store = Store(
+            self.state_dir / 'state.sqlite3', OWNER,
+            expected_tenant_id=self.tenant_id,
+            allow_tenant_bootstrap=bool(allow_tenant_bootstrap),
+            tenant_mode=self.tenant_mode,
+        )
         self.agent = Agent(
             self.store, demo=demo, now=now, metrics=self.metrics,
             tenant_mode=self.tenant_mode, managed_billing=managed_billing_cfg,
@@ -502,6 +574,10 @@ class Application:
             for role, token in active_roles:
                 if token:
                     self._reject_paired_token(role, token)
+            if self._wechat_bind_token_collision_guard:
+                self._reject_paired_token('wechat_bind.token', self._wechat_bind_token_collision_guard)
+            if managed_billing_cfg:
+                self._reject_paired_token('billing.key', managed_billing_cfg['key'])
             if self.commercial_search_config is not None:
                 skey = self.commercial_search_config['api_key']
                 for role, token in active_roles:
@@ -539,6 +615,11 @@ class Application:
             route_resolver = self.im_gateway._proactive_route_resolver
         self.mcp_server = McpServer(self, server_version=VERSION)
         self.grokbot_compat = GrokBotCompatHandler(self)
+        billing_checker = (
+            (lambda: self.query_managed_billing_account(require_active=True))
+            if managed_billing_cfg is not None
+            else None
+        )
         self.proactive = ProactiveEngine(
             self.store,
             agent=self.agent,
@@ -547,6 +628,7 @@ class Application:
             gemini_api=self.gemini_api,
             now=self.agent.now,
             metrics=self.metrics,
+            billing_access_checker=billing_checker,
         )
         self.watch = WatchRadarEngine(
             self.store,
@@ -558,6 +640,7 @@ class Application:
             metrics=self.metrics,
             route_resolver=route_resolver,
             agent=self.agent,
+            billing_access_checker=billing_checker,
         )
         self.proactive.watch = self.watch
         self.agent.proactive = self.proactive
@@ -579,6 +662,8 @@ class Application:
             ),
             summarizer=self.agent.summarize_downloaded_document,
             tenant_mode=self.tenant_mode,
+            tenant_wechat_enabled=self.tenant_wechat_enabled,
+            billing_access_checker=billing_checker,
             metrics=self.metrics,
         )
         self.agent.downloads = self.downloads
@@ -604,7 +689,7 @@ class Application:
         with self.store.read_connection() as conn:
             paired = conn.execute('SELECT 1 FROM devices WHERE token_hash=?', (digest(token),)).fetchone()
         if paired:
-            label = role if (role.endswith('.token') or role == '商业搜索密钥') else f'{role}.token'
+            label = role if (role.endswith(('.token', '.key')) or role == '商业搜索密钥') else f'{role}.token'
             raise ValueError(f'{label} 与已配对设备令牌冲突')
 
     def _search_forbidden_tokens(self):
@@ -653,7 +738,7 @@ class Application:
         return self.runner_token
 
     def _load_mcp_token(self, explicit=None):
-        path = self.state_dir / 'mcp.token'
+        path = self.config_dir / 'mcp.token'
         if explicit is None and not os.path.lexists(path):
             return None
         service_tokens = _referenced_service_tokens(self.state_dir, 'mcp.token', tenant_mode=self.tenant_mode)
@@ -676,7 +761,9 @@ class Application:
     def ensure_mcp_token(self):
         if self.mcp_token:
             return self.mcp_token
-        _, tok, _ = provision_mcp_token(self.state_dir, tenant_mode=self.tenant_mode)
+        _, tok, _ = provision_mcp_token(
+            self.config_dir, tenant_mode=self.tenant_mode, state_dir_for_db=self.state_dir,
+        )
         self.mcp_token = self._load_mcp_token(tok)
         return self.mcp_token
 
@@ -697,10 +784,43 @@ class Application:
                 data['managed_billing'] = True
         return data
 
+    def check_pair_rate_limit(self, client_ip, *, is_loopback=True):
+        """Enforce bounded per-IP sliding-window limit on POST /api/pair BEFORE body read or pair-code attempt."""
+        if self._pair_rl_max is not None:
+            limit = self._pair_rl_max
+        elif self.tenant_mode and not is_loopback:
+            limit = 3
+        elif not is_loopback:
+            limit = 6
+        else:
+            limit = 20
+        key = str(client_ip or 'unknown').strip()[:64]
+        now_m = time.monotonic()
+        cutoff = now_m - self._pair_rl_window
+        with self._pair_rl_lock:
+            if len(self._pair_rl_buckets) >= 1024 and key not in self._pair_rl_buckets:
+                stale = [k for k, ts_list in self._pair_rl_buckets.items() if not ts_list or ts_list[-1] <= cutoff]
+                for k in stale:
+                    del self._pair_rl_buckets[k]
+                if len(self._pair_rl_buckets) >= 1024:
+                    oldest_k = min(self._pair_rl_buckets, key=lambda k: self._pair_rl_buckets[k][-1])
+                    del self._pair_rl_buckets[oldest_k]
+            hits = [t for t in self._pair_rl_buckets.get(key, ()) if t > cutoff]
+            if len(hits) >= limit:
+                retry_after = max(1, int(hits[0] + self._pair_rl_window - now_m) + 1)
+                self._pair_rl_buckets[key] = hits
+                return False, retry_after
+            hits.append(now_m)
+            self._pair_rl_buckets[key] = hits
+            return True, 0
+
     def query_managed_billing_account(self, *, require_active=True, timeout=3.0):
         """Query internal pa-billing-gateway for account paywall enforcement or read-only balance status."""
         cfg = self._managed_billing_cfg
         if not cfg:
+            if self.agent.managed_billing:
+                raise ModelError('计费网关未配置。', kind='provider_bad_response', http_status=503,
+                                 billing_code='billing_unavailable')
             return None
         endpoint = '/account/check' if require_active else '/account/status'
         url = cfg['url'].rstrip('/') + endpoint
@@ -719,15 +839,27 @@ class Application:
             with opener.open(req, timeout=float(timeout)) as resp:
                 raw = resp.read(32768)
                 doc = json.loads(raw.decode('utf-8'))
-                if not isinstance(doc, dict) or doc.get('ok') is not True:
-                    raise ModelError('计费网关返回格式异常，请稍后重试。', stage='model', kind='provider_bad_response', http_status=503)
+                if (not isinstance(doc, dict) or doc.get('ok') is not True
+                        or not self.tenant_id or doc.get('tenant_id') != self.tenant_id):
+                    raise ModelError('计费网关返回格式异常，请稍后重试。', stage='model', kind='provider_bad_response',
+                                     http_status=503, billing_code='billing_unavailable')
+                if require_active and doc.get('allowed') is not True:
+                    deny_code = str(doc.get('deny_code') or 'insufficient_quota')
+                    deny_msg = str(doc.get('deny_message') or '当前账号模型额度已用完或套餐已到期，请联系管理员充值续费。')
+                    raise ModelError(
+                        deny_msg,
+                        stage='model', kind='billing_exhausted', http_status=402,
+                        billing_code=deny_code,
+                    )
                 return doc
         except urllib.error.HTTPError as exc:
             detail = ''
+            err_code = ''
             try:
                 err_doc = json.loads(exc.read(4096).decode('utf-8', errors='replace'))
                 if isinstance(err_doc, dict) and isinstance(err_doc.get('error'), dict):
                     detail = str(err_doc['error'].get('message') or '').strip()[:200]
+                    err_code = str(err_doc['error'].get('code') or err_doc['error'].get('type') or '').strip()[:64]
             except Exception:
                 detail = ''
             finally:
@@ -736,27 +868,30 @@ class Application:
                 raise ModelError(
                     detail or '当前账号模型额度已用完或套餐已到期，请联系管理员充值续费。',
                     stage='model', kind='billing_exhausted', http_status=402,
+                    billing_code=err_code,
                 ) from None
             if exc.code == 401:
                 raise ModelError(
                     '计费虚拟密钥无效或已被吊销，请联系管理员处理。',
                     stage='model', kind='billing_exhausted', http_status=402,
+                    billing_code='invalid_api_key',
                 ) from None
             if exc.code == 429:
                 raise ModelError(
                     detail or '请求过于频繁，请稍后再试。',
                     stage='model', kind='provider_quota', http_status=429,
+                    billing_code=err_code or 'rate_limit_exceeded',
                 ) from None
             raise ModelError(
                 '计费网关暂不可用，请稍后重试。',
-                stage='model', kind='provider_overloaded', http_status=503,
+                stage='model', kind='provider_overloaded', http_status=503, billing_code='billing_unavailable',
             ) from None
         except ModelError:
             raise
         except Exception:
             raise ModelError(
                 '计费网关暂不可用，请稍后重试。',
-                stage='model', kind='provider_overloaded', http_status=503,
+                stage='model', kind='provider_overloaded', http_status=503, billing_code='billing_unavailable',
             ) from None
 
     def model_settings(self):
@@ -903,6 +1038,11 @@ class Application:
                 if isinstance(code, str) and hmac.compare_digest(digest(code), state['hash']):
                     role_tokens = {self.admin_token, self.metrics_token, self.runner_token, self.mcp_token, self.bridge_token}
                     role_tokens.update(self._search_forbidden_tokens())
+                    if self._managed_billing_cfg:
+                        role_tokens.add(self._managed_billing_cfg['key'])
+                    if self.tenant_mode:
+                        role_tokens.add(self._wechat_bind_token_collision_guard)
+                        role_tokens.add(_read_strict_role_token(self.config_dir / 'wechat_bind.token', 'wechat_bind.token'))
                     for _ in range(16):
                         token = secrets.token_urlsafe(32)
                         if token not in role_tokens and self.store.db.execute(
@@ -1212,6 +1352,140 @@ class Application:
             raise ValueError('引用消息不能声明 standalone_text=true')
         return sender, message_id, text, standalone, modality, standalone_voice, case_quote_verified, pending_file_import
 
+    def evaluate_managed_message_policy(
+        self,
+        *,
+        text,
+        sender,
+        bound_sender,
+        message_id,
+        is_automation=False,
+        standalone_text=False,
+        modality='text',
+        mode_snapshot=None,
+        connector_id=None,
+        channel=None,
+    ):
+        """Shared managed-billing admission & read-only command policy for WeChat and multi-IM.
+
+        Runs BEFORE connector registration, sender binding, timestamp touch, or message ingestion.
+        Returns a ready public reply dict to short-circuit with zero DB writes, or None to proceed.
+        """
+        if not self.agent.managed_billing:
+            return None
+        if mode_snapshot is None:
+            mode_snapshot = self.agent.mode
+
+        def _wrap(doc):
+            out = _public_chat_result(doc, channel=channel)
+            if connector_id is not None:
+                out['connector_id'] = connector_id
+            return out
+
+        if is_automation:
+            try:
+                self.query_managed_billing_account(require_active=True)
+            except ModelError as exc:
+                if exc.http_status != 402:
+                    raise
+                return _wrap({
+                    'reply': '当前账号模型额度不足或服务已暂停，暂不可执行自动对话，请联系管理员处理。',
+                    'mode': mode_snapshot, 'items': [], 'replayed': False,
+                })
+            return None
+
+        if bound_sender not in (None, '', sender):
+            raise PermissionError(
+                f'连接器 {connector_id} 已绑定其他主人身份，拒绝外部消息'
+                if connector_id is not None else '该服务已绑定其他微信身份'
+            )
+
+        # Caller holds the message guard. Honor durable results before the
+        # account can change status, without holding a DB lock across HTTP.
+        with self.store.read_connection() as conn:
+            prior = conn.execute(
+                'SELECT text, result FROM messages WHERE channel=? AND external_id=?', (channel, message_id),
+            ).fetchone()
+        if prior is not None:
+            if prior['text'] != text:
+                raise ValueError('相同 message_id 不能用于不同内容')
+            if prior['result'] is not None:
+                self.metrics.inc('pa_agent_replays_total')
+                out = _public_chat_result(json.loads(prior['result']), replayed=True)
+                if connector_id is not None:
+                    out['connector_id'] = connector_id
+                return out
+
+        # Read-only denials must not create a message row. Remember only the
+        # command digest and static refusal so retries cannot elevate flags.
+        key = (channel, message_id)
+        with self._managed_denials_lock:
+            denied = self._managed_denials.get(key)
+        if denied is not None:
+            if denied[0] != digest(text):
+                raise ValueError('相同 message_id 不能用于不同内容')
+            return {**_wrap(denied[1]), 'replayed': True}
+
+        def deny_control(reply, control):
+            doc = {'reply': reply, 'mode': mode_snapshot, 'items': [],
+                   'control_turn': control, 'modality': modality}
+            with self._managed_denials_lock:
+                self._managed_denials[key] = (digest(text), doc)
+                if len(self._managed_denials) > 2048:
+                    self._managed_denials.popitem(last=False)
+            return _wrap(doc)
+
+        acct_cmd = managed_billing.parse_account_command(text)
+        if acct_cmd is not None:
+            if bound_sender != sender or not standalone_text or modality != 'text':
+                return deny_control(managed_billing.UNAUTHORIZED_ACCOUNT_REPLY, 'account_status')
+            if acct_cmd == 'invalid_syntax':
+                return _wrap({
+                    'reply': managed_billing.INVALID_ACCOUNT_SYNTAX_REPLY,
+                    'mode': mode_snapshot, 'items': [], 'replayed': False,
+                    'control_turn': 'account_status', 'modality': modality,
+                })
+            info = self.query_managed_billing_account(require_active=False)
+            reply_txt = managed_billing.format_account_status_reply(
+                info or {},
+                tenant_id=self.tenant_id or str((info or {}).get('tenant_id') or ''),
+                public_pay_url=self.public_pay_url,
+            )
+            return _wrap({
+                'reply': reply_txt,
+                'mode': mode_snapshot, 'items': [], 'replayed': False,
+                'control_turn': 'account_status', 'modality': modality,
+            })
+
+        spec_pre = help_commands.parse_help_command(text)
+        try:
+            self.query_managed_billing_account(require_active=True)
+        except ModelError as exc:
+            if exc.http_status != 402:
+                raise
+            if spec_pre is not None:
+                if bound_sender == sender and standalone_text and modality == 'text':
+                    help_reply = help_commands.format_help_reply(
+                        spec_pre, tenant_mode=bool(self.tenant_mode),
+                        has_harnesses=bool(self.harnesses), managed_billing=True,
+                    )
+                else:
+                    return deny_control(help_commands.UNAUTHORIZED_HELP_REPLY, 'help')
+                return _wrap({
+                    'reply': help_reply, 'mode': mode_snapshot, 'items': [], 'replayed': False,
+                    'control_turn': 'help', 'modality': modality,
+                })
+            return _wrap({
+                'reply': managed_billing.format_actionable_402_reply(
+                    code=exc.billing_code,
+                    detail=str(exc),
+                    tenant_id=self.tenant_id,
+                    public_pay_url=self.public_pay_url,
+                ),
+                'mode': mode_snapshot, 'items': [], 'replayed': False,
+            })
+        return None
+
     def receive(self, payload, *, deadline=None, progress_cb=None):
         sender, message_id, text, standalone, modality, standalone_voice, case_quote_verified, pending_file_import = (
             self._validate_receive_payload(payload)
@@ -1221,15 +1495,6 @@ class Application:
         budget_s = self.agent._turn_budget_seconds()
         now_m = time.monotonic()
         turn_deadline = min(float(deadline), now_m + budget_s) if deadline is not None else (now_m + budget_s)
-        if self.agent.managed_billing:
-            if self.meta_get('wechat_sender') not in (None, '', sender):
-                raise PermissionError('该服务已绑定其他微信身份')
-            try:
-                self.query_managed_billing_account(require_active=True)
-            except ModelError as exc:
-                if exc.http_status != 402:
-                    raise
-                return _public_chat_result({'reply': str(exc), 'mode': mode_snapshot, 'items': [], 'replayed': False})
         spec = help_commands.parse_help_command(text)
         if callable(progress_cb):
             try:
@@ -1237,6 +1502,19 @@ class Application:
             except Exception:
                 pass
         with self.agent._message_guard((channel, message_id)):
+            if self.agent.managed_billing:
+                blocked = self.evaluate_managed_message_policy(
+                    text=text, message_id=message_id,
+                    sender=sender,
+                    bound_sender=self.meta_get('wechat_sender'),
+                    is_automation=False,
+                    standalone_text=standalone,
+                    modality=modality,
+                    mode_snapshot=mode_snapshot,
+                    channel=channel,
+                )
+                if blocked is not None:
+                    return blocked
             with self.store.transaction():
                 previous = self.meta_get('wechat_sender')
                 if previous and previous != sender:
@@ -1297,7 +1575,12 @@ class Application:
             except ModelError as exc:
                 if exc.kind == 'billing_exhausted' or exc.http_status == 402:
                     return _public_chat_result({
-                        'reply': str(exc) or '当前账号模型额度已用完或套餐已到期，请联系管理员充值续费。',
+                        'reply': str(exc) if not self.agent.managed_billing else managed_billing.format_actionable_402_reply(
+                            code=exc.billing_code,
+                            detail=str(exc),
+                            tenant_id=self.tenant_id,
+                            public_pay_url=self.public_pay_url,
+                        ),
                         'mode': mode_snapshot, 'items': [], 'replayed': False,
                     })
                 raise
@@ -1616,6 +1899,12 @@ class Application:
         if self.im_gateway is not None:
             batch = self.im_gateway.outbox(connector_id='wechat')
             return {'items': batch['items']}
+        if self.agent.managed_billing:
+            try:
+                self.query_managed_billing_account(require_active=True)
+            except ModelError:
+                self.metrics.set_gauge('pa_reminders_due_lag_seconds', 0)
+                return {'items': []}
         self.store.queue_due()
         sender = self.meta_get('wechat_sender')
         if not sender:
@@ -1686,6 +1975,19 @@ class Application:
     def outbox_item(self, delivery_id):
         if self.im_gateway is not None:
             return self.im_gateway.outbox_item(delivery_id, connector_id='wechat')
+        if self.agent.managed_billing:
+            try:
+                self.query_managed_billing_account(require_active=True)
+            except ModelError:
+                return {
+                    'id': str(delivery_id),
+                    'retryable': True,
+                    'active': False,
+                    'text': '',
+                    'recipient_id': '',
+                    'authorized': False,
+                    'scheduled_for': '',
+                }
         if isinstance(delivery_id, str) and delivery_id.startswith('proact-'):
             sender = self.meta_get('wechat_sender')
             auth = self.store.authorize_proactive_delivery(delivery_id, now=self.agent.now(), reserve=bool(sender))
@@ -1773,6 +2075,27 @@ class Handler(BaseHTTPRequestHandler):
     def _is_loopback_peer(self):
         addr = getattr(self, 'client_address', None)
         return isinstance(addr, tuple) and bool(addr) and addr[0] in ('127.0.0.1', '::1')
+
+    def _resolve_client_ip_and_loopback(self, app):
+        addr = getattr(self, 'client_address', None)
+        peer_ip = str(addr[0]) if (isinstance(addr, tuple) and addr) else ''
+        is_loop = peer_ip in ('127.0.0.1', '::1')
+        trusted_nets = getattr(app, '_trusted_proxy_nets', ())
+        if peer_ip and trusted_nets:
+            try:
+                peer_obj = ipaddress.ip_address(peer_ip)
+            except ValueError:
+                peer_obj = None
+            if peer_obj is not None and any(peer_obj in net for net in trusted_nets):
+                hdr_vals = self.headers.get_all('X-PA-Client-IP') or []
+                if len(hdr_vals) == 1:
+                    raw_ip = str(hdr_vals[0]).strip()
+                    try:
+                        ipaddress.ip_address(raw_ip)
+                        return raw_ip, False
+                    except ValueError:
+                        pass
+        return peer_ip or 'unknown', is_loop
 
     def parse_request(self):
         if not super().parse_request():
@@ -1883,7 +2206,17 @@ class Handler(BaseHTTPRequestHandler):
             }
             if exc.retry_after_seconds is not None:
                 err['retry_after_seconds'] = exc.retry_after_seconds
-            return {'status': 402 if exc.kind == 'billing_exhausted' else 502, 'error': err}
+            if exc.billing_code:
+                err['billing_code'] = exc.billing_code
+            if exc.kind == 'billing_exhausted' or exc.http_status == 402:
+                status_out = 402
+            elif exc.http_status == 429:
+                status_out = 429
+            elif exc.http_status == 503:
+                status_out = 503
+            else:
+                status_out = 502
+            return {'status': status_out, 'error': err}
         if isinstance(exc, HarnessError):
             err = {
                 'code': 'harness_error', 'message': str(exc),
@@ -2031,11 +2364,30 @@ class Handler(BaseHTTPRequestHandler):
             )
             if not mcp_ok:
                 raise ForbiddenError('mcp 令牌无权访问该接口')
+        client_ip, is_loopback_internal = self._resolve_client_ip_and_loopback(app)
         if self.command == 'GET' and path == '/health':
+            if app.tenant_mode and not is_loopback_internal:
+                self.json_response(200, {'ok': True}); return
             self.json_response(200, app.health()); return
         if self.command == 'GET' and self.static(path):
             return
         if self.command == 'POST' and path == '/api/pair':
+            ok_rl, retry_after = app.check_pair_rate_limit(client_ip, is_loopback=is_loopback_internal)
+            if not ok_rl:
+                raw_rl = json.dumps(
+                    {'error': {'code': 'rate_limit_exceeded', 'message': '配对尝试过于频繁，请稍后再试'}},
+                    ensure_ascii=False,
+                ).encode('utf-8')
+                self.raw_response(
+                    429,
+                    {
+                        'Content-Type': 'application/json; charset=utf-8',
+                        'Retry-After': str(retry_after),
+                        'Cache-Control': 'no-store',
+                    },
+                    raw_rl,
+                )
+                return
             payload = self.body()
             self.json_response(200, app.pair(payload.get('code'))); return
         role = app.authenticate(auth_header)
@@ -2162,10 +2514,11 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(403, {'error': {'code': 'forbidden', 'message': '该接口仅允许运行器或管理员访问'}}); return
         if role == 'runner' and not (runner_route or (self.command == 'GET' and path == '/api/settings/feature-dev')):
             self.json_response(403, {'error': {'code': 'forbidden', 'message': 'runner 令牌无权访问该接口'}}); return
+        # Unified managed-billing gate for ALL non-read tenant business routes BEFORE body parse or DB writes.
+        if app.tenant_mode and app.agent.managed_billing and managed_billing.is_tenant_billing_guarded_route(self.command, path):
+            app.query_managed_billing_account(require_active=True)
         parts = path.strip('/').split('/')
         if self.command == 'POST' and path == '/api/inbox':
-            if role == 'bridge' and app.agent.managed_billing:
-                app.query_managed_billing_account(require_active=True)
             allow_bridge_ctx = (
                 bool(app.tenant_wechat_enabled and is_loopback and role == 'bridge')
                 if app.tenant_mode
@@ -2857,7 +3210,17 @@ class Handler(BaseHTTPRequestHandler):
             }
             if exc.retry_after_seconds is not None:
                 err['retry_after_seconds'] = exc.retry_after_seconds
-            self.json_response(402 if exc.kind == 'billing_exhausted' else 502, {'error': err})
+            if exc.billing_code:
+                err['billing_code'] = exc.billing_code
+            if exc.kind == 'billing_exhausted' or exc.http_status == 402:
+                status_out = 402
+            elif exc.http_status == 429:
+                status_out = 429
+            elif exc.http_status == 503:
+                status_out = 503
+            else:
+                status_out = 502
+            self.json_response(status_out, {'error': err})
         except HarnessError as exc:
             err = {
                 'code': 'harness_error', 'message': str(exc),

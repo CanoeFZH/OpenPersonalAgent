@@ -250,3 +250,47 @@ class HelpEnvelopeTests(unittest.TestCase):
                     'reply': help_cmd.UNKNOWN_TOPIC_REPLY, 'mode': 'demo', 'items': [],
                     'replayed': False, 'history_visible': False,
                 })
+
+    def test_account_command_envelopes_preserve_delimiters_and_reject_malformed(self):
+        from server import managed_billing
+        rows = [
+            ('/余额', 'status'),
+            ('/balance', 'status'),
+            ('/ACCOUNT', 'status'),
+            ('/额度', 'status'),
+            ('/余额\n', 'invalid_syntax'),
+            ('/balance\r\n/feature', 'invalid_syntax'),
+            ('/account\u3000foo', 'invalid_syntax'),
+            ('/额度\u200bbar', 'invalid_syntax'),
+            ('/balanced', None),
+        ]
+        self.api.batch['msgs'] = [self.envelope(f'acct-{i}', text) for i, (text, _) in enumerate(rows)]
+        self.bridge.poll_messages()
+        for i, (text, expected_spec) in enumerate(rows):
+            with self.subTest(text=text):
+                rec = self.bridge.state['inbox'][f'bot-1:acct-{i}']
+                self.assertIs(rec['standalone_text'], True)
+                self.assertEqual(managed_billing.parse_account_command(rec['text']), expected_spec)
+        self.app.agent.mode = 'model'
+        self.app.agent.base = 'https://example.invalid/v1'
+        self.app.agent.model = 'synthetic-chat'
+        self.app.agent.key = 'synthetic'
+        acct_info = {
+            'status': 'active', 'currency': 'CNY', 'balance': 12.5, 'available_balance': 12.5,
+            'today_tokens': 100, 'daily_token_limit': 300000, 'expires_at': '2027-01-01T00:00:00+00:00',
+        }
+        with patch.object(self.app.agent, 'managed_billing', True), \
+             patch.object(self.app, 'query_managed_billing_account', return_value=acct_info), \
+             patch.object(self.app.agent, '_request_model', return_value={'reply': '普通模型回复', 'actions': []}) as model:
+            self.bridge.drain_inbox()
+        # ONLY '/balanced' (spec=None) reaches the model; all valid & malformed account commands never hit the model!
+        self.assertEqual(model.call_count, 1)
+        for i, (text, expected_spec) in enumerate(rows):
+            rec = self.bridge.state['inbox'][f'bot-1:acct-{i}']
+            if expected_spec == 'invalid_syntax':
+                self.assertEqual(rec['reply'], managed_billing.INVALID_ACCOUNT_SYNTAX_REPLY)
+            elif expected_spec == 'status':
+                self.assertIn('【我的账户】', rec['reply'])
+                self.assertIn('¥12.50', rec['reply'])
+            else:
+                self.assertEqual(rec['reply'], '普通模型回复')

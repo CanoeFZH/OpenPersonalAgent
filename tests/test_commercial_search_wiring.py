@@ -61,6 +61,10 @@ class TestOpenPersonalAgentCommercialSearchWiring(unittest.TestCase):
                 sp.load_commercial_search_config(state_dir=rt, env=valid_env, tenant_mode=False),
                 {'provider': 'tavily', 'api_key': canary},
             )
+            _write_private(rt / 'billing.key', canary + '\n')
+            with self.assertRaisesRegex(ValueError, r'billing\.key'):
+                sp.load_commercial_search_config(state_dir=rt, env=valid_env)
+            (rt / 'billing.key').unlink()
             # Wide permissions or extra field fails closed even with valid env
             os.chmod(rt / 'search.key', 0o644)
             with self.assertRaises(ValueError):
@@ -168,6 +172,37 @@ class TestOpenPersonalAgentCommercialSearchWiring(unittest.TestCase):
             os.chmod(rt / 'search.key', 0o644)
             with self.assertRaises(cb.BackupError):
                 cb.capture_hot_consistent_stage(rt, None, root / 'meta2', update_lock_path=None)
+
+    def test_managed_tenant_role_tokens_reject_owner_search_key_collision_and_split_config(self):
+        raw = 'search_key_collision_material_' + '9' * 20
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            owner = base / 'owner'
+            owner_rt = owner / 'runtime'
+            owner_rt.mkdir(parents=True, mode=0o700)
+            _write_private(owner_rt / 'search.key', raw + '\n', 0o600)
+            _write_private(owner_rt / 'search_provider.json', json.dumps({'provider': 'tavily', 'key_file': 'search.key'}), 0o600)
+            troot = base / 'tenants'
+            created = tenants.create_tenant(
+                troot, 'alice', grants=['chat'], image='open-personal-agent:test',
+                owner_state_dir=owner, offline_bootstrap=True,
+            )
+            cfg = Path(created['config_dir'])
+            rt = Path(created['runtime_dir'])
+            # Rotating mcp & wechat_bind keys must skip owner's search key (including pa-wb- prefixed keys)!
+            with mock.patch.object(tenants.secrets, 'token_urlsafe', side_effect=[raw, 'm' * 43]):
+                tenants.rotate_tenant_mcp_token(troot, 'alice', owner_state_dir=owner, restart_if_running=False)
+            self.assertEqual((cfg / 'mcp.token').read_text(encoding='utf-8').strip(), 'm' * 43)
+            _write_private(owner_rt / 'search.key', 'pa-wb-' + raw + '\n', 0o600)
+            with mock.patch.object(tenants.secrets, 'token_urlsafe', side_effect=[raw, 'w' * 43]):
+                tenants.rotate_tenant_wechat_bind_token(troot, 'alice', owner_state_dir=owner)
+            self.assertEqual((cfg / 'wechat_bind.token').read_text(encoding='utf-8').strip(), 'pa-wb-' + 'w' * 43)
+            # Split config/ dir also rejects search_provider.json!
+            _write_private(cfg / 'search_provider.json', '{"provider":"tavily","key_file":"search.key"}\n', 0o600)
+            with self.assertRaises(ValueError):
+                Application(rt, config_dir=cfg, demo=True, tenant_id='alice', tenant_mode=True)
+            (cfg / 'search_provider.json').unlink()
+
 
 
 if __name__ == '__main__':

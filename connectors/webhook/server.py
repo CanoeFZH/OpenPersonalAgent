@@ -147,7 +147,8 @@ class _WebhookHandler(BaseHTTPRequestHandler):
                 self._send_json(401, {'error': 'Invalid webhook signature or secret'})
                 return
             sender_id = str(doc.get('sender_id') or '').strip()
-            text = str(doc.get('text') or '').strip()
+            raw_text = str(doc.get('text') or '')
+            text = raw_text.strip(' \t') if raw_text.strip() != raw_text.strip(' \t') else raw_text.strip()
             message_id = str(doc.get('message_id') or f'wh-{int(time.time() * 1000)}').strip()
             modality = str(doc.get('modality') or 'text').strip()
             raw_direct = doc.get('direct_message', True)
@@ -155,7 +156,7 @@ class _WebhookHandler(BaseHTTPRequestHandler):
             if type(raw_direct) is not bool or type(raw_quoted) is not bool:
                 self._send_json(400, {'error': 'direct_message and quoted_assistant must be booleans'})
                 return
-            if not sender_id or not text:
+            if not sender_id or not raw_text.strip():
                 self._send_json(400, {'error': 'sender_id and text are required'})
                 return
             try:

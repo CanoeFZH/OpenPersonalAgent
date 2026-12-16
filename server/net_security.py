@@ -1,11 +1,14 @@
 """Shared SSRF-safe URL validation and DNS-pinned HTTP(S) client (pure Python stdlib)."""
 from __future__ import annotations
 
+from functools import partial
 import http.client
+import io
 import ipaddress
 import re
 import socket
 import ssl
+import time
 from urllib.parse import SplitResult, urlsplit
 
 DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -189,6 +192,55 @@ def pin_validated_target(parsed: SplitResult, *, loopback: bool, label: str,
     return scheme, host, port, chosen_ip, host_header, path_qs
 
 
+def _remaining_timeout(timeout: float, total_deadline: float | None) -> float:
+    base = max(0.05, float(timeout))
+    if total_deadline is None:
+        return base
+    rem = float(total_deadline) - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError('上游请求总耗时超出截止时间')
+    return min(base, rem)
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Apply the remaining budget at every socket read, including HTTP framing."""
+
+    def __init__(self, raw, sock, timeout, deadline):
+        self._raw = raw
+        self._socket = sock
+        self._timeout = timeout
+        self._deadline = deadline
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self._socket.settimeout(_remaining_timeout(self._timeout, self._deadline))
+        return self._raw.readinto(buffer)
+
+    def close(self):
+        try:
+            self._raw.close()
+        finally:
+            super().close()
+
+
+class _BoundedResponse(http.client.HTTPResponse):
+    def __init__(self, sock, *args, timeout, deadline, **kwargs):
+        super().__init__(sock, *args, **kwargs)
+        # read1() may read many times to parse a chunk extension or trailers.
+        # Wrap the raw stream before begin() also reads the status and headers.
+        if deadline is not None:
+            self.fp = io.BufferedReader(_DeadlineReader(self.fp.detach(), sock, timeout, deadline))
+
+    def _read_next_chunk_size(self):
+        size = super()._read_next_chunk_size()
+        # int(line, 16) accepts a minus sign. A read(-1) would ignore the byte cap.
+        if size < 0:
+            raise http.client.IncompleteRead(b'')
+        return size
+
+
 def pinned_request(
     target_info: tuple[str, str, int, str, str, str],
     method: str,
@@ -196,6 +248,7 @@ def pinned_request(
     body: bytes | None = None,
     headers: dict[str, str] | None = None,
     timeout: float = 30.0,
+    total_deadline: float | None = None,
     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     read_body_for_status: int | None = None,
     ssl_context: ssl.SSLContext | None = None,
@@ -213,23 +266,32 @@ def pinned_request(
                 continue
             req_headers[k] = v
 
+    eff_timeout = _remaining_timeout(timeout, total_deadline)
     if scheme == 'https':
         ctx = ssl_context if ssl_context is not None else ssl.create_default_context()
         conn: http.client.HTTPConnection = PinnedHTTPSConnection(
-            pinned_ip, host, port, timeout=timeout, context=ctx,
+            pinned_ip, host, port, timeout=eff_timeout, context=ctx,
         )
     else:
-        conn = http.client.HTTPConnection(pinned_ip, port, timeout=timeout)
+        conn = http.client.HTTPConnection(pinned_ip, port, timeout=eff_timeout)
 
     try:
         conn.request(method.upper(), path_qs, body=body, headers=req_headers)
+        conn.response_class = partial(_BoundedResponse, timeout=timeout, deadline=total_deadline)
         resp = conn.getresponse()
-        raw = b''
-        if read_body_for_status is None or resp.status == read_body_for_status:
-            raw = resp.read(max_response_bytes + 1)
-            if len(raw) > max_response_bytes:
-                raise OverflowError('Upstream response exceeded size limit')
-        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-        return int(resp.status), resp_headers, raw
+        try:
+            raw = b''
+            if read_body_for_status is None or resp.status == read_body_for_status:
+                raw = resp.read(max_response_bytes + 1)
+                if len(raw) > max_response_bytes:
+                    raise OverflowError('Upstream response exceeded size limit')
+                if total_deadline is not None and resp.length and method.upper() != 'HEAD':
+                    raise http.client.IncompleteRead(raw, resp.length)
+            if total_deadline is not None:
+                _remaining_timeout(timeout, total_deadline)
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            return int(resp.status), resp_headers, raw
+        finally:
+            resp.close()
     finally:
         conn.close()

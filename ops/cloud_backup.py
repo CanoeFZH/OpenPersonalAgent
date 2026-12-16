@@ -97,6 +97,7 @@ PROHIBITED_SERVICE_TOKEN_NAMES = frozenset({
     'runner.token',
     'mcp.token',
     'bridge.token',
+    'wechat_bind.token',
     'billing.key',
     'backup.key',
     'claim_seal.key',
@@ -1595,16 +1596,34 @@ def _tenant_owner_roots(tenant_id):
     return (DEFAULT_BACKUP_DIR, DEFAULT_META_DIR, DEFAULT_STATE_DIR) if tenant_id is not None else ()
 
 
+TENANT_FORBIDDEN_FILES = frozenset({
+    'runtime/harnesses.json', 'runtime/gemini_api.json', 'runtime/search_provider.json',
+    'runtime/runner.token', 'runtime/metrics.token',
+    'runtime/upstream.json', 'runtime/alipay.json', 'runtime/plans.json', 'runtime/capacity.json',
+    'runtime/claim_seal.key', 'runtime/billing.key', 'runtime/bridge.token', 'runtime/wechat_bind.token',
+    'runtime/billing.sqlite3', 'runtime/billing.sqlite3-wal', 'runtime/billing.sqlite3-shm',
+})
+TENANT_CONFIG_ARCHIVE_FILES = frozenset({
+    'runtime/admin.token', 'runtime/mcp.token', 'runtime/mcp_policy.json',
+})
+TENANT_CONTROL_FILE_NAMES = frozenset({
+    'admin.token', 'mcp.token', 'mcp_policy.json', 'billing.key', 'bridge.token', 'wechat_bind.token',
+})
+
+
 def _billing_roots(active, tid):
     roots = [
         Path.home() / '.open-personal-agent' / 'tenants' / 'billing',
+        Path.home() / '.open-personal-agent' / 'tenants' / 'billing-private',
         Path.home() / 'personal-agent-tenants' / 'billing',
+        Path.home() / 'personal-agent-tenants' / 'billing-private',
     ]
     if active is not None:
         path = Path(active).expanduser().resolve()
-        tenant = path.parent if path.name == 'runtime' else path
+        tenant = path.parent if path.name in ('runtime', 'config') else path
         if tid is not None and tenant.name == tid and tenant.parent.name == 'tenants':
             roots.append(tenant.parent.parent / 'billing')
+            roots.append(tenant.parent.parent / 'billing-private')
     return tuple(roots)
 
 
@@ -1631,10 +1650,12 @@ def _restore_revocations(tenant_id, registry_path):
             raise ValueError()
     except (ValueError, KeyError, TypeError) as exc:
         raise BackupError('无法从租户注册表验证吊销记录') from exc
-    key_path = Path(registry_path).parent / 'tenants' / tid / 'runtime' / 'billing.key'
-    if os.path.lexists(key_path):
-        token = _read_role_token(key_path, 'billing.key')
-        revoked = [*revoked, hashlib.sha256(token.encode('ascii')).hexdigest()]
+    for subdir in ('config', 'runtime'):
+        for cred_name in ('billing.key', 'bridge.token', 'wechat_bind.token'):
+            key_path = Path(registry_path).parent / 'tenants' / tid / subdir / cred_name
+            if os.path.lexists(key_path):
+                token = _read_role_token(key_path, cred_name)
+                revoked = [*revoked, hashlib.sha256(token.encode('ascii')).hexdigest()]
     return revoked
 
 
@@ -2132,6 +2153,20 @@ def _stat_sig(st):
     return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
 
+def _tenant_archive_signatures(directory):
+    signatures = {}
+    for rel in TENANT_CONFIG_ARCHIVE_FILES:
+        path = directory / Path(rel).name
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise BackupError(f'{path.name} 必须是普通文件')
+        signatures[rel] = _stat_sig(info)
+    return signatures
+
+
 def _wechat_dir_snapshot_sig(wechat_dir):
     """Capture a lightweight directory + file metadata signature to detect mutation across the WAL pin."""
     sig = []
@@ -2218,14 +2253,22 @@ def capture_hot_consistent_stage(
         _check_not_overlapping(runtime, _tenant_owner_roots(expected_tid), '租户 runtime 目录')
         wechat = None
         sibling_wechat = runtime.parent / 'wechat'
+        sibling_config_cand = runtime.parent / 'config'
+        if sibling_config_cand.is_symlink():
+            raise BackupError('租户 config 目录不能是符号链接')
+        sibling_config = real_dir(sibling_config_cand, '租户 config 目录') if sibling_config_cand.exists() else None
+        if sibling_config is not None:
+            _check_not_overlapping(sibling_config, _tenant_owner_roots(expected_tid), '租户 config 目录')
+            _check_not_overlapping(sibling_config, (runtime,), '租户 config 目录')
     else:
         wechat = _resolve_wechat_capture_dir(wechat_dir, explicit=wechat_explicit)
         sibling_wechat = None
+        sibling_config = None
     forbidden = tuple(
-        p for p in (runtime, wechat, sibling_wechat, REPO_ROOT, *_tenant_owner_roots(expected_tid), *_billing_roots(runtime, expected_tid))
+        p for p in (runtime, sibling_config, wechat, sibling_wechat, REPO_ROOT, *_tenant_owner_roots(expected_tid), *_billing_roots(runtime, expected_tid))
         if p is not None
     )
-    for path in (runtime, wechat, stage_parent):
+    for path in (runtime, sibling_config, wechat, stage_parent):
         if path is not None:
             _check_backup_markers(path, expected_tid)
     _check_not_overlapping(stage_parent, forbidden, '备份暂存目录')
@@ -2266,6 +2309,24 @@ def capture_hot_consistent_stage(
             os.chmod(attempt_dir, 0o700)
             try:
                 capture_dt = created_at or utc_now()
+                # Pin control-plane file stat signatures before WAL snapshot so concurrent rotation triggers retry.
+                cfg_source = sibling_config if (expected_tid is not None and sibling_config is not None) else runtime
+                if expected_tid is not None and sibling_config is not None:
+                    for cname in sorted(TENANT_CONTROL_FILE_NAMES):
+                        rt_shadow = runtime / cname
+                        if os.path.lexists(rt_shadow):
+                            cfg_path = sibling_config / cname
+                            if not os.path.lexists(cfg_path):
+                                raise BackupError(f'租户可写 runtime 包含未迁移的控制面文件：{cname}')
+                            rt_fd, _ = open_regular_nofollow(rt_shadow, max_bytes=32 * 1024)
+                            with os.fdopen(rt_fd, 'rb') as f_rt:
+                                rt_bytes = f_rt.read(32 * 1024 + 1)
+                            cfg_fd, _ = open_regular_nofollow(cfg_path, max_bytes=32 * 1024)
+                            with os.fdopen(cfg_fd, 'rb') as f_cfg:
+                                cfg_bytes = f_cfg.read(32 * 1024 + 1)
+                            if rt_bytes != cfg_bytes:
+                                raise BackupError(f'租户 config 与 runtime 中的 {cname} 内容不一致，拒绝备份')
+                cfg_sigs_before = _tenant_archive_signatures(cfg_source) if expected_tid is not None else None
                 wfd = -1
                 wbytes = None
                 st1 = None
@@ -2364,13 +2425,17 @@ def capture_hot_consistent_stage(
                     (attempt_dir / 'wechat').mkdir(mode=0o700, exist_ok=True)
                     atomic_write_private(attempt_dir / WECHAT_STATE_RELPATH, wbytes, mode=0o600)
 
-                # Copy admin.token, known optional runtime files, and validated referenced custom service tokens
-                _copy_private_regular(runtime / 'admin.token', attempt_dir / 'runtime/admin.token')
+                # Copy admin.token, known optional runtime files, and validated referenced custom service tokens.
+                # For migrated split-layout tenants, read control-plane files from sibling config/ while
+                # preserving PABAK01 logical archive member names (`runtime/admin.token`, etc.).
+                _copy_private_regular(cfg_source / 'admin.token', attempt_dir / 'runtime/admin.token')
                 for rel in sorted(RUNTIME_OPTIONAL_FILES):
-                    src_opt = runtime / Path(rel).name
-                    if expected_tid is not None and rel == 'runtime/search_provider.json':
-                        if os.path.lexists(src_opt):
-                            raise BackupError(f'租户 runtime 包含禁止的宿主文件：{rel}')
+                    name = Path(rel).name
+                    src_base = cfg_source if (expected_tid is not None and rel in TENANT_CONFIG_ARCHIVE_FILES) else runtime
+                    src_opt = src_base / name
+                    if expected_tid is not None and rel in TENANT_FORBIDDEN_FILES:
+                        if os.path.lexists(runtime / name) or (sibling_config is not None and os.path.lexists(sibling_config / name)):
+                            raise BackupError(f'租户目录包含禁止的宿主文件：{rel}')
                         continue
                     if os.path.lexists(src_opt):
                         _copy_private_regular(
@@ -2378,6 +2443,8 @@ def capture_hot_consistent_stage(
                             attempt_dir / rel,
                             require_private_single_link=(rel == 'runtime/search_provider.json'),
                         )
+                if cfg_sigs_before is not None and _tenant_archive_signatures(cfg_source) != cfg_sigs_before:
+                    raise ConsistencyError('租户凭据或策略在快照窗口内发生轮换，重试一致性捕获')
                 referenced_service_tokens, harness_targets = _staged_service_config(attempt_dir / 'runtime')
                 search_key_rel = _staged_search_key_ref(attempt_dir / 'runtime')
                 if search_key_rel is not None and expected_tid is not None:
@@ -3360,10 +3427,17 @@ def _publish_restored_directory(stage, destination):
 
 
 def _quarantine_restored_tenant_deliveries(db_path):
-    """Mark pre-restore queued/in-flight WeChat deliveries as `uncertain` so re-scanning never causes duplicate sends."""
+    """Mark pre-restore queued/in-flight WeChat deliveries as `uncertain` and cancel unfinished download_jobs."""
     reason = '从备份恢复后投递结果不明，已隔离不自动重发'
+    dl_reason = '从备份恢复后已隔离未完成异步下载任务，不会自动续下或推送通知'
     now_s = format_utc(utc_now())
-    counts = {'outbox': 0, 'routine_deliveries': 0, 'system_notifications': 0, 'proactive_deliveries': 0}
+    counts = {
+        'outbox': 0,
+        'routine_deliveries': 0,
+        'system_notifications': 0,
+        'proactive_deliveries': 0,
+        'download_jobs': 0,
+    }
     with closing(sqlite3.connect(str(db_path))) as conn:
         conn.row_factory = sqlite3.Row
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -3400,6 +3474,25 @@ def _quarantine_restored_tenant_deliveries(db_path):
                     (reason, now_s),
                 )
                 counts['proactive_deliveries'] = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+            if 'download_jobs' in tables:
+                dl_cols = {r['name'] for r in conn.execute('PRAGMA table_info(download_jobs)').fetchall()}
+                required_dl_cols = {
+                    'status', 'cancel_requested', 'last_error_code', 'last_error_origin',
+                    'last_error_stage', 'last_error_message', 'finished_at', 'updated_at',
+                }
+                if not required_dl_cols.issubset(dl_cols):
+                    raise BackupError('恢复的租户数据库 download_jobs 表结构异常，无法安全隔离')
+                cur = conn.execute(
+                    "UPDATE download_jobs "
+                    "SET status='cancelled', cancel_requested=1, "
+                    "    last_error_code='restore_quarantined', last_error_origin='policy', "
+                    "    last_error_stage='restore', last_error_message=?, "
+                    "    finished_at=CASE WHEN finished_at='' THEN ? ELSE finished_at END, "
+                    "    updated_at=? "
+                    "WHERE status IN ('queued','downloading','parsing','summarizing')",
+                    (dl_reason, now_s, now_s),
+                )
+                counts['download_jobs'] = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
         conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
     for sidecar in (db_path.with_name(db_path.name + '-wal'), db_path.with_name(db_path.name + '-shm')):
         if sidecar.exists() and sidecar.stat().st_size == 0:
@@ -3429,7 +3522,7 @@ def restore_archive(
     target = parent / dest.name
     active_p = Path(active_state_dir).expanduser() if active_state_dir is not None else None
     extra_wechat_roots = (
-        (active_p / 'wechat', active_p.parent / 'wechat')
+        (active_p / 'wechat', active_p.parent / 'wechat', active_p / 'config', active_p.parent / 'config')
         if (active_p is not None and expected_tenant_id is not None)
         else ()
     )
@@ -3455,6 +3548,17 @@ def restore_archive(
         restored_db = stage_state / 'runtime' / 'state.sqlite3'
         if expected_tenant_id is not None:
             quarantined = _quarantine_restored_tenant_deliveries(restored_db)
+            restored_cfg = stage_state / 'config'
+            restored_cfg.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(restored_cfg, 0o700)
+            for cname in ('admin.token', 'mcp.token', 'mcp_policy.json'):
+                src_ctrl = stage_state / 'runtime' / cname
+                dst_ctrl = restored_cfg / cname
+                if src_ctrl.exists():
+                    os.replace(src_ctrl, dst_ctrl)
+                    os.chmod(dst_ctrl, 0o600)
+            _fsync_dir(restored_cfg)
+            _fsync_dir(stage_state / 'runtime')
         else:
             # An archived owner queue cannot attest whether its capability link was already delivered.
             with closing(sqlite3.connect(str(restored_db))) as conn, conn:
@@ -3475,6 +3579,7 @@ def restore_archive(
         if expected_tenant_id is not None:
             res['quarantined_deliveries'] = quarantined
             res['wechat_channel_disabled_until_reverified'] = True
+            res['config_layout'] = 'split_ro_v2'
         else:
             res['quarantined_review_notifications'] = held_reviews
         return res
@@ -3631,9 +3736,10 @@ def run_backup(
         wx_candidate = None if expected_tid is not None else (Path(wechat_dir).expanduser() if wechat_dir is not None else (state_root / 'wechat'))
         wx_explicit = wechat_dir is not None
     sibling_wechat = (rt_dir.parent / 'wechat') if expected_tid is not None else None
+    sibling_cfg = (rt_dir.parent / 'config') if expected_tid is not None else None
     wx_resolved = None if expected_tid is not None else _resolve_wechat_capture_dir(wx_candidate, explicit=wx_explicit)
     forbidden = tuple(
-        p for p in (state_root, rt_dir, wx_resolved, sibling_wechat, REPO_ROOT, *owner_roots, *_billing_roots(rt_dir, expected_tid))
+        p for p in (state_root, rt_dir, sibling_cfg, wx_resolved, sibling_wechat, REPO_ROOT, *owner_roots, *_billing_roots(rt_dir, expected_tid))
         if p is not None
     )
     _check_not_overlapping(backup_dir, forbidden, '备份输出目录')

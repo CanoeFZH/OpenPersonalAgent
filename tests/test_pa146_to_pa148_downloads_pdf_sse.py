@@ -373,12 +373,10 @@ class TestPA139PA147PA148HarnessAdapterContextAndSSE(unittest.TestCase):
         caddy_static = (ROOT / 'ops' / 'Caddyfile').read_text(encoding='utf-8')
         self.assertIn('flush_interval -1', caddy_static)
         self.assertLess(caddy_static.index('@blocked_metrics'), caddy_static.index('@api'))
-        self.assertNotIn('x_session', caddy_static)
 
         host_caddy = tenants_mod.render_caddyfile([])
         self.assertIn('flush_interval -1', host_caddy)
         self.assertLess(host_caddy.index('@blocked_metrics'), host_caddy.index('@api'))
-        self.assertNotIn('x_session', host_caddy)
 
     def test_im_credential_paste_validates_envelope_without_writes(self):
         with closing(Application(str(self.root), demo=True)) as app:

@@ -630,7 +630,7 @@ class TestSelfServeProvisioningCapacityAndOneTimeClaim(unittest.TestCase):
             def crash_after_billing(stage, oid, tid, iid):
                 nonlocal saved_billing_key
                 if stage == 'billing_enabled':
-                    saved_billing_key = (root / 'tenants' / tid / 'runtime' / 'billing.key').read_text().strip()
+                    saved_billing_key = (root / 'tenants' / tid / 'config' / 'billing.key').read_text().strip()
                     raise tenants.TenantError('simulated crash after billing_enabled')
 
             with mock.patch.object(tenants, '_run_cmd', side_effect=docker):
@@ -653,7 +653,7 @@ class TestSelfServeProvisioningCapacityAndOneTimeClaim(unittest.TestCase):
             iid = prov['instance_id']
             self.assertEqual(prov['mcp_url'], f'https://shop.openagent.org/t/{tid}/api/v1/mcp')
             # Verify billing.key was NOT rotated across crash retry and credit was granted EXACTLY ONCE (¥10.00)!
-            self.assertEqual((root / 'tenants' / tid / 'runtime' / 'billing.key').read_text().strip(), saved_billing_key)
+            self.assertEqual((root / 'tenants' / tid / 'config' / 'billing.key').read_text().strip(), saved_billing_key)
             acct = store.usage_report(tid)['accounts'][0]
             self.assertEqual(acct['balance'], 10.0)
             self.assertEqual(acct['instance_id'], iid)
@@ -661,7 +661,7 @@ class TestSelfServeProvisioningCapacityAndOneTimeClaim(unittest.TestCase):
                 self.assertEqual(conn.execute('SELECT COUNT(*) FROM entitlement_grants WHERE order_id=?', (o_buy['order_id'],)).fetchone()[0], 1)
 
             # 5. Concurrent one-time claim: 8 threads race -> AT MOST 1 gets mcp.token; ciphertext wiped; secret never leaks!
-            real_mcp_tok = (root / 'tenants' / tid / 'runtime' / 'mcp.token').read_text().strip()
+            real_mcp_tok = (root / 'tenants' / tid / 'config' / 'mcp.token').read_text().strip()
             # Wrong secret rejected with 403
             with self.assertRaises(pstore_mod.PaymentError) as wctx:
                 pstore.claim_activation(o_buy['order_id'], order_secret='wrong-' + 'x' * 32)
@@ -927,9 +927,10 @@ class TestPaymentNetworkIsolationBackupAndPackaging(unittest.TestCase):
 
             tcomp_raw = tenants.render_tenants_compose(troot2, [], billing_cfg=bcfg2)
             tcomp = tenants._validate_tenants_compose_model(tcomp_raw, tenants_root=troot2, active_tenants=[], billing_cfg=bcfg2)
-            self.assertEqual(set(tcomp['services']), {tenants.BILLING_SERVICE_NAME})
+            self.assertEqual(set(tcomp['services']), {tenants.BILLING_SERVICE_NAME, tenants.PAY_PORTAL_SERVICE_NAME})
             self.assertEqual(set(tcomp['networks']), {'billing_egress', 'billing_ingress'})
-            self.assertEqual(tcomp['services'][tenants.BILLING_SERVICE_NAME]['networks']['billing_ingress']['ipv4_address'], '172.29.250.10')
+            self.assertNotIn('billing_ingress', tcomp['services'][tenants.BILLING_SERVICE_NAME]['networks'])
+            self.assertEqual(tcomp['services'][tenants.PAY_PORTAL_SERVICE_NAME]['networks']['billing_ingress']['ipv4_address'], '172.29.250.11')
 
             https_ov = json.loads(tenants.render_https_override_compose(troot2 / 'generated', [], pay_enabled=True))
             self.assertIn('billing_ingress', https_ov['services']['https-gateway']['networks'])
@@ -998,7 +999,7 @@ class TestPaymentNetworkIsolationBackupAndPackaging(unittest.TestCase):
             args[args.index('--owner-state-dir') + 1] = str(Path(td) / 'owner')
             with mock.patch.object(tenants, 'provision_loop', return_value={'ok': True}) as loop, mock.patch('builtins.print'):
                 self.assertEqual(tenants.main(args), 0)
-                self.assertEqual(loop.call_args.kwargs['interval_seconds'], 5)
+                self.assertEqual(loop.call_args.kwargs['interval_seconds'], 2)
                 self.assertFalse(loop.call_args.kwargs['skip_firewall_check'])
 
 
@@ -1335,6 +1336,21 @@ check().catch(error => { console.error(error); process.exitCode = 1; });
         self.assertIn(b' 400 ', duplicate)
         self.assertNotIn(marker.encode(), duplicate)
 
+    def test_busy_query_slot_does_not_strand_pending_order(self):
+        portal = pay_http.PayPortalApp(mock.Mock(max_global_pending=5))
+        order = {'order_id': 'retry-order', 'status': 'pending_payment', 'provider_mode': 'alipay_prod'}
+        portal._alipay_sem = threading.BoundedSemaphore(1)
+        with mock.patch.object(pay_http, 'load_alipay_config', return_value={'mode': 'alipay_prod'}), \
+                mock.patch.object(portal, '_build_alipay_client') as client:
+            client.return_value.query.return_value = {'is_paid': False}
+            with portal._alipay_sem:
+                portal._maybe_coalesced_alipay_query(order)
+                client.assert_not_called()
+            portal._maybe_coalesced_alipay_query(order)
+            portal._maybe_coalesced_alipay_query(order)
+            client.return_value.query.assert_called_once_with(order['order_id'])
+            self.assertFalse(portal._query_inflight)
+
     def test_poll_backoff_is_bounded_and_rate_buckets_independent(self):
         clock = _MutableClock()
         store = mock.Mock(max_global_pending=10)
@@ -1430,8 +1446,12 @@ class TestPaymentLifecycle(unittest.TestCase):
              mock.patch.object(tenants, '_available_host_ram_mib', return_value=2048):
             oid, secret = self.order()
             tid = self.provision(wechat_worker_enabled=True)['tenant_id']
+            # Enable legacy_mcp_bind_allowed for this test so MCP token rotation -> live verification path is exercised
+            # alongside dedicated wechat_bind.token isolation (tested separately in test_pay_portal_split.py).
+            tenants.set_tenant_legacy_mcp_bind(self.root, tid, allowed=True, offline=True)
+            tenants.sync_tenant_auth_to_billing(self.root)
             old_token = self.store.claim_activation(oid, order_secret=secret)['mcp_token']
-            token_path = tenants.tenant_runtime_dir(self.root, tid) / 'mcp.token'
+            token_path = tenants.tenant_config_dir(self.root, tid) / 'mcp.token'
             session, bind_secret = bind(old_token)
             tenants.rotate_tenant_mcp_token(self.root, tid, owner_state_dir=self.owner, restart_if_running=False)
             new_token = tenants.read_strict_token_file(token_path, 'synthetic mcp.token')
@@ -1918,10 +1938,10 @@ class TestManualWeChatReviewAndOneTapApproval(unittest.TestCase):
             current = store.inspect_review_by_token(token)['review']
             self.assertEqual((current['status'], current['review_decision']), ('cancelled', 'cancelled'))
 
-            # Acquiring the reader connection can span the remainder of the link lifetime.
+            # Review link stays inspectable across the 24h manual review window (beyond 30m payment TTL) and expires after review TTL!
             connect = billing._connect
             def connect_after_expiry():
-                clock.advance(pstore_mod.DEFAULT_ORDER_TTL_SECONDS + 1)
+                clock.advance(pstore_mod.DEFAULT_REVIEW_GRACE_SECONDS + 1)
                 return connect()
             with mock.patch.object(billing, '_connect', side_effect=connect_after_expiry):
                 with self.assertRaises(pstore_mod.PaymentError) as caught:
@@ -2206,9 +2226,9 @@ class TestManualWeChatReviewAndOneTapApproval(unittest.TestCase):
             self.assertEqual(ns_res['outcome'], 'paid_late_review')
             self.assertTrue(ns_res['needs_review'])
 
-            # 11. Expired token/order rejected with 410 and leaves zero receipt.
+            # 11. Expired token/order (past 24h manual review TTL) rejected with 410 and leaves zero receipt.
             ord_exp, _, tok_exp = _make_order_and_token('topup', 'topup-20', 'alice')
-            clk.advance(pstore.order_ttl_seconds + 5)
+            clk.advance(pstore.review_grace_seconds + 5)
             with self.assertRaises(pstore_mod.PaymentError) as e_exp:
                 pstore.approve_review_by_token(tok_exp, order_id=ord_exp['order_id'], amount_cents=2000)
             self.assertEqual(e_exp.exception.status, 410)
@@ -2676,16 +2696,17 @@ new Function(page.script)();
                 self.assertNotIn(fake_tok, tenants._redact_review_tokens(f'boom {fake_tok}'))
                 self.assertNotIn(fake_tok, fdiag.redact_text(f'log line https://x/pay/review/{fake_tok}'))
 
-                # Verified owner container identity check accepts valid backend & rejects spoofed mount/labels.
+                # Verified owner container identity check accepts public & legacy projects and rejects spoofed mount/labels.
                 good_cid = 'a' * 64
-                good_inspect = json.dumps([{
-                    'Id': good_cid,
-                    'State': {'Running': True},
-                    'Config': {'Labels': {'com.docker.compose.project': 'personal-agent', 'com.docker.compose.service': 'backend'}},
-                    'Mounts': [{'Type': 'bind', 'Source': str(owner_rt.resolve()), 'Destination': '/data/runtime', 'RW': True}],
-                }])
-                with mock.patch.object(tenants, '_run_cmd', return_value=mock.Mock(returncode=0, stdout=good_inspect)):
-                    self.assertEqual(tenants._resolve_verified_owner_backend_cid(owner_state), good_cid)
+                for owner_proj in ('open-personal-agent', 'personal-agent'):
+                    good_inspect = json.dumps([{
+                        'Id': good_cid,
+                        'State': {'Running': True},
+                        'Config': {'Labels': {'com.docker.compose.project': owner_proj, 'com.docker.compose.service': 'backend'}},
+                        'Mounts': [{'Type': 'bind', 'Source': str(owner_rt.resolve()), 'Destination': '/data/runtime', 'RW': True}],
+                    }])
+                    with mock.patch.object(tenants, '_run_cmd', return_value=mock.Mock(returncode=0, stdout=good_inspect)):
+                        self.assertEqual(tenants._resolve_verified_owner_backend_cid(owner_state), good_cid)
                 bad_inspect = json.dumps([{
                     'Id': good_cid,
                     'State': {'Running': True},
@@ -3261,7 +3282,15 @@ class TestSelfServeWeChatQrBinding(unittest.TestCase):
         parser.close()
         script_no_comments = re.sub(r'//.*', '', parser.blocks['script'])
         self.assertNotIn('localStorage', script_no_comments)
-        self.assertNotIn('sessionStorage', script_no_comments)
+        self.assertNotIn('indexedDB', script_no_comments)
+        self.assertNotIn('document.cookie', script_no_comments)
+        # sessionStorage on /pay MUST ONLY be touched inside saveOrderSession/loadOrderSession/clearOrderSession for ORDER_STORAGE_KEY ({order_id, order_secret}).
+        ss_lines = [ln.strip() for ln in script_no_comments.splitlines() if 'sessionStorage' in ln]
+        self.assertTrue(ss_lines)
+        for ln in ss_lines:
+            self.assertIn('ORDER_STORAGE_KEY', ln)
+            for forbidden_secret in ('mcp_token', 'wechat_bind_token', 'bind_secret', 'activeBindSecret', 'pin', 'qr_png'):
+                self.assertNotIn(forbidden_secret, ln)
         self.assertIn('id="tabWechat"', html_text)
         self.assertIn('id="orderWechatCard"', html_text)
         self.assertIn('id="wxSessionView"', html_text)
@@ -3596,7 +3625,16 @@ class TestPayPricingAndEditorialUI(unittest.TestCase):
                 self.assertEqual(parser.nonces['style'], [expected_nonce])
                 self.assertEqual(parser.nonces['script'], [expected_nonce])
                 self.assertNotIn('localStorage', parser.blocks['script'])
-                self.assertNotIn('sessionStorage', parser.blocks['script'])
+                self.assertNotIn('indexedDB', parser.blocks['script'])
+                self.assertNotIn('document.cookie', parser.blocks['script'])
+                if label == 'review':
+                    self.assertNotIn('sessionStorage', parser.blocks['script'])
+                else:
+                    # /pay allows strictly-scoped same-tab sessionStorage ONLY for ORDER_STORAGE_KEY ({order_id, order_secret}).
+                    ss_lines = [ln.strip() for ln in re.sub(r'//.*', '', parser.blocks['script']).splitlines() if 'sessionStorage' in ln]
+                    self.assertTrue(ss_lines)
+                    for ln in ss_lines:
+                        self.assertIn('ORDER_STORAGE_KEY', ln)
                 self.assertNotIn('专属昵称', html)
                 self.assertIn('个人助手', html)
                 self.assertNotRegex(html, r'https?://')
@@ -3621,10 +3659,10 @@ class TestPayPricingAndEditorialUI(unittest.TestCase):
             'id="renewalCaveat"',
             '含有效期的续期套餐',
             'id="orderClaimWarn"',
-            '请勿关闭、刷新或离开本页，直到复制保存专属密钥',
+            '当前标签页会话会自动尝试恢复本订单进度',
             '不消耗对话额度',
             'Authorization',
-            '<details class="mcp-details">',
+            '<details id="advancedMcpBox" class="mcp-details hidden">',
         ):
             self.assertIn(phrase, pay_html)
         self.assertEqual(pay_html.count('开通时分配的助手编号（租户 ID，如 u-xxxxxxxx 或 friend）'), 2)
@@ -3714,6 +3752,8 @@ function runWithCatalog(catalogPatch, orderHandler) {
   els.copyUrlBtn.textContent = '复制 URL';
   els.copyAuthBtn.textContent = '复制 Bearer';
   let pollFn = null;
+  let nextTimerId = 1;
+  const intervals = new Map();
   const ctx = {
     document: { getElementById: id => els[id], createElement: tag => new El(tag) },
     fetch: async (url, opts) => {
@@ -3724,7 +3764,8 @@ function runWithCatalog(catalogPatch, orderHandler) {
       throw new Error('unexpected fetch: ' + url);
     },
     navigator: { clipboard: { writeText: async () => {} } },
-    setInterval: (fn) => { pollFn = fn; return 1; }, clearInterval: () => { pollFn = null; },
+    setInterval: (fn, ms) => { const id = nextTimerId++; intervals.set(id, { fn, ms }); if (ms === 3000) pollFn = fn; return id; },
+    clearInterval: (id) => { const rec = intervals.get(id); intervals.delete(id); if (rec && rec.fn === pollFn) pollFn = null; },
     setTimeout: () => 1, clearTimeout: () => {},
     encodeURIComponent,
   };
@@ -3777,9 +3818,9 @@ function runWithCatalog(catalogPatch, orderHandler) {
     assert.deepEqual(c.children.map(ch => ch.className), ['plan-top', 'plan-price', 'plan-tags', 'plan-desc']);
   }
   const [topupStarter, topupPro, topup20] = topupCards;
-  assert.deepEqual(tagsOf(topupStarter), ['含 ¥10 额度', '¥4.9 云端托管', '续期 30 天', '沿用原限额与权限']);
-  assert.deepEqual(tagsOf(topupPro), ['含 ¥26 额度', '¥3.9 云端托管', '续期 30 天', '沿用原限额与权限']);
-  assert.equal(topupPro.children[3].textContent, '续期 30 天并增加 ¥26 对话余额（沿用当前账号日限额与权限）');
+  assert.deepEqual(tagsOf(topupStarter), ['含 ¥10 额度', '¥4.9 云端托管', '续期 30 天', '高档自动升限额']);
+  assert.deepEqual(tagsOf(topupPro), ['含 ¥26 额度', '¥3.9 云端托管', '续期 30 天', '高档自动升限额']);
+  assert.equal(topupPro.children[3].textContent, '续期 30 天并增加 ¥26 对话余额（高档套餐自动上调日限额/RPM，不降级）');
   for (const c of [topupStarter, topupPro]) {
     const txt = collectText(c);
     assert.doesNotMatch(txt, /轮\/天|日限 \d|完整远程权限/);
@@ -3820,7 +3861,7 @@ function runWithCatalog(catalogPatch, orderHandler) {
   await els2.tabTopup.click();
   const topupTok30 = els2.plansGrid.children[2];
   const topupBare = els2.plansGrid.children[3];
-  assert.equal(topupTok30.children[3].textContent, '续期 30 天并增加 ¥10 对话余额 + 50万 Tokens（沿用当前账号日限额与权限）');
+  assert.equal(topupTok30.children[3].textContent, '续期 30 天并增加 ¥10 对话余额 + 50万 Tokens（高档套餐自动上调日限额/RPM，不降级）');
   assert.deepEqual(topupBare.children.map(ch => ch.className), ['plan-top', 'plan-price']);
 
   // 3) Pre-checkout WeChat bind unavailability notice + order progress step states + #orderClaimWarn lifecycle.

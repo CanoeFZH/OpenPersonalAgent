@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 
-from . import case_review_policy
+from . import privacy_policy
 from . import memory as personal
 from . import proactive_policy
 from . import rsi_policy
@@ -330,7 +330,7 @@ class RsiRepository:
     def _is_message_excluded_conn(self, conn, msg_row, forgotten_rows, excluded_slots) -> bool:
         """Apply strict privacy/secret/forget/exclusion check inside store before emitting any bucket."""
         text = str(msg_row['text'] or '')
-        if not text or personal.contains_secret(text) or case_review_policy.contains_sensitive_preview(text):
+        if not text or personal.contains_secret(text) or privacy_policy.contains_sensitive_preview(text):
             return True
         raw_res = msg_row['result']
         if not raw_res:
@@ -342,7 +342,7 @@ class RsiRepository:
         if not isinstance(res_obj, dict) or not res_obj or res_obj.get('control_turn'):
             return True
         reply_text = str(res_obj.get('reply') or '')
-        if reply_text and (personal.contains_secret(reply_text) or case_review_policy.contains_sensitive_preview(reply_text)):
+        if reply_text and (personal.contains_secret(reply_text) or privacy_policy.contains_sensitive_preview(reply_text)):
             return True
         mid = str(msg_row['id'] or '')
         rowid = int(msg_row['rowid'] or 0)
@@ -508,8 +508,8 @@ class RsiRepository:
                 mdt = _parse_iso(mr['updated_at']) or now_dt
                 cluster_days['watch_noisy_alert'].add(proactive_policy.shanghai_day_key(mdt))
 
-            # 5) Open-source build has no private case_reviews runtime table; keep deterministic empty bucket.
-            review_counts: Counter[str] = Counter()
+            # 5) Public build aggregates quality signals from public channels only; keep deterministic bucket.
+            quality_counts: Counter[str] = Counter()
 
         signals = {
             'window_days': int(window_days),
@@ -529,7 +529,7 @@ class RsiRepository:
                 'pushed_l2': int(watch_pushed or 0),
                 'muted_topics': len(muted_rows),
             },
-            'case_reviews_by_code': dict(sorted(review_counts.items())),
+            'quality_signals_by_code': dict(sorted(quality_counts.items())),
             'cluster_distinct_days': {k: len(v) for k, v in sorted(cluster_days.items())},
         }
         digest_raw = json.dumps(signals, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
@@ -545,7 +545,7 @@ class RsiRepository:
         force: bool = False,
         now: str | None = None,
     ) -> dict:
-        """Atomically persist L1 revision, L2 synthetic cases, and eligible L3 case_review escalations."""
+        """Atomically persist L1 revision, L2 synthetic cases, and eligible L3 improvement escalations."""
         self._require_host_rsi()
         when_dt = _parse_iso(now or now_iso()) or datetime.now(timezone.utc)
         when = _utc_iso(when_dt)

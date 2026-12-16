@@ -18,7 +18,8 @@ from datetime import datetime
 from itertools import islice
 
 from . import help_commands
-from .agent import _public_chat_result
+from . import managed_billing
+from .agent import ModelError, _public_chat_result
 from .net_security import PinnedHTTPSConnection, pin_validated_target, validate_wire_url
 from .store import now_iso, string
 from .store_base import chat_text
@@ -360,6 +361,36 @@ class IMGateway:
         is_automation = False
         spec = help_commands.parse_help_command(text)
         with self.app.agent._message_guard((channel, message_id)):
+            if self.app.agent.managed_billing:
+                with self.store.read_connection():
+                    pre_conn = self.store.get_im_connector(cid, required=False)
+                    pre_auto = bool(
+                        (pre_conn is not None and is_automation_connector(pre_conn))
+                        or platform in AUTOMATION_PLATFORMS
+                    )
+                    pre_bound = ''
+                    if not pre_auto:
+                        pre_bound = (
+                            (pre_conn.get('bound_sender_id') if pre_conn is not None else '')
+                            or (self.app.meta_get('wechat_sender') if cid == 'wechat' else '')
+                            or ''
+                        )
+                standalone_pre = direct_msg and modality == 'text' and not quoted_assistant
+                blocked = self.app.evaluate_managed_message_policy(
+                    text=text,
+                    sender=sender,
+                    bound_sender=pre_bound,
+                    message_id=message_id,
+                    is_automation=pre_auto,
+                    standalone_text=standalone_pre,
+                    modality=modality,
+                    mode_snapshot=mode_snapshot,
+                    connector_id=cid,
+                    channel=channel,
+                )
+                if blocked is not None:
+                    return blocked
+
             with self.store.transaction():
                 conn = self.store.get_im_connector(cid, required=False)
                 if conn is None:
@@ -437,29 +468,55 @@ class IMGateway:
                     direct_msg and modality == 'text' and bound_before
                     and not quoted_assistant and not pending_file_import
                 )
-                res = self.app.agent.chat(
-                    text,
-                    message_id,
-                    channel=channel,
-                    standalone_text=standalone_ok,
-                    input_modality=modality,
-                    standalone_voice=(direct_msg and modality == 'voice' and bound_before and not quoted_assistant),
-                    case_quote_verified=(quoted_assistant and modality == 'text' and bound_before),
-                    pending_file_import=(pending_file_import and bound_before),
-                    allow_proactive_run=standalone_ok,
-                    deadline=deadline,
-                    progress_cb=progress_cb,
-                )
+                try:
+                    res = self.app.agent.chat(
+                        text,
+                        message_id,
+                        channel=channel,
+                        standalone_text=standalone_ok,
+                        input_modality=modality,
+                        standalone_voice=(direct_msg and modality == 'voice' and bound_before and not quoted_assistant),
+                        case_quote_verified=(quoted_assistant and modality == 'text' and bound_before),
+                        pending_file_import=(pending_file_import and bound_before),
+                        allow_proactive_run=standalone_ok,
+                        deadline=deadline,
+                        progress_cb=progress_cb,
+                    )
+                except ModelError as exc:
+                    if self.app.agent.managed_billing and (exc.kind == 'billing_exhausted' or exc.http_status == 402):
+                        out = _public_chat_result({
+                            'reply': managed_billing.format_actionable_402_reply(
+                                code=exc.billing_code,
+                                detail=str(exc),
+                                tenant_id=getattr(self.app, 'tenant_id', None),
+                                public_pay_url=getattr(self.app, 'public_pay_url', None),
+                            ),
+                            'mode': mode_snapshot, 'items': [], 'replayed': False,
+                        }, channel=channel)
+                        out['connector_id'] = cid
+                        return out
+                    raise
                 res['connector_id'] = cid
                 return res
 
         # Automation connectors NEVER bind human owner identity, NEVER affect primary routing,
         # and run strictly under the isolated external chat policy (outside any DB transaction).
-        ext_res = self.app.agent.external_chat(
-            [{'role': 'user', 'content': text}],
-            target=getattr(self.app, 'mcp_policy', None).external_model_target
-            if getattr(self.app, 'mcp_policy', None) is not None else 'default',
-        )
+        try:
+            ext_res = self.app.agent.external_chat(
+                [{'role': 'user', 'content': text}],
+                target=getattr(self.app, 'mcp_policy', None).external_model_target
+                if getattr(self.app, 'mcp_policy', None) is not None else 'default',
+            )
+        except ModelError as exc:
+            if self.app.agent.managed_billing and (exc.kind == 'billing_exhausted' or exc.http_status == 402):
+                return {
+                    'reply': '当前账号模型额度不足或服务已暂停，暂不可执行自动对话，请联系管理员处理。',
+                    'mode': mode_snapshot,
+                    'items': [],
+                    'replayed': False,
+                    'connector_id': cid,
+                }
+            raise
         return {
             'reply': ext_res['reply'],
             'mode': ext_res['mode'],
@@ -467,6 +524,10 @@ class IMGateway:
             'replayed': False,
             'connector_id': cid,
         }
+
+    def _require_active_billing(self):
+        if self.app.agent.managed_billing:
+            self.app.query_managed_billing_account(require_active=True)
 
     def analyze_media(self, payload):
         """Channel-agnostic multimodal analysis / voice ASR for POST /api/v1/im/media."""
@@ -484,6 +545,7 @@ class IMGateway:
         }
         if 'mode' in payload:
             forwarded['mode'] = payload['mode']
+        self._require_active_billing()
         res = self.app.wechat_media.analyze(forwarded)
         return {**res, 'request_id': canon_id, 'connector_id': cid}
 
@@ -530,6 +592,7 @@ class IMGateway:
             ordered.append((seq, canon_id))
         ordered.sort(key=lambda pair: pair[0])
 
+        self._require_active_billing()
         with self.store.transaction():
             conn = self.store.get_im_connector(cid, required=False)
             if conn is None:
@@ -578,6 +641,7 @@ class IMGateway:
         if not isinstance(req_id, str) or not REQUEST_ID_RE.fullmatch(req_id.strip()):
             raise ValueError('request_id 格式无效')
         req_clean = req_id.strip()
+        self._require_active_billing()
         raw_ctx = payload.get('bridge_context')
         if cid == 'wechat':
             canonical_req_id = req_clean if req_clean.startswith('wechat-file-') else f'im-{cid}-{req_clean}'
@@ -790,8 +854,14 @@ class IMGateway:
 
     def outbox(self, *, connector_id=None):
         """Return pending proactive/reminder/routine/MOA deliveries routed to a connector (or preview all)."""
-        self.store.queue_due()
         filter_cid = validate_connector_id(connector_id) if connector_id else None
+        if self.app.agent.managed_billing:
+            try:
+                self.app.query_managed_billing_account(require_active=True)
+            except ModelError:
+                self.app.metrics.set_gauge('pa_reminders_due_lag_seconds', 0)
+                return {'items': [], 'connector_id': filter_cid or ''}
+        self.store.queue_due()
 
         connectors = {c['connector_id']: c for c in self.store.list_im_connectors()}
         has_any_push_target = any(
@@ -885,6 +955,19 @@ class IMGateway:
 
     def outbox_item(self, delivery_id, *, connector_id=None):
         """Revalidate (and for proact-* with connector_id, atomically authorize) a pending delivery."""
+        if self.app.agent.managed_billing:
+            try:
+                self.app.query_managed_billing_account(require_active=True)
+            except ModelError:
+                return {
+                    'id': str(delivery_id),
+                    'retryable': True,
+                    'active': False,
+                    'text': '',
+                    'recipient_id': '',
+                    'authorized': False,
+                    'scheduled_for': '',
+                }
         if str(delivery_id).startswith('proact-'):
             filter_cid = validate_connector_id(connector_id) if connector_id else None
             if filter_cid is None:

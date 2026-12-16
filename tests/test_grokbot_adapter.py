@@ -25,6 +25,14 @@ class GrokBotAdapterTests(unittest.TestCase):
             os.link(token, alias)
             with self.assertRaises(ValueError):
                 read_service_token(root, alias.name)
+            alias.unlink()
+            for name in ('bridge.token', 'wechat_bind.token', 'billing.key'):
+                with self.subTest(name=name):
+                    role = root / name
+                    role.write_bytes(token.read_bytes())
+                    with self.assertRaisesRegex(ValueError, 'Role credential'):
+                        read_service_token(root, token.name)
+                    role.unlink()
             for name in ('state.sqlite3-shm', 'state.sqlite3-wal'):
                 with self.subTest(name=name):
                     (root / name).write_text('synthetic-worker-token')

@@ -184,6 +184,15 @@ class GrokBotCompatHandler:
             return openai_error(415, 'Content-Type must be application/json', code='unsupported_media_type')
         if len(raw_body) > MAX_COMPAT_BODY:
             return openai_error(413, 'Request body exceeds 256 KiB limit', code='payload_too_large')
+        if getattr(self.app.agent, 'managed_billing', None):
+            try:
+                self.app.query_managed_billing_account(require_active=True)
+            except Exception as exc:
+                if getattr(exc, 'kind', None) == 'billing_exhausted' or getattr(exc, 'http_status', None) == 402:
+                    return openai_error(402, str(exc), err_type='insufficient_quota', code=getattr(exc, 'billing_code', '') or 'insufficient_quota')
+                if getattr(exc, 'http_status', None) == 429:
+                    return openai_error(429, str(exc), err_type='rate_limit_error', code='rate_limit_exceeded')
+                return openai_error(503, str(exc) or 'Billing gateway unavailable', err_type='server_error', code='billing_unavailable')
         try:
             doc = parse_config_json(raw_body)
             model, messages, stream = parse_chat_completion_request(doc)
